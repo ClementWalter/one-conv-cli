@@ -608,6 +608,27 @@ one-conv live box start cloud-box --yes                 # or let `live teleport 
 one-conv live box stop cloud-box --yes
 ```
 
+`box-bootstrap.py` also locks ssh down. The box user accepts only this
+machine's public key (`--key`, default `~/.ssh/id_ed25519.pub` then
+`id_rsa.pub`), and root cannot log in. Scaleway's boot-time copy of every
+project ssh key (`scw-fetch-ssh-keys`) is masked, because project keys are often
+CI deploy keys that would otherwise be root on the box. ufw lets in only port
+22, behind fail2ban. Later runs go through the box user with sudo.
+
+The bridge only dials out, so the box needs no inbound port besides ssh. A
+Scaleway project's default security group accepts all inbound traffic and is
+shared with its other servers, so give the box its own:
+
+```bash
+sg=$(scw instance security-group create name=cloud-box project-id=<project> inbound-default-policy=drop \
+       outbound-default-policy=accept stateful=true zone=fr-par-1 -o json | jq -r .security_group.id)
+for range in 0.0.0.0/0 ::/0; do
+  scw instance security-group create-rule security-group-id=$sg direction=inbound action=accept protocol=TCP \
+    dest-port-from=22 ip-range=$range zone=fr-par-1
+done
+scw instance server update <instance-id> security-group.id=$sg zone=fr-par-1
+```
+
 `live teleport` to a box that is off powers it on and waits for its bridge
 (about a minute). The bridge of the machine that registered the box powers it
 off once no session on it was busy for 30 minutes (`ONE_CONV_BOX_IDLE_MINUTES`,

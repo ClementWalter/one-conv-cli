@@ -8,9 +8,11 @@ settings, so only machines that registered a box manage it.
 
 `live teleport` to a box that is off powers it on first. The bridge of a machine that registered
 boxes powers a box off once no session on it was busy for IDLE_MINUTES, from the relay's published
-sessions; it never touches a box it has not seen running for that long.
+sessions, and nobody is logged in to it over ssh; it never touches a box it has not seen running for
+that long.
 """
 
+import getpass
 import json
 import logging
 import os
@@ -31,6 +33,7 @@ IDLE_MINUTES = 30.0
 # How often the bridge looks at its boxes' sessions.
 CHECK_SECONDS = 60.0
 SCW_TIMEOUT = 300.0
+SSH_TIMEOUT = 30.0
 RUNNING = "running"
 STOPPED = "stopped"
 
@@ -45,6 +48,8 @@ class Box:
     provider: str
     server: str
     zone: str
+    # The box account to ssh in as; empty means this machine's user name, as box-bootstrap.py creates it.
+    user: str = ""
 
 
 def registry_path() -> Path:
@@ -95,6 +100,29 @@ def start(box: Box, run=subprocess.run) -> bool:
     return True
 
 
+def address(box: Box, run=subprocess.run) -> str:
+    """The VM's first public IP, empty when it has none."""
+    server = _scw("instance", "server", "get", box.server, f"zone={box.zone}", run=run)
+    ips = [ip.get("address") for ip in server.get("public_ips") or [] if ip.get("address")]
+    return ips[0] if ips else ""
+
+
+def ssh_logins(box: Box, run=subprocess.run) -> list[str]:
+    """Terminal logins on the box (`who`); empty when there are none or the box cannot be reached.
+
+    A command run over ssh, such as this check itself, opens no terminal, so it is not listed."""
+    host = address(box, run)
+    if not host:
+        return []
+    target = f"{box.user or getpass.getuser()}@{host}"
+    try:
+        result = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, "who"],
+                     check=False, capture_output=True, text=True, timeout=SSH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return []
+    return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+
+
 def stop(box: Box, run=subprocess.run) -> bool:
     """Power the VM off and keep its disk; False when it was not running."""
     if state(box, run) != RUNNING:
@@ -124,9 +152,10 @@ class Keeper:
     """Powers off this machine's boxes once idle; run from the bridge loop, one stop at a time."""
 
     def __init__(self, idle_seconds: float | None = None, check_seconds: float = CHECK_SECONDS,
-                 clock: Callable[[], float] = time.time, stopper: Callable[[Box], bool] = stop):
+                 clock: Callable[[], float] = time.time, stopper: Callable[[Box], bool] = stop,
+                 logins: Callable[[Box], list[str]] = ssh_logins):
         self.idle_seconds = idle_minutes() * 60 if idle_seconds is None else idle_seconds
-        self.check_seconds, self.clock, self.stopper = check_seconds, clock, stopper
+        self.check_seconds, self.clock, self.stopper, self.logins = check_seconds, clock, stopper, logins
         self.last_busy: dict[str, float] = {}
         self.checked = None
         self.worker: threading.Thread | None = None
@@ -152,7 +181,9 @@ class Keeper:
     def _stop(self, boxes: list[Box]) -> None:
         for box in boxes:
             try:
-                if self.stopper(box):
+                if logged_in := self.logins(box):
+                    logger.info("kept box %s on: %d ssh login(s)", box.node, len(logged_in))
+                elif self.stopper(box):
                     logger.info("powered off box %s: no busy session for %.0f min", box.node, self.idle_seconds / 60)
             except (BoxError, subprocess.TimeoutExpired, OSError) as error:
                 logger.warning("could not power off box %s: %s", box.node, error)

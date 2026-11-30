@@ -631,8 +631,9 @@ scw instance server update <instance-id> security-group.id=$sg zone=fr-par-1
 
 `live teleport` to a box that is off powers it on and waits for its bridge
 (about a minute). The bridge of the machine that registered the box powers it
-off once no session on it was busy for 30 minutes (`ONE_CONV_BOX_IDLE_MINUTES`,
-`0` never); sessions still open there end, their transcripts stay on its disk
+off once no session on it was busy for 30 minutes and nobody is logged in to it
+over ssh (`who` on the box, as `--user`, default this machine's user name;
+`ONE_CONV_BOX_IDLE_MINUTES`, `0` never); sessions still open there end, their transcripts stay on its disk
 and in the archive. Boxes are listed in `<live dir>/boxes.json`.
 
 Agents on a box start in tmux under the bridge's systemd user unit, without a

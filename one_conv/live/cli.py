@@ -492,8 +492,8 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
 
         Join the VM as a node first (`live invite` here, `live join --accept-teleport` there), then
         register it with `live box add`. `live teleport` to a box that is off powers it on; this
-        machine's bridge powers it off after 30 min with no busy session on it
-        (ONE_CONV_BOX_IDLE_MINUTES; 0 never). Its disk stays, so what is installed there stays.
+        machine's bridge powers it off after 30 min with no busy session on it and nobody logged in
+        to it over ssh (ONE_CONV_BOX_IDLE_MINUTES; 0 never). Its disk stays, so what is installed there stays.
         Uses the provider's CLI logged in here (Scaleway: scw).
         """
 
@@ -501,15 +501,16 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     @click.argument("node")
     @click.option("--scaleway", "server", required=True, help="The Scaleway instance id of NODE's VM.")
     @click.option("--zone", default="fr-par-1", show_default=True, help="The instance's zone.")
+    @click.option("--user", default="", help="The box account the bridge checks for ssh logins (default: this machine's user name).")
     @click.option("--yes", is_flag=True, help="Register. Without it, only says what would be registered.")
-    def box_add(node, server, zone, yes):
+    def box_add(node, server, zone, user, yes):
         """Register NODE's VM so teleports power it on and the bridge powers it off when idle."""
         from . import box
         if not yes:
             click.echo(f"DRY-RUN: would register box {node} (scaleway {server} in {zone}). Re-run with --yes.")
             return
         boxes = box.load()
-        boxes[node] = box.Box(node=node, provider="scaleway", server=server, zone=zone)
+        boxes[node] = box.Box(node=node, provider="scaleway", server=server, zone=zone, user=user)
         try:
             current = box.state(boxes[node])
         except box.BoxError as error:

@@ -99,10 +99,10 @@ def test_zero_idle_minutes_never_powers_off():
     assert box.idle_boxes({"cloud": CLOUD}, [], {"cloud": 0.0}, now=1000.0, idle_seconds=0) == []
 
 
-def keeper_with(sessions, clock):
+def keeper_with(sessions, clock, logins=()):
     stopped = []
     keeper = box.Keeper(idle_seconds=60, check_seconds=10, clock=lambda: clock[0],
-                        stopper=lambda item: stopped.append(item.node) or True)
+                        stopper=lambda item: stopped.append(item.node) or True, logins=lambda item: list(logins))
     client = SimpleNamespace(request=lambda method, path: {"sessions": sessions})
     return keeper, client, stopped
 
@@ -175,3 +175,63 @@ def test_a_probe_without_retries_fails_on_the_first_silence(monkeypatch):
     with pytest.raises(teleport.NoAnswer):
         teleport.run("cloud", SENDER, {}, Inventory(harness="claude", cwd="/w"), check_only=True,
                      hub=SimpleNamespace(node="mac"))
+
+
+def test_the_keeper_keeps_a_box_someone_is_logged_in_to():
+    box.save({"cloud": CLOUD})
+    clock = [1000.0]
+    keeper, client, stopped = keeper_with([], clock, logins=["me pts/0 2026-11-30 14:10 (1.2.3.4)"])
+    keeper.last_busy["cloud"] = 0.0
+    keeper.poll(client)
+    keeper.worker.join(timeout=5)
+    assert stopped == []
+
+
+def ssh_run(who="", returncode=0, ips=({"address": "1.2.3.4"},)):
+    """A stub run answering `scw instance server get` with public IPs and `ssh ... who` with `who`; records argv."""
+    calls = []
+
+    def run(argv, **_):
+        calls.append(argv)
+        if argv[0] == "scw":
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "running", "public_ips": list(ips)}), "")
+        return subprocess.CompletedProcess(argv, returncode, who, "")
+    run.calls = calls
+    return run
+
+
+def test_ssh_logins_lists_who_lines():
+    assert box.ssh_logins(CLOUD, run=ssh_run("me pts/0 2026-11-30 14:10 (1.2.3.4)\n")) == ["me pts/0 2026-11-30 14:10 (1.2.3.4)"]
+
+
+def test_ssh_logins_empty_when_ssh_fails():
+    assert box.ssh_logins(CLOUD, run=ssh_run("x\n", returncode=255)) == []
+
+
+def test_ssh_logins_empty_without_public_ip():
+    assert box.ssh_logins(CLOUD, run=ssh_run("x\n", ips=())) == []
+
+
+def test_ssh_logins_uses_the_registered_user():
+    run = ssh_run()
+    box.ssh_logins(box.Box(node="cloud", provider="scaleway", server="srv-1", zone="fr-par-1", user="ops"), run=run)
+    assert "ops@1.2.3.4" in run.calls[-1]
+
+
+def test_ssh_logins_defaults_to_this_machines_user(monkeypatch):
+    monkeypatch.setattr(box.getpass, "getuser", lambda: "me")
+    run = ssh_run()
+    box.ssh_logins(CLOUD, run=run)
+    assert "me@1.2.3.4" in run.calls[-1]
+
+
+def test_a_registry_entry_without_user_loads():
+    box.registry_path().parent.mkdir(parents=True, exist_ok=True)
+    box.registry_path().write_text(json.dumps({"cloud": {"node": "cloud", "provider": "scaleway", "server": "srv-1", "zone": "fr-par-1"}}))
+    assert box.load()["cloud"].user == ""
+
+
+def test_box_add_records_the_user(monkeypatch):
+    monkeypatch.setattr(box, "state", lambda item, run=None: "running")
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "add", "cloud", "--scaleway", "srv-1", "--user", "ops", "--yes"])
+    assert box.load()["cloud"].user == "ops"

@@ -2495,6 +2495,9 @@ def _address_handle(address: str) -> SessionHandle:
         where = "this machine" if node is None or node == here else f"the archive for node {node}"
         hint = "" if archive else " (no archive is configured: run `one-conv live serve` against a relay)"
         raise click.ClickException(f"No conversation {address} on {where}{hint}.")
+    # A full id names one conversation even when longer ids (e.g. `<id>.orphaned-...` copies) share it as a prefix.
+    exact = {key: handle for key, handle in newest.items() if handle.uuid == session}
+    newest = exact or newest
     if len({handle.uuid for handle in newest.values()}) > 1:
         choices = ", ".join(sorted({handle.uuid for handle in newest.values()})[:10])
         raise click.ClickException(f"Several conversations match {address}; use the full id: {choices}")

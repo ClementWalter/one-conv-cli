@@ -515,3 +515,24 @@ def test_command_sync_failure_names_the_state_log(app, caplog, monkeypatch):
 
 def test_cursor_ide_names_the_cursor_ide_source():
     assert namespaces.SourceChoice(namespaces.LOCAL_SOURCES).convert("cursor-ide", None, None) == "cursor"
+
+
+@pytest.fixture
+def orphaned_copy(app, monkeypatch, tmp_path):
+    """A Claude conversation and the `.orphaned-...` copy Claude Code leaves beside it, both under one project."""
+    handles = [app.SessionHandle(source="claude", uuid=uuid, project_cwd="/work", mtime=mtime, path=tmp_path / f"{uuid}.jsonl")
+               for uuid, mtime in (("abc", 1.0), ("abc.orphaned-1-x", 2.0))]
+    monkeypatch.setattr(app, "_this_node", lambda: None)
+    monkeypatch.setattr(app, "_native_projects", lambda sources: ["/work"])
+    monkeypatch.setattr(app, "_native_project_sessions", lambda project: handles)
+    monkeypatch.setattr(app, "_archive_state", lambda: None)
+    return handles
+
+
+def test_full_session_id_wins_over_longer_ids_it_prefixes(app, orphaned_copy):
+    assert app._address_handle("claude:abc").uuid == "abc"
+
+
+def test_session_id_prefix_matching_two_ids_is_ambiguous(app, orphaned_copy):
+    with pytest.raises(app.click.ClickException, match="Several conversations match"):
+        app._address_handle("claude:ab")

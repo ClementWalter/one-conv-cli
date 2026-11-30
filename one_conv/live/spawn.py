@@ -6,6 +6,11 @@ through the harness's per-launch flags (Cursor reads them from the allowlist `li
 writes), and its working directory is trusted. Shell and edit approvals follow `mode`: the user's
 own harness settings (`ask`), the harness's reviewed auto mode (`auto`), or no prompts at all (`yolo`).
 
+Claude Code shows a first-run theme picker and a folder-trust question that a detached session
+cannot answer; before starting claude, ~/.claude.json gets onboarding marked done (theme `dark`
+when none is set) and the working directory trusted. Its bypass-permissions warning is left for
+the person to accept once on that machine.
+
 Every spawned agent is recorded in `spawned.json` under the live folder, keyed by its tmux session,
 so `live stop` can end it later and refuses to touch sessions it did not start.
 """
@@ -100,7 +105,39 @@ def tmux_taken(name: str) -> bool:
     return _tmux("has-session", "-t", f"={name}").returncode == 0
 
 
+def claude_config_path() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(base) / ".claude.json" if base else Path.home() / ".claude.json"
+
+
+def prepare_claude(cwd: str, path: Path | None = None) -> bool:
+    """Mark Claude Code's onboarding done and `cwd` trusted; True when the file changed."""
+    path = path or claude_config_path()
+    try:
+        config = json.loads(path.read_text())
+    except FileNotFoundError:
+        config = {}
+    except json.JSONDecodeError:
+        return False  # Claude Code may be mid-write; leave its file alone.
+    before = json.dumps(config, sort_keys=True)
+    config["hasCompletedOnboarding"] = True
+    config.setdefault("theme", "dark")
+    projects = config.setdefault("projects", {})
+    for folder in {cwd, os.path.realpath(cwd)}:
+        projects.setdefault(folder, {})["hasTrustDialogAccepted"] = True
+    if json.dumps(config, sort_keys=True) == before:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".one-conv.tmp")
+    tmp.write_text(json.dumps(config, indent=2))
+    tmp.chmod(0o600)
+    tmp.replace(path)
+    return True
+
+
 def start(name: str, cwd: str, command: Launch) -> None:
+    if command.argv[0] == "claude":
+        prepare_claude(cwd)
     env_flags = [part for key, value in command.env.items() for part in ("-e", f"{key}={value}")]
     # Several arguments after the options make tmux exec the command without a shell, so the brief needs no quoting.
     result = _tmux("new-session", "-d", "-s", name, "-c", cwd, *env_flags, "--", *command.argv)

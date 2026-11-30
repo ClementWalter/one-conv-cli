@@ -276,3 +276,58 @@ def test_registry_reads_rows_from_older_spawners():
         "tmux": "oneconv-codex-4e", "harness": "codex", "cwd": "/w", "address": "codex:01a1",
         "attach": "tmux attach -t oneconv-codex-4e", "active_at": 1.0}}))
     assert spawn.load_registry()["oneconv-codex-4e"].address == "codex:01a1"
+
+
+@pytest.fixture
+def claude_json(tmp_path):
+    return tmp_path / "claude.json"
+
+
+def test_prepare_claude_marks_onboarding_done(claude_json):
+    spawn.prepare_claude("/w", claude_json)
+    assert json.loads(claude_json.read_text())["hasCompletedOnboarding"] is True
+
+
+def test_prepare_claude_sets_a_theme_when_none(claude_json):
+    spawn.prepare_claude("/w", claude_json)
+    assert json.loads(claude_json.read_text())["theme"] == "dark"
+
+
+def test_prepare_claude_keeps_the_users_theme(claude_json):
+    claude_json.write_text(json.dumps({"theme": "light"}))
+    spawn.prepare_claude("/w", claude_json)
+    assert json.loads(claude_json.read_text())["theme"] == "light"
+
+
+def test_prepare_claude_trusts_the_working_directory(claude_json, tmp_path):
+    spawn.prepare_claude(str(tmp_path), claude_json)
+    assert json.loads(claude_json.read_text())["projects"][str(tmp_path)]["hasTrustDialogAccepted"] is True
+
+
+def test_prepare_claude_keeps_other_project_settings(claude_json, tmp_path):
+    claude_json.write_text(json.dumps({"projects": {str(tmp_path): {"allowedTools": ["x"]}}}))
+    spawn.prepare_claude(str(tmp_path), claude_json)
+    assert json.loads(claude_json.read_text())["projects"][str(tmp_path)]["allowedTools"] == ["x"]
+
+
+def test_prepare_claude_leaves_a_ready_config_unchanged(claude_json, tmp_path):
+    spawn.prepare_claude(str(tmp_path), claude_json)
+    assert spawn.prepare_claude(str(tmp_path), claude_json) is False
+
+
+def test_prepare_claude_leaves_an_unreadable_config_alone(claude_json):
+    claude_json.write_text("{half")
+    spawn.prepare_claude("/w", claude_json)
+    assert claude_json.read_text() == "{half"
+
+
+def test_starting_claude_prepares_its_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    spawn.start("s", str(tmp_path), spawn.Launch(["claude", "--", "brief"], {}))
+    assert json.loads(spawn.claude_config_path().read_text())["hasCompletedOnboarding"] is True
+
+
+def test_starting_codex_leaves_claude_config_alone(monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    spawn.start("s", str(tmp_path), spawn.Launch(["codex", "brief"], {}))
+    assert not spawn.claude_config_path().exists()

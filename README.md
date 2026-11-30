@@ -614,6 +614,14 @@ off once no session on it was busy for 30 minutes (`ONE_CONV_BOX_IDLE_MINUTES`,
 `0` never); sessions still open there end, their transcripts stay on its disk
 and in the archive. Boxes are listed in `<live dir>/boxes.json`.
 
+Agents on a box start in tmux under the bridge's systemd user unit, without a
+login shell, so `.profile` does not reach them. Credentials set in the user
+manager's environment do: a file in `~/.config/environment.d/` holding
+`CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), or a secrets manager's
+token, logs every teleported session in with no login by hand. It is read when
+the user manager starts. On a running box, also run `systemctl --user
+import-environment` for those variables, then restart `one-conv-bridge`.
+
 #### Self-hosted alternative: the Python relay
 
 `scripts/live-hub.py` is the same relay as one Python process, for a machine you

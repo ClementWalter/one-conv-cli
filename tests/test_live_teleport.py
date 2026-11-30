@@ -727,3 +727,42 @@ def test_sys_executable_runs_the_cli():
     # The MCP tool runs `live teleport` through the same launcher as the readers.
     assert subprocess.run([sys.executable, "-O", str(Path(__file__).resolve().parents[1] / "one_conv_cli.py"),
                            "live", "teleport", "--help"], capture_output=True, text=True, timeout=60).returncode == 0
+
+
+class RefusingHub:
+    """Refuses posts with `error` `refusals` times, then accepts; records each post."""
+
+    def __init__(self, refusals: int, error: hubclient.HubRefused):
+        self.refusals, self.error, self.posts = refusals, error, []
+
+    def post(self, message):
+        self.posts.append(message)
+        if len(self.posts) <= self.refusals:
+            raise self.error
+
+
+UNPUBLISHED_SENDER = hubclient.HubRefused(403, "from must be a session this node published, or user/unknown")
+
+
+def test_post_waits_for_the_bridge_to_publish_its_sender():
+    hub = RefusingHub(3, UNPUBLISHED_SENDER)
+    teleport.post_request(hub, "box", "claude:c1", {"kind": "probe"}, sleep=lambda seconds: None)
+    assert len(hub.posts) == 4
+
+
+def test_post_retries_under_one_message_id():
+    hub = RefusingHub(2, UNPUBLISHED_SENDER)
+    teleport.post_request(hub, "box", "claude:c1", {"kind": "probe"}, sleep=lambda seconds: None)
+    assert len({message["id"] for message in hub.posts}) == 1
+
+
+def test_post_gives_up_on_a_sender_never_published():
+    hub = RefusingHub(10_000, UNPUBLISHED_SENDER)
+    with pytest.raises(teleport.TeleportError, match="this node published"):
+        teleport.post_request(hub, "box", "claude:c1", {"kind": "probe"}, sleep=lambda seconds: None)
+
+
+def test_post_does_not_retry_other_refusals():
+    hub = RefusingHub(1, hubclient.HubRefused(403, "token revoked"))
+    with pytest.raises(teleport.TeleportError):
+        teleport.post_request(hub, "box", "claude:c1", {"kind": "probe"}, sleep=lambda seconds: None)

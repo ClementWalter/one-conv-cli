@@ -37,6 +37,11 @@ SPAWN_WAIT = provision.SPAWN_TIMEOUT + 30.0
 REQUEST_TTL = 60.0
 ARCHIVE_SYNC_TIMEOUT = 120.0
 POST_ATTEMPTS = 3
+# The bridge publishes its sessions every PUBLISH_SECONDS; a session started moments ago (e.g. by
+# `live spawn`) is not yet a sender the relay accepts, so the first post waits up to two rounds.
+UNPUBLISHED_WAIT = 2 * bridge.PUBLISH_SECONDS + 5.0
+UNPUBLISHED = "this node published"
+UNPUBLISHED_STEP = 2.0
 # Histories `archive-sync.py --source` names for each harness.
 ARCHIVE_SOURCE = {"claude": "claude", "codex": "codex", "omp": "omp", "cursor": "cursor-cli", "agy": "agy"}
 FINAL = ("accepted", "refused", "unconfirmed")
@@ -59,17 +64,23 @@ def post_request(hub: hubclient.HubClient, node: str, sender: str, request: dict
     """Post a request to `node`'s bridge under one id, retried on an unreachable relay; returns the id."""
     message = {"id": uuid.uuid4().hex, "to": node, "from": sender, "mode": "request", "reply": "none",
                "text": json.dumps(request)}
-    for attempt in range(POST_ATTEMPTS):
+    unpublished_waited = 0.0
+    attempt = 0
+    while True:
         try:
             hub.post(message)
             return message["id"]
         except hubclient.HubRefused as error:
+            if error.status == 403 and UNPUBLISHED in str(error) and unpublished_waited < UNPUBLISHED_WAIT:
+                sleep(UNPUBLISHED_STEP)
+                unpublished_waited += UNPUBLISHED_STEP
+                continue
             raise TeleportError(f"the relay refused the {request['kind']} request: {error}") from None
         except hubclient.HubUnavailable as error:
-            if attempt == POST_ATTEMPTS - 1:
+            attempt += 1
+            if attempt == POST_ATTEMPTS:
                 raise TeleportError(f"the relay is unreachable: {error}") from None
             sleep(1.0)
-    raise AssertionError("unreachable")
 
 
 def wait_answer(hub: hubclient.HubClient, node: str, message_id: str, timeout: float,

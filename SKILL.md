@@ -306,7 +306,9 @@ ORIGIN --around ...`. The other machine must have opted in with
 `one-conv live serve --accept-teleport`; if it refuses, tell the user that
 command. A node listed by `one-conv live box ls` is a cloud box: teleporting
 there powers it on first (about a minute), and it powers off after 30 minutes
-without a busy session, so finish by pushing your work.
+without a busy session or an ssh login, so finish by pushing your work. When the
+user needs a terminal there (a login, a QR pairing), give them
+`one-conv live box ssh NODE -- <command>`, which powers it on first.
 
 Keep exchanges reconstructable. Open each message with
 `to: <address>  cc: <addresses>  re: <subject>`. A relayed message is a user turn

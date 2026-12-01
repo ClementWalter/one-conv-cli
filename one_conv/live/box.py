@@ -16,7 +16,9 @@ import getpass
 import json
 import logging
 import os
+import shlex
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -34,6 +36,8 @@ IDLE_MINUTES = 30.0
 CHECK_SECONDS = 60.0
 SCW_TIMEOUT = 300.0
 SSH_TIMEOUT = 30.0
+# A powered-on VM boots its ssh server well within this.
+SSH_WAIT_SECONDS = 180.0
 RUNNING = "running"
 STOPPED = "stopped"
 
@@ -121,6 +125,26 @@ def ssh_logins(box: Box, run=subprocess.run) -> list[str]:
     except subprocess.TimeoutExpired:
         return []
     return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
+
+
+def wait_ssh(host: str, timeout: float = SSH_WAIT_SECONDS, connect=socket.create_connection,
+             clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """True once `host` accepts TCP connections on port 22, False after `timeout` seconds."""
+    deadline = clock() + timeout
+    while True:
+        try:
+            connect((host, 22), timeout=5).close()
+            return True
+        except OSError:
+            if clock() >= deadline:
+                return False
+            sleep(3.0)
+
+
+def ssh_command(box: Box, host: str, remote: tuple[str, ...] = ()) -> list[str]:
+    """`ssh -t USER@HOST [command]`; the remote command is one shell-quoted string."""
+    argv = ["ssh", "-t", f"{box.user or getpass.getuser()}@{host}"]
+    return [*argv, shlex.join(remote)] if remote else argv
 
 
 def stop(box: Box, run=subprocess.run) -> bool:

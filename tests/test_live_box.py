@@ -235,3 +235,70 @@ def test_box_add_records_the_user(monkeypatch):
     monkeypatch.setattr(box, "state", lambda item, run=None: "running")
     CliRunner().invoke(build_live_group(["one-conv"]), ["box", "add", "cloud", "--scaleway", "srv-1", "--user", "ops", "--yes"])
     assert box.load()["cloud"].user == "ops"
+
+
+def test_ssh_command_logs_in_as_the_box_user():
+    assert box.ssh_command(box.Box("cloud", "scaleway", "srv-1", "fr-par-1", user="ops"), "1.2.3.4") == ["ssh", "-t", "ops@1.2.3.4"]
+
+
+def test_ssh_command_passes_the_remote_command_quoted():
+    item = box.Box("cloud", "scaleway", "srv-1", "fr-par-1", user="ops")
+    assert box.ssh_command(item, "1.2.3.4", ("wa", "login"))[-1] == "wa login"
+
+
+class Port:
+    def close(self):
+        pass
+
+
+def test_wait_ssh_returns_once_the_port_answers():
+    answers = iter([OSError("refused"), OSError("refused"), Port()])
+
+    def connect(address, timeout):
+        answer = next(answers)
+        if isinstance(answer, OSError):
+            raise answer
+        return answer
+    assert box.wait_ssh("1.2.3.4", connect=connect, sleep=lambda seconds: None) is True
+
+
+def test_wait_ssh_gives_up_after_the_timeout():
+    clock = iter([0.0, 10.0, 200.0])
+
+    def refuse(address, timeout):
+        raise OSError("refused")
+    assert box.wait_ssh("1.2.3.4", timeout=180, connect=refuse, clock=lambda: next(clock), sleep=lambda s: None) is False
+
+
+@pytest.fixture
+def ssh_session(monkeypatch):
+    """`live box ssh` with the VM, its IP and the ssh port stubbed; records start calls and the exec'd argv."""
+    calls = SimpleNamespace(started=[], argv=None, state="stopped")
+    box.save({"cloud": box.Box("cloud", "scaleway", "srv-1", "fr-par-1", user="ops")})
+    monkeypatch.setattr(box, "state", lambda item, run=None: calls.state)
+    monkeypatch.setattr(box, "start", lambda item, run=None: calls.started.append(item.node) or True)
+    monkeypatch.setattr(box, "address", lambda item, run=None: "1.2.3.4")
+    monkeypatch.setattr(box, "wait_ssh", lambda host: True)
+    monkeypatch.setattr("os.execvp", lambda file, argv: setattr(calls, "argv", argv))
+    return calls
+
+
+def test_box_ssh_powers_on_a_stopped_box(ssh_session):
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "ssh", "cloud"])
+    assert ssh_session.started == ["cloud"]
+
+
+def test_box_ssh_leaves_a_running_box_alone(ssh_session):
+    ssh_session.state = "running"
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "ssh", "cloud"])
+    assert ssh_session.started == []
+
+
+def test_box_ssh_runs_the_command_after_dashes(ssh_session):
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "ssh", "cloud", "--", "wa", "login"])
+    assert ssh_session.argv == ["ssh", "-t", "ops@1.2.3.4", "wa login"]
+
+
+def test_box_ssh_refuses_an_unknown_node():
+    result = CliRunner().invoke(build_live_group(["one-conv"]), ["box", "ssh", "nope"])
+    assert "not a registered box" in result.output

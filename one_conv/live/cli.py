@@ -485,6 +485,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     @live.group("box", context_settings=HELP,
                 epilog=examples("one-conv live box add cloud-box --scaleway 0123abcd-... --zone fr-par-1 --yes",
                                 "one-conv live box ls",
+                                "one-conv live box ssh cloud-box -- wa login",
                                 "one-conv live box start cloud-box --yes",
                                 "one-conv live box stop cloud-box --yes"))
     def box_group():
@@ -554,6 +555,34 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
             click.echo(f"powered on {node}" if box.start(item) else f"{node} already runs")
         except box.BoxError as error:
             raise click.ClickException(str(error)) from None
+
+    @box_group.command("ssh", context_settings=HELP,
+                       epilog=examples("one-conv live box ssh cloud-box", "one-conv live box ssh cloud-box -- wa login"))
+    @click.argument("node")
+    @click.argument("command", nargs=-1, type=click.UNPROCESSED)
+    def box_ssh(node, command):
+        """Open a terminal on NODE's VM, powering it on first when it is off.
+
+        Runs `ssh -t` as the box's user, with COMMAND (after `--`) when given. The bridge keeps
+        the box on while someone is logged in to it.
+        """
+        from . import box
+        item = box.load().get(node)
+        if item is None:
+            raise click.ClickException(f"{node} is not a registered box (`one-conv live box ls`)")
+        try:
+            if box.state(item) != box.RUNNING:
+                click.echo(f"powering on {node}...", err=True)
+                box.start(item)
+            host = box.address(item)
+        except box.BoxError as error:
+            raise click.ClickException(str(error)) from None
+        if not host:
+            raise click.ClickException(f"{node} has no public IP")
+        if not box.wait_ssh(host):
+            raise click.ClickException(f"{node} ({host}) did not accept ssh within {box.SSH_WAIT_SECONDS:g}s")
+        argv = box.ssh_command(item, host, command)
+        os.execvp(argv[0], argv)
 
     @box_group.command("stop", context_settings=HELP)
     @click.argument("node")

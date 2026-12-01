@@ -605,6 +605,7 @@ one-conv live invite cloud-box                          # here; run the printed 
 one-conv live box add cloud-box --scaleway <instance-id> --zone fr-par-1 --yes
 one-conv live box ls                                    # registered boxes and whether they run
 one-conv live box start cloud-box --yes                 # or let `live teleport cloud-box` do it
+one-conv live box ssh cloud-box -- wa login             # a terminal there, powering it on first
 one-conv live box stop cloud-box --yes
 ```
 

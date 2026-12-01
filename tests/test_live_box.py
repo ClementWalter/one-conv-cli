@@ -241,7 +241,7 @@ def test_ssh_command_logs_in_as_the_box_user():
     assert box.ssh_command(box.Box("cloud", "scaleway", "srv-1", "fr-par-1", user="ops"), "1.2.3.4") == ["ssh", "-t", "ops@1.2.3.4"]
 
 
-def test_ssh_command_passes_the_remote_command_quoted():
+def test_ssh_command_passes_the_remote_command_words():
     item = box.Box("cloud", "scaleway", "srv-1", "fr-par-1", user="ops")
     assert box.ssh_command(item, "1.2.3.4", ("wa", "login"))[-1] == "wa login"
 
@@ -302,3 +302,8 @@ def test_box_ssh_runs_the_command_after_dashes(ssh_session):
 def test_box_ssh_refuses_an_unknown_node():
     result = CliRunner().invoke(build_live_group(["one-conv"]), ["box", "ssh", "nope"])
     assert "not a registered box" in result.output
+
+
+def test_ssh_command_keeps_a_one_string_command_a_shell_line():
+    item = box.Box("cloud", "scaleway", "srv-1", "fr-par-1", user="ops")
+    assert box.ssh_command(item, "1.2.3.4", ("atuin sync; atuin status",))[-1] == "atuin sync; atuin status"

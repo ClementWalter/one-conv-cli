@@ -16,7 +16,6 @@ import getpass
 import json
 import logging
 import os
-import shlex
 import shutil
 import socket
 import subprocess
@@ -142,9 +141,9 @@ def wait_ssh(host: str, timeout: float = SSH_WAIT_SECONDS, connect=socket.create
 
 
 def ssh_command(box: Box, host: str, remote: tuple[str, ...] = ()) -> list[str]:
-    """`ssh -t USER@HOST [command]`; the remote command is one shell-quoted string."""
+    """`ssh -t USER@HOST [command]`; like ssh, the remote shell runs the words joined by spaces."""
     argv = ["ssh", "-t", f"{box.user or getpass.getuser()}@{host}"]
-    return [*argv, shlex.join(remote)] if remote else argv
+    return [*argv, " ".join(remote)] if remote else argv
 
 
 def stop(box: Box, run=subprocess.run) -> bool:

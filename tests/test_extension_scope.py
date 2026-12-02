@@ -38,6 +38,7 @@ EXCLUDED = {
     "live serve": "The long-running relay bridge; a tool call must return (mcp-bridge never serves `serve`).",
     "live agy": "Starts agy's interactive terminal UI, which needs a terminal.",
     "live box ssh": "Replaces itself with an interactive ssh terminal, which needs a terminal.",
+    "live attach": "Replaces itself with `tmux attach` on the agent's pane, which needs a terminal.",
     "live join": "Installs the bridge as a login service run from this copy, which every extension update "
                  "replaces; join from a CLI checkout instead.",
     "cloud chat": "Alias of `cloud read`.",

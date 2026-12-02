@@ -274,7 +274,10 @@ by your address, and returns the new session's address once it shows in `live ls
 Never run peers headless (`codex exec`, `agent -p`, `claude -p`): they get no
 address and nobody can follow them. When spawn reports that the agent did not
 register, it prints the agent's screen: a trust or approval prompt there is the
-user's to answer with `tmux attach -t SESSION`.
+user's to answer with `one-conv live attach ADDRESS` (the user runs it: it takes over the
+terminal until `Ctrl-b d`). `live ls` shows each agent's tmux pane;
+`one-conv live attach ADDRESS --print` prints it without attaching. Only agents running in
+a tmux pane can be attached, and on another machine only a box (`NODE/address` over ssh).
 When a spawned agent's work is done and reported, end it with `one-conv live stop
 ADDRESS --yes`; `one-conv live stop` lists the agents you can stop.
 

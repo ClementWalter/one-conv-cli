@@ -10,6 +10,7 @@ import time
 import click
 
 from . import agy, cursor, held, hubclient, names, router, share, spawn
+from . import attach as attacher
 from .. import cloud_send
 from . import install as installer
 from .model import HARNESSES
@@ -59,19 +60,88 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     def list_command(harness, as_json):
-        """List live sessions and how each one receives messages."""
+        """List live sessions, how each one receives messages, and the tmux pane it runs in (`live attach`)."""
         sessions = router.list_all(harness)
+        snapshot = attacher.Snapshot.take(sessions)
+        panes = {}
+        for s in sessions:
+            found = snapshot.panes_for(s)
+            # Several panes is ambiguous: `live attach` explains it, the listing shows none.
+            if len(found) == 1:
+                panes[s.address] = found[0].target
         if as_json:
-            click.echo(json.dumps([s.to_json() for s in sessions], ensure_ascii=False))
+            click.echo(json.dumps([{**s.to_json(), "tmux": panes.get(s.address)} for s in sessions],
+                                  ensure_ascii=False))
             return
         if not sessions:
             click.echo("No live sessions found. Sessions started before `one-conv live install` "
                        "may not be reachable (omp, Cursor, agy).", err=True)
         width = max((len(s.address) for s in sessions), default=0)
+        tmux_width = max((len(target) for target in panes.values()), default=1)
         for s in sessions:
             # A Cursor session names its app, since the IDE and the `agent` CLI share the cursor: address.
             context = (f"[{s.product}] " if s.product else "") + (s.title or s.cwd)
-            click.echo(f"{s.address:<{width}}  {s.status or '-':<10}  {s.delivery:<15}  {context}")
+            click.echo(f"{s.address:<{width}}  {s.status or '-':<10}  {s.delivery:<15}  "
+                       f"{panes.get(s.address) or '-':<{tmux_width}}  {context}")
+
+    @live.command("attach", context_settings=HELP,
+                  epilog=examples("one-conv live attach codex:01a20e30", "one-conv live attach @reviewer",
+                                  "one-conv live attach codex:01a20e30 --print",
+                                  "one-conv live attach cloud-box/codex:01a20e30-c6a9-76d3-b309-76034733a500"))
+    @click.argument("target")
+    @click.option("--print", "print_only", is_flag=True,
+                  help="Print the tmux target (session:window.pane), or for a box the ssh command; attach nothing.")
+    def attach_command(target, print_only):
+        """Put this terminal inside TARGET's tmux pane; Ctrl-b d detaches and leaves the agent running.
+
+        TARGET is an address, id prefix, @name, or NODE/address. The agent must run in a tmux pane
+        (`live ls` shows which pane): outside tmux this becomes `tmux attach`, inside tmux it
+        switches this client to that pane. A NODE/address works when NODE is a box
+        (`live box add`): it runs `one-conv live attach` there over `ssh -t`, and Ctrl-b d ends
+        the ssh too. Other nodes are reached only through the relay, which carries no terminal.
+        """
+        node, local = router.remote_address(target)
+        if node is not None:
+            argv = _remote_attach(node, local)
+            if print_only:
+                click.echo(shlex.join(argv))
+                return
+            if os.environ.get("TMUX"):
+                click.echo("This terminal is in tmux too: press Ctrl-b Ctrl-b d to detach from the remote one.",
+                           err=True)
+            os.execvp(argv[0], argv)
+        try:
+            session = router.resolve(target)
+            pane = attacher.find_pane(session)
+        except (router.LiveError, attacher.AttachError) as error:
+            raise click.ClickException(str(error)) from None
+        if print_only:
+            click.echo(pane.target)
+            return
+        try:
+            attacher.attach(pane)
+        except attacher.AttachError as error:
+            raise click.ClickException(str(error)) from None
+
+    def _remote_attach(node: str, local: str) -> list[str]:
+        """`ssh -t` to box NODE running `one-conv live attach LOCAL`; refuses a node with no shell route."""
+        from . import box
+        item = box.load().get(node)
+        if item is None:
+            raise click.ClickException(
+                f"{node} is reached only through the relay, which carries messages, not a terminal. "
+                f"On {node}, run `one-conv live attach {local}`; or register it with `one-conv live box add` "
+                f"to attach over ssh.")
+        try:
+            if box.state(item) != box.RUNNING:
+                raise click.ClickException(f"box {node} is powered off, so no agent runs there "
+                                           f"(`one-conv live box start {node} --yes`)")
+            host = box.address(item)
+        except box.BoxError as error:
+            raise click.ClickException(str(error)) from None
+        if not host:
+            raise click.ClickException(f"box {node} has no public IP")
+        return box.ssh_command(item, host, ("one-conv", "live", "attach", shlex.quote(local)))
 
     @live.command("send", context_settings=HELP, epilog="\b\nExamples:\n  one-conv live send @reviewer 'PR #20 is ready' --yes\n  one-conv live send codex:019a 'rerun the suite' --yes\n  one-conv live send ci-runner/codex:019a0c5e-7b1d-7f30-9c4e-2d8a5b6f1e03 'rerun the flaky test' --yes\n  one-conv live send @reviewer 'build is green' --fyi --yes\n  one-conv live send @builder 'after this, rebase on main' --when idle --yes\n  one-conv live send codex:019a --stdin --yes < findings.md\n  one-conv live send claude:4f1a 'what does this show?' --image shot.png --yes\n  one-conv live send 'https://<relay>/s/<id>#<secret>' 'what changed in the API?' --yes   # a share link")
     @click.argument("target")

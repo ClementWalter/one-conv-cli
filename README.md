@@ -435,6 +435,32 @@ machine, recorded in `spawned.json` in the live folder, and refuses any other se
 | omp | Not pre-approved: its own approval settings apply | As omp decides |
 | agy | Not pre-approved: its own approval settings apply | As agy decides; started with `--csrf_token` like `live agy` |
 
+### Attaching to an agent
+
+```bash
+one-conv live attach codex:01a20e30           # this terminal joins the agent's tmux pane
+one-conv live attach @reviewer --print        # only print its pane, e.g. codex-review:0.0
+one-conv live attach cloud-box/codex:01a20e30-c6a9-76d3-b309-76034733a500   # on a box, over ssh
+```
+
+`live attach` puts your terminal in the tmux pane the agent's TUI runs in;
+`Ctrl-b d` detaches and leaves the agent running. Outside tmux it becomes
+`tmux attach`; inside tmux it switches your client to that pane. `live ls` shows
+each session's pane in its fourth column (`tmux` in `--json`).
+
+The pane is the one whose process tree holds the agent's process. Codex reports
+no process, since its threads live in a shared daemon, so its TUI is found by the
+thread id in its arguments (`codex resume <id>`), else as the one Codex in a pane
+working in the thread's folder, else by the tmux session `live spawn` recorded.
+An agent started outside tmux cannot be attached: start agents with
+`tmux new -s NAME <harness>` or `live spawn`.
+
+`NODE/harness:<id>` works when NODE is a box (`live box add`): it runs
+`one-conv live attach` there over `ssh -t`, and `Ctrl-b d` also ends the ssh. If
+your terminal is itself in tmux, press `Ctrl-b Ctrl-b d` to reach the remote
+one. Other nodes are reached only through the relay, which carries messages and no
+terminal, so attach from that machine instead.
+
 ### Names
 
 ```bash

@@ -561,7 +561,8 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
                                 "one-conv live box ls",
                                 "one-conv live box ssh cloud-box -- wa login",
                                 "one-conv live box start cloud-box --yes",
-                                "one-conv live box stop cloud-box --yes"))
+                                "one-conv live box stop cloud-box --yes",
+                                "one-conv live box rm box-test --delete-vm --yes"))
     def box_group():
         """Cloud VMs on the relay that this machine powers on for a teleport and off when idle.
 
@@ -674,6 +675,38 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
             click.echo(f"powered off {node}" if box.stop(item) else f"{node} was not running")
         except box.BoxError as error:
             raise click.ClickException(str(error)) from None
+
+    @box_group.command("rm", context_settings=HELP,
+                       epilog=examples("one-conv live box rm box-test --yes",
+                                       "one-conv live box rm box-test --delete-vm --yes"))
+    @click.argument("node")
+    @click.option("--delete-vm", is_flag=True,
+                  help="Also delete the VM with its IPs and disks, which stop all its billing. Cannot be undone.")
+    @click.option("--yes", is_flag=True, help="Remove. Without it, only says what would happen.")
+    def box_rm(node, delete_vm, yes):
+        """Unregister NODE so teleports and the bridge leave its VM alone; with --delete-vm, delete the VM too.
+
+        Without --delete-vm the VM keeps running or stays off as it is, and an off VM still bills its
+        disk and IPs.
+        """
+        from . import box
+        boxes = box.load()
+        item = boxes.get(node)
+        if item is None:
+            raise click.ClickException(f"{node} is not a registered box (`one-conv live box ls`)")
+        what = f"delete {node}'s VM {item.server} with its IPs and disks, and unregister it" if delete_vm \
+            else f"unregister {node}; its VM {item.server} is left as it is"
+        if not yes:
+            click.echo(f"DRY-RUN: would {what}. Re-run with --yes.")
+            return
+        if delete_vm:
+            try:
+                box.delete(item)
+            except box.BoxError as error:
+                raise click.ClickException(str(error)) from None
+        del boxes[node]
+        box.save(boxes)
+        click.echo(f"deleted {node}'s VM and unregistered it" if delete_vm else f"unregistered {node}; its VM is left as it is")
 
     @live.command("teleport", context_settings=HELP,
                   epilog=examples("one-conv live teleport studio --check",

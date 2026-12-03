@@ -636,6 +636,7 @@ one-conv live box ls                                    # registered boxes and w
 one-conv live box start cloud-box --yes                 # or let `live teleport cloud-box` do it
 one-conv live box ssh cloud-box -- wa login             # a terminal there, powering it on first
 one-conv live box stop cloud-box --yes
+one-conv live box rm box-test --delete-vm --yes         # delete the VM, its IPs and disks; without --delete-vm only unregister
 ```
 
 `box-bootstrap.py` also locks ssh down. The box user accepts only this

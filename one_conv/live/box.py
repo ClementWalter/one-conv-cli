@@ -154,6 +154,13 @@ def stop(box: Box, run=subprocess.run) -> bool:
     return True
 
 
+def delete(box: Box, run=subprocess.run) -> None:
+    """Delete the VM with its IPs and volumes; a running VM is powered off first, as Scaleway requires."""
+    stop(box, run)
+    # A flexible IP or volume left behind keeps being billed with no server.
+    _scw("instance", "server", "delete", box.server, f"zone={box.zone}", "with-ip=true", "with-volumes=all", run=run)
+
+
 def idle_boxes(boxes: dict[str, Box], sessions: list[dict], last_busy: dict[str, float], now: float,
                idle_seconds: float) -> list[str]:
     """Nodes whose sessions were not busy for idle_seconds; updates `last_busy` from `sessions`.

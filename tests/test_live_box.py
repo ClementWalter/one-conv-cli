@@ -307,3 +307,67 @@ def test_box_ssh_refuses_an_unknown_node():
 def test_ssh_command_keeps_a_one_string_command_a_shell_line():
     item = box.Box("cloud", "scaleway", "srv-1", "fr-par-1", user="ops")
     assert box.ssh_command(item, "1.2.3.4", ("atuin sync; atuin status",))[-1] == "atuin sync; atuin status"
+
+
+def test_delete_powers_off_a_running_box_first(scw):
+    scw.state = "running"
+    box.delete(CLOUD, run=scw.run)
+    assert scw.calls[-2] == ["instance", "server", "stop"]
+
+
+def test_delete_removes_the_vm(scw):
+    box.delete(CLOUD, run=scw.run)
+    assert scw.calls[-1] == ["instance", "server", "delete"]
+
+
+def test_delete_takes_the_ips_and_volumes_along():
+    argvs = []
+
+    def run(argv, **_):
+        argvs.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"state": "stopped"}), "")
+    box.delete(CLOUD, run=run)
+    assert argvs[-1][4:] == ["srv-1", "zone=fr-par-1", "with-ip=true", "with-volumes=all", "-o", "json"]
+
+
+def test_box_rm_unregisters_the_box():
+    box.save({"cloud": CLOUD})
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "rm", "cloud", "--yes"])
+    assert box.load() == {}
+
+
+def test_box_rm_without_delete_vm_leaves_the_vm(monkeypatch):
+    box.save({"cloud": CLOUD})
+    deleted = []
+    monkeypatch.setattr(box, "delete", lambda item, run=None: deleted.append(item.node))
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "rm", "cloud", "--yes"])
+    assert deleted == []
+
+
+def test_box_rm_delete_vm_deletes_the_vm(monkeypatch):
+    box.save({"cloud": CLOUD})
+    deleted = []
+    monkeypatch.setattr(box, "delete", lambda item, run=None: deleted.append(item.node))
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "rm", "cloud", "--delete-vm", "--yes"])
+    assert deleted == ["cloud"]
+
+
+def test_box_rm_keeps_the_box_when_the_delete_fails(monkeypatch):
+    box.save({"cloud": CLOUD})
+
+    def fail(item, run=None):
+        raise box.BoxError("scw instance server failed")
+    monkeypatch.setattr(box, "delete", fail)
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "rm", "cloud", "--delete-vm", "--yes"])
+    assert "cloud" in box.load()
+
+
+def test_box_rm_without_yes_keeps_the_box():
+    box.save({"cloud": CLOUD})
+    CliRunner().invoke(build_live_group(["one-conv"]), ["box", "rm", "cloud"])
+    assert "cloud" in box.load()
+
+
+def test_box_rm_refuses_an_unknown_node():
+    result = CliRunner().invoke(build_live_group(["one-conv"]), ["box", "rm", "nowhere", "--yes"])
+    assert "not a registered box" in result.output

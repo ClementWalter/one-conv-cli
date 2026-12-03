@@ -93,6 +93,7 @@
     "live box ls",
     "live box start",
     "live box stop",
+    "live box rm",
     "live share",
     "live invite",
     "board topics",

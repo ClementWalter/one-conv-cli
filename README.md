@@ -445,15 +445,18 @@ one-conv live attach cloud-box/codex:01a20e30-c6a9-76d3-b309-76034733a500   # on
 
 `live attach` puts your terminal in the tmux pane the agent's TUI runs in;
 `Ctrl-b d` detaches and leaves the agent running. Outside tmux it becomes
-`tmux attach`; inside tmux it switches your client to that pane. `live ls` shows
-each session's pane in its fourth column (`tmux` in `--json`).
+`tmux attach`; inside tmux it switches your client to that pane. `live ls` says
+where each session runs in its `WHERE` column (`where` in `--json`, and `tmux` for
+the attachable pane alone): `tmux SESSION:WINDOW.PANE`, else the terminal app and
+tty it runs in (`iTerm2 ttys002`, `Terminal`, `Ghostty`, `VS Code`, `ssh pts/3`,
+...), `claude background` for a Claude Code background session, or `no terminal`.
 
 The pane is the one whose process tree holds the agent's process. Codex reports
 no process, since its threads live in a shared daemon, so its TUI is found by the
 thread id in its arguments (`codex resume <id>`), else as the one Codex in a pane
 working in the thread's folder, else by the tmux session `live spawn` recorded.
-An agent started outside tmux cannot be attached: start agents with
-`tmux new -s NAME <harness>` or `live spawn`.
+An agent started outside tmux cannot be attached, and `live attach` names where it
+runs instead: start agents with `tmux new -s NAME <harness>` or `live spawn`.
 
 `NODE/harness:<id>` works when NODE is a box (`live box add`): it runs
 `one-conv live attach` there over `ssh -t`, and `Ctrl-b d` also ends the ssh. If

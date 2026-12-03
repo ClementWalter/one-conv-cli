@@ -6,6 +6,9 @@ since its threads live in a shared app-server daemon, so its TUI is found by the
 its arguments (`codex resume <id>`) or, failing that, as the one codex process in a pane that
 works in the thread's folder. Agents `live spawn` started are also found by their recorded
 tmux session.
+
+`live ls` also says where a session outside tmux runs: the terminal app and tty its process
+descends from, or Claude Code's background daemon.
 """
 
 import logging
@@ -25,6 +28,18 @@ BINARIES = {"codex": ("codex",), "cursor": ("agent", "cursor-agent"), "omp": ("o
 # The Codex daemon holds every thread but has no terminal; it is never the TUI.
 DAEMON_ARGS = ("app-server",)
 PANE_FORMAT = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_pid}"
+# What hosts an agent outside tmux, matched on its nearest ancestor: a substring of the
+# process arguments (macOS app bundles, Claude Code's background pty host), then an executable name.
+HOST_ARGS = (("claude background", "bg-pty-host"), ("iTerm2", "/iTerm.app/"), ("iTerm2", "/iTerm2/iTermServer"),
+             ("Terminal", "/Terminal.app/"), ("Ghostty", "/Ghostty.app/"), ("WezTerm", "/WezTerm.app/"),
+             ("kitty", "/kitty.app/"), ("Alacritty", "/Alacritty.app/"), ("Warp", "/Warp.app/"),
+             ("VS Code", "/Visual Studio Code.app/"), ("Cursor", "/Cursor.app/"), ("Zed", "/Zed.app/"))
+HOST_BINARIES = {"ghostty": "Ghostty", "wezterm-gui": "WezTerm", "kitty": "kitty", "alacritty": "Alacritty",
+                 "gnome-terminal-server": "GNOME Terminal", "konsole": "Konsole", "screen": "screen", "sshd": "ssh"}
+BACKGROUND = "claude background"
+NO_TERMINAL = "no terminal"
+# `ps` prints these for a process without a controlling terminal (macOS, Linux).
+NO_TTY = ("??", "?")
 START_HINT = ("Start agents inside tmux to attach to them later, e.g. `tmux new -s review codex`, "
               "or with `one-conv live spawn`.")
 
@@ -51,6 +66,7 @@ class Proc:
     pid: int
     ppid: int
     args: str
+    tty: str = ""
 
     @property
     def binary(self) -> str:
@@ -71,17 +87,18 @@ def parse_panes(output: str) -> list[Pane]:
 
 
 def parse_procs(output: str) -> dict[int, Proc]:
-    """`ps -axo pid=,ppid=,args=` rows by pid."""
+    """`ps -axo pid=,ppid=,tty=,args=` rows by pid."""
     procs = {}
     for line in output.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) < 2:
+        parts = line.split(None, 3)
+        if len(parts) < 3:
             continue
         try:
             pid, ppid = int(parts[0]), int(parts[1])
         except ValueError:
             continue
-        procs[pid] = Proc(pid, ppid, parts[2] if len(parts) > 2 else "")
+        tty = "" if parts[2] in NO_TTY else parts[2]
+        procs[pid] = Proc(pid, ppid, parts[3] if len(parts) > 3 else "", tty)
     return procs
 
 
@@ -99,6 +116,23 @@ def pane_of(pid: int, panes: list[Pane], procs: dict[int, Proc]) -> Pane | None:
             return None
         current = proc.ppid
     return None
+
+
+def host_of(pid: int, procs: dict[int, Proc]) -> str:
+    """Where `pid` runs outside tmux: its nearest known host ancestor and its tty, e.g. `iTerm2 ttys002`."""
+    tty = procs[pid].tty if pid in procs else ""
+    seen = set()
+    current = pid
+    while current > 1 and current not in seen and current in procs:
+        seen.add(current)
+        proc = procs[current]
+        label = next((label for label, needle in HOST_ARGS if needle in proc.args), None) \
+            or HOST_BINARIES.get(proc.binary.rstrip(":"))  # sshd retitles itself `sshd: user@pts/0`
+        if label:
+            # The background daemon's pty is private: no terminal shows it.
+            return label if label == BACKGROUND or not tty else f"{label} {tty}"
+        current = proc.ppid
+    return tty or NO_TERMINAL
 
 
 def tui_candidates(session: LiveSession, panes: list[Pane], procs: dict[int, Proc]) -> list[int]:
@@ -149,7 +183,7 @@ def list_panes() -> list[Pane]:
 
 
 def list_procs() -> dict[int, Proc]:
-    return parse_procs(_run(["ps", "-axo", "pid=,ppid=,args="]))
+    return parse_procs(_run(["ps", "-axo", "pid=,ppid=,tty=,args="]))
 
 
 def cwds_of(pids: list[int]) -> dict[int, str]:
@@ -186,9 +220,9 @@ class Snapshot:
     @classmethod
     def take(cls, sessions: list[LiveSession]) -> "Snapshot":
         panes = list_panes()
-        if not panes:
-            return cls([], {}, {}, {})
         procs = list_procs()
+        if not panes:
+            return cls([], procs, {}, {})
         harnesses = {s.harness for s in sessions if not s.pid}
         candidates = {harness: tui_candidates(LiveSession(harness, ""), panes, procs) for harness in harnesses}
         return cls(panes, procs, cwds_of(sorted({pid for pids in candidates.values() for pid in pids})), candidates)
@@ -197,6 +231,18 @@ class Snapshot:
         if not self.panes:
             return []
         return locate(session, self.panes, self.procs, self.cwds, self.candidates.get(session.harness, []))
+
+    def where(self, session: LiveSession) -> str:
+        """`tmux <pane>`, the host outside tmux (`iTerm2 ttys002`), or `-` when the process is unknown."""
+        found = self.panes_for(session)
+        if len(found) == 1:
+            return f"tmux {found[0].target}"
+        if found:
+            # Ambiguous: `live attach` lists them.
+            return f"tmux ({len(found)} panes)"
+        if session.pid and session.pid in self.procs:
+            return host_of(session.pid, self.procs)
+        return "-"
 
 
 def _spawned_pane(session: LiveSession, panes: list[Pane]) -> Pane | None:
@@ -210,19 +256,29 @@ def _spawned_pane(session: LiveSession, panes: list[Pane]) -> Pane | None:
 def find_pane(session: LiveSession) -> Pane:
     """The one pane `session` runs in; AttachError when there is none or several."""
     snapshot = Snapshot.take([session])
-    if not snapshot.panes:
-        raise AttachError(f"no tmux server runs on this machine, so {session.address} is not in a tmux pane. "
-                          + START_HINT)
     found = snapshot.panes_for(session) or [pane for pane in [_spawned_pane(session, snapshot.panes)] if pane]
     if len(found) > 1:
         listing = "\n".join(f"  {pane.target}" for pane in found)
         raise AttachError(f"{session.address} matches several tmux panes:\n{listing}\n"
                           f"Attach to one yourself: tmux attach -t <target>")
     if not found:
-        what = f"its process (pid {session.pid})" if session.pid else f"no {session.harness} process working in {session.cwd}"
-        raise AttachError(f"{session.address} is not running in any tmux pane ({what} has no tmux ancestor), "
-                          f"so there is no terminal to attach to. " + START_HINT)
+        raise AttachError(f"{session.address} {_outside_tmux(session, snapshot)}, so `live attach` cannot join it. "
+                          + START_HINT)
     return found[0]
+
+
+def _outside_tmux(session: LiveSession, snapshot: Snapshot) -> str:
+    """Why `session` has no pane, naming where it runs when that is known."""
+    if session.pid:
+        where = snapshot.where(session)
+        if where == "-":
+            return f"is gone (no process {session.pid})"
+        if where == NO_TERMINAL:
+            return "runs without a terminal"
+        return f"runs in {where}, not in a tmux pane"
+    if not snapshot.panes:
+        return "is not in a tmux pane: no tmux server runs on this machine"
+    return f"is not in a tmux pane (no {session.harness} process in a pane works in {session.cwd})"
 
 
 def attach_argv(pane: Pane, inside_tmux: bool) -> list[list[str]]:

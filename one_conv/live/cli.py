@@ -60,29 +60,33 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     def list_command(harness, as_json):
-        """List live sessions, how each one receives messages, and the tmux pane it runs in (`live attach`)."""
+        """List live sessions, how each one receives messages, and where each runs.
+
+        WHERE is `tmux SESSION:WINDOW.PANE` for an agent `live attach` can join, else the
+        terminal app and tty it runs in (`iTerm2 ttys002`), `claude background` for a
+        Claude Code background session, `no terminal`, or `-` when its process is unknown.
+        """
         sessions = router.list_all(harness)
         snapshot = attacher.Snapshot.take(sessions)
-        panes = {}
-        for s in sessions:
-            found = snapshot.panes_for(s)
-            # Several panes is ambiguous: `live attach` explains it, the listing shows none.
-            if len(found) == 1:
-                panes[s.address] = found[0].target
+        where = {s.address: snapshot.where(s) for s in sessions}
         if as_json:
-            click.echo(json.dumps([{**s.to_json(), "tmux": panes.get(s.address)} for s in sessions],
-                                  ensure_ascii=False))
+            # `tmux` holds the attachable pane alone; an ambiguous one is null.
+            panes = {s.address: found[0].target for s in sessions if len(found := snapshot.panes_for(s)) == 1}
+            click.echo(json.dumps([{**s.to_json(), "tmux": panes.get(s.address), "where": where[s.address]}
+                                   for s in sessions], ensure_ascii=False))
             return
         if not sessions:
             click.echo("No live sessions found. Sessions started before `one-conv live install` "
                        "may not be reachable (omp, Cursor, agy).", err=True)
-        width = max((len(s.address) for s in sessions), default=0)
-        tmux_width = max((len(target) for target in panes.values()), default=1)
+            return
+        width = max(len("ADDRESS"), *(len(s.address) for s in sessions))
+        where_width = max(len("WHERE"), *(len(place) for place in where.values()))
+        click.echo(f"{'ADDRESS':<{width}}  {'STATUS':<10}  {'DELIVERY':<15}  {'WHERE':<{where_width}}  TITLE")
         for s in sessions:
             # A Cursor session names its app, since the IDE and the `agent` CLI share the cursor: address.
             context = (f"[{s.product}] " if s.product else "") + (s.title or s.cwd)
             click.echo(f"{s.address:<{width}}  {s.status or '-':<10}  {s.delivery:<15}  "
-                       f"{panes.get(s.address) or '-':<{tmux_width}}  {context}")
+                       f"{where[s.address]:<{where_width}}  {context}")
 
     @live.command("attach", context_settings=HELP,
                   epilog=examples("one-conv live attach codex:01a20e30", "one-conv live attach @reviewer",

@@ -31,7 +31,7 @@ from .model import LiveSession, live_home
 SPAWNABLE = ("claude", "codex", "cursor", "omp", "agy")
 # The tools an agent needs to report, ask and follow its peers; the cloud account tools stay gated.
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
-         "find_conversations")
+         "pack_conversations", "find_conversations")
 
 MODES = ("ask", "auto", "yolo")
 # Per-harness flags for each mode; `ask` adds none. omp has no reviewed auto mode.

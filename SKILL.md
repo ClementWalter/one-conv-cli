@@ -4,7 +4,8 @@ description: >-
   Read the user's AI conversation history with one-conv. Use cloud for ChatGPT,
   Claude Chat, Codex cloud and Cowork; use local for Claude Code, Codex CLI,
   Cursor, Oh My Pi and the Antigravity CLI (agy), on this machine and in the shared archive. Discover accounts, pull cloud
-  history, list conversations, search messages and read threads. Message
+  history, list conversations, search messages, read threads and build cited
+  answer packs (token-budgeted excerpts answering a question). Message
   running Claude Code, Codex, Oh My Pi, Cursor and agy sessions with live. Local agent
   continuation and live sends require explicit --yes. Cloud authentication reuses
   authorized browser sessions without Keychain password prompts.
@@ -91,13 +92,17 @@ provider coverage, live verification and API-change handling.
 - `thread`: one object `{source, session, cwd, title, tokens, turns}`, where
   `turns` is the message list `[{ts, role, text}]` (there is no `messages` key).
 - `search`: `{ts, source, cwd, session, role, text}`
+- `pack`: one object `{question, query_words, ranking, budget, evidence, sessions, omitted,
+  freshness, redactions, warnings}`; each `evidence` item is `{id, match, role, ts,
+  age_days, stale, excerpt, truncated, turn_sha256, redactions, source, cwd, session,
+  address}`, `match` being `query` (a hit) or `answer` (the reply after a matched question)
 
 ## Commands
 
 ### Cloud history
 
 Every product exposes `connect`, `accounts`, `pull`, `chats`, `read`, `thread`, `search`,
-`find` and `unread`. Pull contacts the provider. Readers and searches inspect
+`pack`, `find` and `unread`. Pull contacts the provider. Readers and searches inspect
 saved history without contacting authentication services.
 
 `cloud chats` lists individual saved conversations across products; product
@@ -128,6 +133,7 @@ one-conv cloud claude thread QUERY --no-mark-read --json
 one-conv cloud chatgpt pull --account EMAIL --limit 10
 one-conv cloud codex pull --account EMAIL --limit 10
 one-conv cloud search QUERY --json
+one-conv cloud pack 'QUESTION' --json
 ```
 
 ### Sending into a Claude chat or Cowork session
@@ -182,6 +188,7 @@ one-conv local thread PROJECT --source codex --no-mark-read --json
 one-conv local search QUERY --json
 one-conv local search 'bridge reconnect' --ranked --json
 one-conv local search 'agent dies when the websocket drops' --semantic --json
+one-conv local pack 'why did the bridge drop messages' --max-tokens 3000
 one-conv local find QUERY --json
 one-conv local unread --json
 one-conv local skill-usage --json
@@ -198,6 +205,19 @@ no word with the query: it ranks by meaning, from a small embedding model run lo
 fused with matches on any word. Use it to describe a topic rather than recall its exact
 words; the first semantic search downloads the model (about 130 MB) and embeds history
 once. `find` matches conversation titles.
+
+`pack QUESTION` builds an answer pack: the best verbatim excerpts of past turns about
+QUESTION, each cited (source, project, session, `address`, time, SHA-256 of the turn),
+within a token budget (`--max-tokens`, default 4000; `--max-evidence` 8; `--max-sessions`
+5; `--max-excerpt-chars` 600). It ranks turns by meaning fused with their subject words
+(stopwords dropped), as `search --semantic` does; `--lexical` skips the model and ranks by
+words alone (falls back to it, warning `semantic_unavailable`, when the model is missing). It adds the reply that followed a matched question, skips
+repeats, redacts secrets and the home directory, and marks excerpts older than
+`--fresh-days` (30) `stale`. Without `--json` it prints Markdown to paste into a prompt.
+Prefer it over search plus `thread` when briefing another agent (a `live spawn` brief, a
+teleport, a handoff) or when you need what was already decided: one call, bounded
+tokens, every claim traceable. Check `warnings` before relying on it, and open an
+excerpt's context with `thread ADDRESS --around TS`. MCP: `pack_conversations`.
 
 PROJECT is a substring of the project's directory. When it matches several
 projects and none is exactly named PROJECT, `read` and `thread` exit 1 and list
@@ -467,6 +487,16 @@ one-conv local search 'rate limit' --ranked --json | jq -r '.[] | [.ts, .source,
 one-conv local search 'requests throttled by the provider' --semantic --json
 one-conv cloud search 'rate limit' --json
 ```
+
+### "Brief an agent with what we already know about X"
+
+```bash
+{ echo 'Fix the duplicate-upload bug. What we already know, cited:'; echo
+  one-conv local pack 'how the relay archive handles conflicting uploads' --max-tokens 3000; } > brief.md
+one-conv live spawn claude --cwd ../project --brief-file brief.md --yes
+```
+
+Quote the pack's `[E…]` citations in the brief rather than paraphrasing them.
 
 ### "Read the latest Claude Code session in this project"
 

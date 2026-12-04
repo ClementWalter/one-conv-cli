@@ -3273,16 +3273,19 @@ def _index_identity(handle):
     return f"{handle.source}:{handle.composer_id or handle.uuid}", repr(handle.mtime)
 
 
-def _ranked_search(needles, sessions, candidates, limit, complete_sources, semantic_query=None):
-    """Best `limit` turns holding every needle, from the persistent index refreshed for changed sessions.
+def _search_index():
+    from one_conv.ranking import SearchIndex
+    return SearchIndex(Path(os.environ.get("ONE_CONV_SEARCH_INDEX", str(STATE_DIR / SEARCH_INDEX))))
+
+
+def _indexed_scope(index, sessions, candidates, complete_sources, keep_indexed_archive):
+    """Sessions in scope keyed by index key, after re-indexing those that changed.
 
     Archived sessions are indexed only once the hub lists them as candidates, so a search never
-    downloads the whole archive. `complete_sources`, when `sessions` lists every session of those
-    sources, drops their indexed sessions that no longer exist. With `semantic_query`, turns rank by
-    meaning fused with BM25 over any needle, and already indexed archived sessions stay in scope.
+    downloads the whole archive; `keep_indexed_archive` also keeps archived sessions already indexed.
+    `complete_sources`, when `sessions` lists every session of those sources, drops their indexed
+    sessions that no longer exist.
     """
-    from one_conv.ranking import SearchIndex, snippet
-    index = SearchIndex(Path(os.environ.get("ONE_CONV_SEARCH_INDEX", str(STATE_DIR / SEARCH_INDEX))))
     stamps = index.stamps()
     scope, present = {}, set()
     for h in sessions:
@@ -3291,7 +3294,7 @@ def _ranked_search(needles, sessions, candidates, limit, complete_sources, seman
         except OSError:  # Deleted since it was listed.
             continue
         present.add(key)
-        if h.archive and h.archive["key"] not in candidates and not (semantic_query and stamps.get(key) == stamp):
+        if h.archive and h.archive["key"] not in candidates and not (keep_indexed_archive and stamps.get(key) == stamp):
             continue
         if stamps.get(key) != stamp:
             try:
@@ -3304,6 +3307,18 @@ def _ranked_search(needles, sessions, candidates, limit, complete_sources, seman
         scope[key] = h
     if complete_sources:
         index.forget(complete_sources, present)
+    return scope
+
+
+def _ranked_search(needles, sessions, candidates, limit, complete_sources, semantic_query=None):
+    """Best `limit` turns holding every needle, from the persistent index refreshed for changed sessions.
+
+    With `semantic_query`, turns rank by meaning fused with BM25 over any needle, and already
+    indexed archived sessions stay in scope.
+    """
+    from one_conv.ranking import snippet
+    index = _search_index()
+    scope = _indexed_scope(index, sessions, candidates, complete_sources, semantic_query is not None)
     if semantic_query is None:
         hits = index.top(needles, scope, limit)
     else:
@@ -3311,6 +3326,27 @@ def _ranked_search(needles, sessions, candidates, limit, complete_sources, seman
         _embed_pending(index, model, scope)
         hits = index.hybrid(needles, model.encode([semantic_query])[0], scope, limit)
     return [_search_row(scope[key], ts, role, snippet(text, needles)) for key, ts, role, text in hits]
+
+
+def _archive_candidates(needles, sessions, any_word):
+    """Keys of archived conversations holding every needle (any needle with `any_word`), from the hub."""
+    archive = _archive_state()
+    if not archive or not any(h.archive for h in sessions):
+        return set()
+    if archive["offline"]:
+        log.warning("Archived conversations were not searched.")
+        return set()
+    from one_conv.archive import ArchiveError
+    from concurrent.futures import ThreadPoolExecutor
+    try:  # Copies are merged on the full listing; only archived ones holding the needles are read.
+        # One hub round trip per needle; in parallel, a several-word query costs about one.
+        with ThreadPoolExecutor(len(needles)) as pool:
+            listings = list(pool.map(lambda needle: {row["key"] for row in archive["client"].list_conversations(query=needle)},
+                                     needles))
+    except ArchiveError as error:
+        log.warning("%s Archived conversations were not searched.", error)
+        return set()
+    return set.union(*listings) if any_word else set.intersection(*listings)
 
 
 @cli.command(epilog="\b\nExamples:\n  one-conv search 'rate limit' --json\n  one-conv search 'bridge reconnect' --ranked --limit 10\n"
@@ -3354,22 +3390,8 @@ def search(text: str, source_filter: str | None, project_query: str | None, limi
     if ranked and not needles:
         raise click.BadParameter("The query holds no word to rank.", param_hint="TEXT")
     sessions = _sessions_for_scope(project_query, sources)
-    archive = _archive_state()
-    candidates = set()
-    if archive and archive["offline"] and any(h.archive for h in sessions):
-        log.warning("Archived conversations were not searched.")
-    elif archive and any(h.archive for h in sessions):
-        from one_conv.archive import ArchiveError
-        from concurrent.futures import ThreadPoolExecutor
-        try:  # Copies are merged on the full listing; only archived ones holding every needle are read.
-            # One hub round trip per needle; in parallel, a several-word query costs about one.
-            with ThreadPoolExecutor(len(needles)) as pool:
-                listings = list(pool.map(lambda needle: {row["key"] for row in archive["client"].list_conversations(query=needle)},
-                                         needles))
-            # A semantic hit needs only one word in common with the query, or none.
-            candidates = set.union(*listings) if semantic else set.intersection(*listings)
-        except ArchiveError as error:
-            log.warning("%s Archived conversations were not searched.", error)
+    # A semantic hit needs only one word in common with the query, or none.
+    candidates = _archive_candidates(needles, sessions, any_word=semantic)
     if ranked:
         results = _ranked_search(needles, sessions, candidates, limit, () if project_query else sources,
                                  text if semantic else None)
@@ -3386,6 +3408,94 @@ def search(text: str, source_filter: str | None, project_query: str | None, limi
         return
     for r in results:
         click.echo(f"{_local_ts(r['ts'])}  [{r['source']}]  {r['cwd']}  [{r['session'][:8]}]  {r['role']}: {r['text']}")
+
+
+# Candidate turns ranked per evidence slot: enough to survive duplicates, caps and the budget.
+PACK_DEPTH_PER_EVIDENCE = 6
+
+
+@cli.command(hidden=True, epilog="\b\nExamples:\n  one-conv local pack 'why did the bridge drop messages'\n"
+                                  "  one-conv local pack 'how do we deploy the relay' --max-tokens 2000 --json")
+@click.argument("question")
+@_SOURCE_OPTION
+@click.option("--project", "project_query", help="Restrict to projects matching this query (default: all).")
+@click.option("--lexical", is_flag=True, help="Rank by the question's words only, without the embedding model.")
+@click.option("--max-tokens", default=4000, show_default=True, type=click.IntRange(min=200),
+              help="Token budget of the whole pack (characters / 4).")
+@click.option("--max-evidence", default=8, show_default=True, type=click.IntRange(min=1), help="Most excerpts kept.")
+@click.option("--max-sessions", default=5, show_default=True, type=click.IntRange(min=1),
+              help="Most distinct sessions the excerpts come from.")
+@click.option("--max-excerpt-chars", default=600, show_default=True, type=click.IntRange(min=80),
+              help="Longest excerpt of one turn.")
+@click.option("--fresh-days", default=30, show_default=True, type=click.IntRange(min=1),
+              help="Excerpts older than this many days are marked stale.")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+def pack(question: str, source_filter: str | None, project_query: str | None, lexical: bool, max_tokens: int,
+         max_evidence: int, max_sessions: int, max_excerpt_chars: int, fresh_days: int, as_json: bool) -> None:
+    """Build an answer pack: cited verbatim excerpts of past turns about QUESTION, within a token budget.
+
+    Hand a pack to another agent instead of making it search and read whole
+    conversations. Turns are ranked by closeness in meaning to QUESTION fused
+    with BM25 over its subject words, as in `search --semantic`; --lexical
+    ranks by the words alone, broadest coverage of them first. Without the
+    embedding model (offline first run) the pack falls back to words and warns
+    `semantic_unavailable`. Turns are then taken best first while they fit
+    --max-tokens, --max-evidence and --max-sessions; a turn repeating one
+    already taken is skipped. A matching
+    user turn brings the reply that followed it, so a question carries its
+    answer. Excerpts are quotes, never summaries: each cites its source,
+    project, session (and live address for agent sessions), time and the
+    SHA-256 of the whole turn. Secrets (API keys, tokens, private keys,
+    password assignments) and the home directory are redacted. Excerpts older
+    than --fresh-days are marked stale. Without --json the pack prints as
+    Markdown, ready to paste into a prompt.
+    """
+    from one_conv import pack as packing
+    from one_conv.ranking import words
+
+    needles = packing.topic_words(words(question))
+    if not needles:
+        raise click.BadParameter("The question holds no word to rank.", param_hint="QUESTION")
+    limits = packing.Limits(max_tokens, max_evidence, max_sessions, max_excerpt_chars, fresh_days)
+    sources = selected_sources(source_filter, SOURCES)
+    sessions = _sessions_for_scope(project_query, sources)
+    candidates = _archive_candidates(needles, sessions, any_word=True)
+    index = _search_index()
+    scope = _indexed_scope(index, sessions, candidates, () if project_query else sources, keep_indexed_archive=True)
+    vector, fallback = None, []
+    if not lexical:
+        try:
+            model = _semantic_model()
+        except (click.ClickException, OSError) as error:  # Words still answer; the pack says it lost meaning ranking.
+            log.warning("%s Ranking by words only.", getattr(error, "message", error))
+            fallback = ["semantic_unavailable"]
+        else:
+            _embed_pending(index, model, scope)
+            vector = model.encode([question])[0]
+    depth = max_evidence * PACK_DEPTH_PER_EVIDENCE
+
+    def offered(row, match):
+        turn_id, key, ts, role, text = row
+        citation = {name: value for name, value in _search_row(scope[key], ts, role, "").items()
+                    if name not in ("ts", "role", "text")}
+        return packing.Turn(turn_id, key, ts, role, text, citation, match)
+
+    rows = index.best(needles, vector, scope, depth)
+    if vector is None:  # A semantic hit may share no word with the question, so only word ranking is reordered.
+        rows = packing.by_coverage(rows, needles)
+    ranked = []
+    for row in rows:
+        ranked.append(offered(row, "query"))
+        # A matched question is worth little without its answer, which may share no word with it.
+        if row[3] == "user" and (reply := index.following(row[0])) and reply[3] == "assistant":
+            ranked.append(offered(reply, "answer"))
+    result = packing.build(question, needles, ranked, limits)
+    result["ranking"] = "lexical" if vector is None else "semantic"
+    result["warnings"] += fallback
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False))
+        return
+    click.echo(packing.render(result))
 
 
 @cli.command(epilog="\b\nExamples:\n  one-conv unread --json\n  one-conv unread --project PROJECT --limit 10")

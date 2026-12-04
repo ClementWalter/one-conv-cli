@@ -179,6 +179,7 @@ announce the mode on stderr, keeping JSON stdout suitable for pipelines.
 | `cloud chats` | List saved conversations; no fetch |
 | `cloud read ID` | Read a saved conversation; no fetch |
 | `cloud search TEXT` | Search saved message text; no fetch |
+| `cloud pack QUESTION` | Cited excerpts of saved messages answering QUESTION; no fetch |
 | `cloud find TEXT` | Find saved conversations by title; no fetch |
 | `cloud chats --refresh` | Refresh accessible accounts, then list |
 | `cloud read ID --refresh` | Refresh accessible accounts, then read the saved conversation |
@@ -222,7 +223,7 @@ selects the account when only one is accessible.
 
 For one product, use `cloud chatgpt`, `cloud claude`, `cloud codex`, or
 `cloud cowork`. Each has `connect`, `accounts`, `pull`, `chats`, `read`,
-`thread`, `search`, `find`, and `unread`. Product readers accept `--refresh`.
+`thread`, `search`, `pack`, `find`, and `unread`. Product readers accept `--refresh`.
 
 Shared commands accept `--source` with the stored names `chatgpt`,
 `claude-chat`, `codex-cloud`, or `cowork-cloud`. On `cloud chats --refresh`,
@@ -242,6 +243,7 @@ one-conv local thread PROJECT
 one-conv local search TEXT
 one-conv local search 'bridge reconnect' --ranked
 one-conv local search 'agent dies when the websocket drops' --semantic
+one-conv local pack 'why did the bridge drop messages'
 ```
 
 `local search` matches TEXT as one exact substring, newest first. `--ranked` matches
@@ -261,6 +263,55 @@ fusion of their similarity to TEXT and BM25 over turns holding any word of TEXT.
 The first semantic search embeds every indexed turn, a few thousand per second;
 later ones embed only new turns. Archived conversations join when the hub lists
 them for any word of TEXT, and stay searchable once indexed.
+
+### Answer packs
+
+`pack` answers "what do we already know about QUESTION" in a few thousand tokens,
+so an agent can be briefed without searching and reading whole conversations:
+
+```bash
+one-conv local pack 'why did the bridge drop messages'
+one-conv local pack 'how do we deploy the relay' --max-tokens 2000 --json
+one-conv local pack 'relay archive conflict' --lexical
+one-conv cloud pack 'mortgage rate we were offered'
+```
+
+It ranks turns as `search --semantic` does: closeness in meaning to QUESTION,
+fused with BM25 over its subject words (stopwords such as "why" or "the" are
+dropped), from the same index and local embedding model. `--lexical` ranks by
+the words alone, turns covering more of them first, and needs no model. When the
+model cannot be downloaded (an offline first run), the pack falls back to words
+and adds the `semantic_unavailable` warning; the JSON `ranking` key says which ran. A matching user turn brings
+the reply that followed it, since an answer often shares no word with its
+question. Turns are then taken best first while they fit:
+
+| Option | Default | Bound |
+| --- | --- | --- |
+| `--max-tokens` | 4000 | The whole pack, estimated as characters / 4 |
+| `--max-evidence` | 8 | Excerpts kept |
+| `--max-sessions` | 5 | Distinct sessions the excerpts come from |
+| `--max-excerpt-chars` | 600 | One excerpt, cut around the first query word (from the start for a reply) |
+| `--fresh-days` | 30 | Older excerpts are marked `stale` |
+
+A turn already taken, or with the same text as one, is skipped. Excerpts are
+verbatim quotes, never summaries. Secrets (API keys, GitHub, Slack and AWS
+tokens, bearer tokens, JWTs, private keys, `password=`-style assignments) and the
+home directory are redacted. Without `--json` the pack prints as Markdown,
+ready to paste into a prompt: each excerpt `[E1]`, `[E2]`… is a blockquote under
+its time, address (or source, project and session) and role. `--json` returns
+one object:
+
+| Key | Holds |
+| --- | --- |
+| `evidence` | `{id, match, role, ts, age_days, stale, excerpt, truncated, turn_sha256, redactions, source, cwd, session, address}`; `match` is `query` for a hit, `answer` for the reply after a matched question; `turn_sha256` is the first 16 hex digits of the SHA-256 of the whole turn |
+| `budget` | The limits and `used_tokens` |
+| `omitted` | Turns left out: `duplicates`, `over_budget`, `session_cap`, `evidence_cap` |
+| `freshness` | `fresh_days`, `stale_count`, `newest`, `oldest` |
+| `ranking` | `semantic` or `lexical` |
+| `warnings` | Any of `no_evidence_found`, `redactions_applied`, `stale_evidence`, `trimmed_to_budget`, `semantic_unavailable` |
+
+To read around an excerpt, pass its `address` (or project and `session`) to
+`local thread` with `--around` set to its `ts`.
 
 Replace `PROJECT` with a name from the listing. `local read` lists its sessions;
 `local thread` reads the newest one. Choose another with `--session ID` or
@@ -407,7 +458,7 @@ exits non-zero. Arguments after `--` go to the harness.
 
 The one-conv tools are pre-approved (`send_message`, `set_name`,
 `list_live_sessions`, `read_conversation`, `search_conversations`,
-`find_conversations`). `--mode` sets the shell and edit approvals:
+`pack_conversations`, `find_conversations`). `--mode` sets the shell and edit approvals:
 
 | `--mode` | Claude Code | Codex | Cursor | omp | agy |
 | --- | --- | --- | --- | --- | --- |
@@ -976,6 +1027,7 @@ chat interface or open a network port. It uses the
 | `list_chats` | Cloud conversations or local projects |
 | `read_conversation` | Cloud ID/title, or local project with optional session ID |
 | `search_conversations` | Search saved message text |
+| `pack_conversations` | Answer pack: cited, redacted, token-budgeted excerpts answering a question (local by default) |
 | `find_conversations` | Find conversations by title |
 | `list_accounts` | Saved cloud account groups, without checking login validity |
 | `list_live_sessions` | Running agent sessions and their message addresses |

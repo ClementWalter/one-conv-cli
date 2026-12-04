@@ -24,15 +24,15 @@ def words(text):
     return list(dict.fromkeys(re.findall(r"\w+", text.lower())))
 
 
-def snippet(text, needles):
-    """One line of `text` of at most SNIPPET_CHARS, centred on the first needle found."""
+def snippet(text, needles, chars=SNIPPET_CHARS):
+    """One line of `text` of at most `chars`, the first needle found two fifths of the way in."""
     line = text.replace("\n", " ")
-    if len(line) <= SNIPPET_CHARS:
+    if len(line) <= chars:
         return line
     lowered = line.lower()
     found = [index for index in (lowered.find(needle) for needle in needles) if index >= 0]
-    start = max(0, min(found, default=0) - 80)
-    return ("…" if start else "") + line[start:start + SNIPPET_CHARS] + "…"
+    start = max(0, min(found, default=0) - chars * 2 // 5)
+    return ("…" if start else "") + line[start:start + chars] + "…"
 
 
 class SearchIndex:
@@ -103,10 +103,10 @@ class SearchIndex:
             " WHERE turn_text MATCH ? AND turns.key IN (SELECT key FROM temp.scope)"
             " ORDER BY bm25(turn_text), turns.ts DESC LIMIT ?", (expression, limit))]
 
-    def _rows(self, ids):
-        """(key, ts, role, text) of turn `ids`, in their order."""
+    def _rows(self, ids, with_id=False):
+        """(key, ts, role, text) of turn `ids`, in their order; `with_id` prepends each turn's id."""
         marks = ",".join("?" * len(ids))
-        found = {row[0]: row[1:] for row in self.db.execute(
+        found = {row[0]: row if with_id else row[1:] for row in self.db.execute(
             "SELECT turns.id, turns.key, turns.ts, turns.role, turn_text.text FROM turns"
             f" JOIN turn_text ON turn_text.rowid = turns.id WHERE turns.id IN ({marks})", ids)}
         return [found[turn] for turn in ids]
@@ -151,10 +151,30 @@ class SearchIndex:
         reciprocal rank fusion merges the two lists, so a turn need not share a word with the query.
         """
         self._scope(keys)
+        return self._rows(self._fused(terms, vector, limit))
+
+    def _fused(self, terms, vector, limit):
+        """Turn ids of the scope fused by reciprocal rank from BM25 over any term and embedding closeness."""
         depth = max(FUSION_DEPTH, limit)
         scores = {}
         for ranked, weight in ((self._lexical(terms, " OR ", depth) if terms else [], LEXICAL_WEIGHT),
                                (self._nearest(vector, depth), SEMANTIC_WEIGHT)):
             for rank, turn in enumerate(ranked):
                 scores[turn] = scores.get(turn, 0.0) + weight / (FUSION_K + rank + 1)
-        return self._rows(sorted(scores, key=lambda turn: -scores[turn])[:limit])
+        return sorted(scores, key=lambda turn: -scores[turn])[:limit]
+
+    def best(self, terms, vector, keys, limit):
+        """(id, key, ts, role, text) of the turns of sessions in `keys` best matching any term, best first.
+
+        With a `vector`, embedding closeness is fused in as in `hybrid`; without one, BM25 alone ranks.
+        """
+        self._scope(keys)
+        ids = self._fused(terms, vector, limit) if vector is not None else self._lexical(terms, " OR ", limit)
+        return self._rows(ids, with_id=True)
+
+    def following(self, turn):
+        """(id, key, ts, role, text) of the turn after `turn` in its session, or None for its last turn."""
+        # Turns of one session are inserted in order, so the next id of the same key is the next turn.
+        row = self.db.execute("SELECT next.id FROM turns AS this JOIN turns AS next ON next.key = this.key"
+                              " WHERE this.id = ? AND next.id > this.id ORDER BY next.id LIMIT 1", (turn,)).fetchone()
+        return self._rows([row[0]], with_id=True)[0] if row else None

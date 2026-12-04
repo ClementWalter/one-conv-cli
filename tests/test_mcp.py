@@ -80,6 +80,32 @@ def test_semantic_search_waits_for_a_first_embedding(reader_stub):
     assert reader_stub[0][1]["timeout"] == 300
 
 
+def test_pack_passes_its_budget(reader_stub):
+    mcp_server.read_cli("local", "pack", query="relay drop", max_tokens=2000)
+    assert reader_stub[0][0][reader_stub[0][0].index("--max-tokens") + 1] == "2000"
+
+
+def test_pack_has_no_row_limit(reader_stub):
+    mcp_server.read_cli("local", "pack", query="relay drop")
+    assert "--limit" not in reader_stub[0][0]
+
+
+def test_lexical_pack_passes_its_flag(reader_stub):
+    mcp_server.read_cli("local", "pack", query="relay drop", lexical=True)
+    assert "--lexical" in reader_stub[0][0]
+
+
+def test_pack_waits_for_a_first_index(reader_stub):
+    mcp_server.read_cli("local", "pack", query="relay drop")
+    assert reader_stub[0][1]["timeout"] == 300
+
+
+@pytest.mark.parametrize("budget", [{"max_tokens": 100}, {"max_evidence": 0}, {"max_sessions": 51}])
+def test_pack_rejects_an_out_of_range_budget(budget):
+    with pytest.raises(ToolError):
+        mcp_server.read_cli("local", "pack", query="relay drop", **budget)
+
+
 def test_local_read_uses_thread(reader_stub):
     mcp_server.read_cli("local", "read", query="project", session="abc")
     assert reader_stub[0][0][4] == "thread"
@@ -141,7 +167,8 @@ def protocol_call(cache, tool, arguments):
 def test_stdio_discovers_tools(saved_history):
     result = protocol_call(saved_history, None, {})
     assert {tool.name for tool in result.tools} == {
-        "list_chats", "read_conversation", "search_conversations", "find_conversations", "list_accounts",
+        "list_chats", "read_conversation", "search_conversations", "pack_conversations", "find_conversations",
+        "list_accounts",
         "list_live_sessions", "send_message", "set_name", "read_user_inbox", "share_session", "teleport",
         "board_topics", "board_read", "board_post", "board_search",
     }
@@ -151,6 +178,7 @@ def test_stdio_discovers_tools(saved_history):
     ("list_chats", {}), ("read_conversation", {"query": "mcp-example"}),
     ("search_conversations", {"query": "Hello MCP"}),
     ("find_conversations", {"query": "MCP example"}),
+    ("pack_conversations", {"question": "Hello MCP", "namespace": "cloud", "lexical": True}),
 ])
 def test_stdio_reads_saved_history(saved_history, tool, arguments):
     result = protocol_call(saved_history, tool, {"source": "claude-chat", **arguments})
@@ -171,7 +199,7 @@ def test_generated_config_starts_server():
         async with Client(StdioServerParameters(**config)) as client:
             return await client.list_tools()
 
-    assert len(asyncio.run(discover()).tools) == 15
+    assert len(asyncio.run(discover()).tools) == 16
 
 
 def test_stdio_send_message_names_codex_caller_from_tool_meta(tmp_path):

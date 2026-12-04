@@ -253,6 +253,17 @@ def _spawned_pane(session: LiveSession, panes: list[Pane]) -> Pane | None:
     return None
 
 
+def exact_pane(session: LiveSession) -> Pane | None:
+    """The pane named by the session's id in its TUI's arguments or by `live spawn`'s record; never a folder guess."""
+    snapshot = Snapshot.take([session])
+    named = [pid for pid in snapshot.candidates.get(session.harness, [])
+             if session.id in snapshot.procs[pid].args.split()]
+    found = {pane for pid in named if (pane := pane_of(pid, snapshot.panes, snapshot.procs)) is not None}
+    if len(found) > 1:
+        return None
+    return next(iter(found), None) or _spawned_pane(session, snapshot.panes)
+
+
 def find_pane(session: LiveSession) -> Pane:
     """The one pane `session` runs in; AttachError when there is none or several."""
     snapshot = Snapshot.take([session])

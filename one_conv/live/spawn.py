@@ -176,6 +176,8 @@ class Spawned:
     address: str = ""
     by: str = ""
     started: float = 0.0
+    # Session ids of the harness running before the start; None in rows from older spawners.
+    before: list[str] | None = None
 
 
 def registry_path() -> Path:
@@ -205,6 +207,28 @@ def record(row: Spawned) -> None:
     registry = load_registry()
     registry[row.tmux] = row
     save_registry(registry)
+
+
+def claim_addresses(registry: dict[str, Spawned], sessions: Callable[[str], list[LiveSession]]) -> None:
+    """Give each running agent recorded without an address the session it registered after spawn gave up.
+
+    An agent held on a prompt past the timeout registers once someone answers it; it is the
+    session spawn did not see before the start, working in its folder and not yet claimed.
+    """
+    claimed = {row.address for row in registry.values() if row.address}
+    changed = False
+    for row in sorted(registry.values(), key=lambda row: row.started):
+        if row.address or row.before is None or not tmux_taken(row.tmux):
+            continue
+        seen = set(row.before)
+        session = next((session for session in sessions(row.harness) if session.id not in seen
+                        and session.address not in claimed and _same_dir(session.cwd, row.cwd)), None)
+        if session:
+            row.address = session.address
+            claimed.add(session.address)
+            changed = True
+    if changed:
+        save_registry(registry)
 
 
 def find(target: str, registry: dict[str, Spawned], resolved: str | None) -> list[Spawned]:

@@ -477,6 +477,8 @@ one-conv live stop --all --yes
 `live stop` kills the agent's tmux session and forgets it; its conversation stays
 readable with `one-conv local`. It only stops agents `live spawn` started on this
 machine, recorded in `spawned.json` in the live folder, and refuses any other session.
+An agent that registers after `live spawn` gave up, once someone answers its prompt,
+gets its address there at the next `live stop`.
 
 | Harness | One-conv tools approved by | Working folder |
 | --- | --- | --- |

@@ -482,7 +482,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         except (RuntimeError, OSError) as error:
             raise click.ClickException(str(error)) from None
         # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
-        row = spawn.Spawned(name, harness, cwd, "", sender.address if sender else "", time.time())
+        row = spawn.Spawned(name, harness, cwd, "", sender.address if sender else "", time.time(), sorted(before))
         spawn.record(row)
         session = spawn.wait_for(adapter.list_sessions, before, cwd, timeout, lambda: spawn.tmux_taken(name))
         if session is None:
@@ -514,6 +514,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         are refused: stop those yourself.
         """
         registry = spawn.load_registry()
+        spawn.claim_addresses(registry, router.list_all)
         if not targets and not stop_all:
             rows = [{**vars(row), "running": spawn.tmux_taken(row.tmux)} for row in registry.values()]
             if as_json:

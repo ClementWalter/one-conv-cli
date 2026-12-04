@@ -3,3 +3,5 @@
 6a81718656fc2f8ae462d76a6d7bc5f55cc28a7b:one_conv/control/worker_bootstrap.py:generic-api-key:158
 # The public SHA-256 of the semantic search model's tokenizer.json: a "tokenizer" key, not a secret.
 d726ec0c656e7c90c94c6ec3018d9ef198c5a7f3:one_conv/semantic.py:generic-api-key:23
+# A fake "api_key" assignment the answer-pack redaction test must redact: not a secret.
+a8a6cee31094bfd5756b9cc5f9c73e8d464a25ea:tests/test_pack.py:generic-api-key:71

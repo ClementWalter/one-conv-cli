@@ -310,12 +310,18 @@ def run_stub(monkeypatch):
     return calls
 
 
-def test_codex_delivers_through_codex_queue(run_stub):
+@pytest.fixture
+def no_pane(monkeypatch):
+    """The Codex thread runs in no tmux pane one-conv can name."""
+    monkeypatch.setattr(codex.attach, "exact_pane", lambda session: None)
+
+
+def test_codex_delivers_through_codex_queue(run_stub, no_pane):
     codex.deliver(LiveSession("codex", THREAD, status="loaded"), "hello")
     assert run_stub[0][0] == ["codex", "queue", "--thread", THREAD, "--message", "hello"]
 
 
-def test_codex_reports_queue_for_unloaded_thread(run_stub):
+def test_codex_reports_queue_for_unloaded_thread(run_stub, no_pane):
     status = codex.deliver(LiveSession("codex", THREAD, status="not loaded"), "hello")
     assert status == "queued until the thread is resumed"
 

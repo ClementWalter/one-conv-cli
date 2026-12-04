@@ -198,6 +198,7 @@ def test_native_context_does_not_replace_existing_user_title(home, lock, monkeyp
 
 @pytest.mark.parametrize("status", ["idle", "busy"])
 def test_native_runtime_session_still_delivers_to_codex_queue(monkeypatch, status):
+    monkeypatch.setattr(codex.attach, "exact_pane", lambda session: None)
     monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "Queued", ""))
     assert codex.deliver(LiveSession("codex", THREAD, status=status), "synthetic message") == "delivered"
 

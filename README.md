@@ -416,7 +416,7 @@ shows the same inbox; without a relay they stay on this machine.
 | Harness | Delivery | Reaches an idle session? | Installed by `live install` |
 | --- | --- | --- | --- |
 | Claude Code | Session inbox socket (`~/.claude/sessions/<pid>.json`) | Yes | MCP server (user scope) and `"crossSessionInbound": "accept"` |
-| Codex | `codex queue` | Yes; an unloaded thread gets it on its next resume | MCP server |
+| Codex | Typed into the TUI's composer when its tmux pane is known (`live spawn`, `codex resume <id>`) and the composer is empty, so a busy agent takes it at its next tool boundary; otherwise `codex queue`, which a busy TUI only reads once its turn ends | Yes; an unloaded thread gets it on its next resume | MCP server |
 | Oh My Pi | Extension inbox (`~/.omp/agent/extensions/one-conv-live.ts`) | Yes | Extension, which also adds a `one_conv_send` tool |
 | Cursor | `stop` hook follow-up | No: the message waits until a turn ends | MCP server, `~/.cursor/hooks.json` hook and the one-conv tool allowlist in `~/.cursor/cli-config.json` |
 | agy | Its language server's `SendUserCascadeMessage` when started with `one-conv live agy`; otherwise lifecycle hooks | Started with `one-conv live agy`: yes. Otherwise no: the message waits for the next model call or turn end | MCP server and `one-conv-live` hooks in `~/.gemini/config/` |

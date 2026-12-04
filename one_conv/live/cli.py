@@ -497,7 +497,8 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
         row = spawn.Spawned(name, harness, cwd, "", sender.address if sender else "", time.time(), sorted(before))
         spawn.record(row)
-        session = spawn.wait_for(adapter.list_sessions, before, cwd, timeout, lambda: spawn.tmux_taken(name))
+        session = spawn.wait_for(adapter.list_sessions, before, cwd, timeout, lambda: spawn.tmux_taken(name),
+                                 on_poll=spawn.prompt_answerer(name, harness))
         if session is None:
             state = "is still running" if spawn.tmux_taken(name) else "exited"
             raise click.ClickException(

@@ -456,6 +456,12 @@ caller's address so the agent reports back with `send_message`. It returns once
 the new session shows in `live ls`; otherwise it prints the agent's screen and
 exits non-zero. Arguments after `--` go to the harness.
 
+A Claude Code subagent cannot lead peers: it shares its parent's process and
+environment, so its replies would reach the parent's conversation. `live whoami`,
+`live send` and `live spawn` find the in-flight Bash call in the subagent's
+transcript and refuse; start the lead with `live spawn claude` instead. A
+subagent calling the MCP tools has no shell to match and is not detected.
+
 The one-conv tools are pre-approved (`send_message`, `set_name`,
 `list_live_sessions`, `read_conversation`, `search_conversations`,
 `pack_conversations`, `find_conversations`). `--mode` sets the shell and edit approvals:

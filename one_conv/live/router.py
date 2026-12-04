@@ -154,6 +154,32 @@ def whoami(explicit: str | None = None, meta: dict | None = None, pid: int | Non
     return None
 
 
+def _command_line(pid: int) -> str:
+    return subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], check=False, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def subagent_caller(pid: int | None = None) -> str | None:
+    """The Claude Code subagent whose Bash tool started this process, else None.
+
+    A subagent has no live address: whoami names its parent session, which receives every
+    reply. The shell Claude Code started is matched against the in-flight Bash calls of its
+    transcripts. MCP tool calls carry no shell, so a subagent calling them is not detected.
+    """
+    current, shell = pid or os.getpid(), None
+    for _ in range(32):
+        session = claude.session_for_pid(current)
+        if session:
+            return claude.subagent_running(session, _command_line(shell)) if shell else None
+        if omp.session_for_pid(current) or agy.session_for_pid(current):
+            return None
+        step = _process(current)
+        if step is None or step[0] <= 1 or step[1] in ("codex", "cursor-agent", "agy"):
+            return None
+        shell, current = current, step[0]
+    return None
+
+
 def resolve(target: str, sessions: list[LiveSession] | None = None,
             exclude: LiveSession | None = None) -> LiveSession:
     """Match an address, id prefix, then title/cwd substring; `exclude` drops the sender first."""

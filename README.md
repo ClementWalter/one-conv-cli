@@ -494,6 +494,10 @@ gets its address there at the next `live stop`.
 | omp | Not pre-approved: its own approval settings apply | As omp decides |
 | agy | Not pre-approved: its own approval settings apply | As agy decides; started with `--csrf_token` like `live agy` |
 
+When Codex asks to review hooks that are new or changed, spawn answers "Continue
+without trusting": those hooks stay off for that agent and nothing gets trusted.
+Trust them yourself in an interactive `codex` to have spawned agents run them.
+
 ### Attaching to an agent
 
 ```bash

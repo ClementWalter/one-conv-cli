@@ -11,6 +11,10 @@ cannot answer; before starting claude, ~/.claude.json gets onboarding marked don
 when none is set) and the working directory trusted. Its bypass-permissions warning is left for
 the person to accept once on that machine.
 
+Codex asks before running hooks that are new or changed since they were last trusted. Spawn
+answers "Continue without trusting": those hooks stay off for the agent and nothing is trusted.
+Codex's only flag for it, `--dangerously-bypass-hook-trust`, would run hooks nobody vetted.
+
 Every spawned agent is recorded in `spawned.json` under the live folder, keyed by its tmux session,
 so `live stop` can end it later and refuses to touch sessions it did not start.
 """
@@ -32,6 +36,9 @@ SPAWNABLE = ("claude", "codex", "cursor", "omp", "agy")
 # The tools an agent needs to report, ask and follow its peers; the cloud account tools stay gated.
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
          "pack_conversations", "find_conversations")
+
+# Per harness: text of a start-up prompt that blocks registration, and the keys that pick its safe choice.
+STARTUP_PROMPTS = {"codex": ("Continue without trusting", "3")}
 
 MODES = ("ask", "auto", "yolo")
 # Per-harness flags for each mode; `ask` adds none. omp has no reviewed auto mode.
@@ -150,13 +157,27 @@ def screen(name: str, lines: int = 15) -> str:
     return "\n".join([line for line in output.splitlines() if line.strip()][-lines:])
 
 
+def prompt_answerer(name: str, harness: str) -> Callable[[], None]:
+    """Answers, once, the start-up prompt `harness` shows in tmux session `name` before it registers."""
+    prompt = STARTUP_PROMPTS.get(harness)
+    answered = False
+
+    def answer() -> None:
+        nonlocal answered
+        if prompt and not answered and prompt[0] in screen(name, lines=40):
+            _tmux("send-keys", "-t", f"={name}:", prompt[1])
+            answered = True
+    return answer
+
+
 def _same_dir(left: str, right: str) -> bool:
     return bool(left) and os.path.realpath(left) == os.path.realpath(right)
 
 
 def wait_for(list_sessions: Callable[[], list[LiveSession]], before: set[str], cwd: str, timeout: float,
              alive: Callable[[], bool], poll: float = 1.0, sleep: Callable[[float], None] = time.sleep,
-             clock: Callable[[], float] = time.monotonic) -> LiveSession | None:
+             clock: Callable[[], float] = time.monotonic,
+             on_poll: Callable[[], None] = lambda: None) -> LiveSession | None:
     """The first session that was not running before and works in `cwd`; None at timeout or once the pane is gone."""
     deadline = clock() + timeout
     while True:
@@ -165,6 +186,7 @@ def wait_for(list_sessions: Callable[[], list[LiveSession]], before: set[str], c
                 return session
         if clock() >= deadline or not alive():
             return None
+        on_poll()
         sleep(poll)
 
 

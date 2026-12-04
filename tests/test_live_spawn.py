@@ -142,6 +142,55 @@ def test_wait_stops_once_the_pane_is_gone(tmp_path):
     assert spawn.wait_for(lambda: [], set(), str(tmp_path), 60, lambda: False, sleep=lambda s: None) is None
 
 
+def test_wait_polls_while_the_agent_has_not_registered(tmp_path):
+    polls = []
+    clock = iter([0, 0, 10]).__next__
+    spawn.wait_for(lambda: [], set(), str(tmp_path), 5, lambda: True, sleep=lambda s: None, clock=clock,
+                   on_poll=lambda: polls.append(1))
+    assert polls == [1]
+
+
+CODEX_HOOKS_SCREEN = """  Hooks need review
+  1 hook is new or changed.
+  Hooks can run outside the sandbox after you trust them.
+› 1. Review hooks
+  2. Trust all and continue
+  3. Continue without trusting (hooks won't run)
+  enter confirm · esc skip"""
+
+
+@pytest.fixture
+def keys(monkeypatch):
+    """Records the keys sent to tmux sessions."""
+    sent = []
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: sent.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
+    return sent
+
+
+def test_codex_hooks_prompt_is_answered_without_trusting(monkeypatch, keys):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CODEX_HOOKS_SCREEN)
+    spawn.prompt_answerer("codex-w", "codex")()
+    assert keys == [("send-keys", "-t", "=codex-w:", "3")]
+
+
+def test_codex_hooks_prompt_is_answered_once(monkeypatch, keys):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CODEX_HOOKS_SCREEN)
+    answer = spawn.prompt_answerer("codex-w", "codex")
+    answer()
+    answer()
+    assert len(keys) == 1
+
+
+@pytest.mark.parametrize(("harness", "shown"), [
+    ("codex", "› Ask Codex to do anything"),
+    ("omp", CODEX_HOOKS_SCREEN),
+])
+def test_no_keys_without_a_known_prompt(monkeypatch, keys, harness, shown):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: shown)
+    spawn.prompt_answerer("agent-w", harness)()
+    assert keys == []
+
+
 def test_tmux_start_runs_the_command_without_a_shell(monkeypatch):
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))

@@ -331,3 +331,54 @@ def test_starting_codex_leaves_claude_config_alone(monkeypatch, tmp_path):
     monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
     spawn.start("s", str(tmp_path), spawn.Launch(["codex", "brief"], {}))
     assert not spawn.claude_config_path().exists()
+
+
+def test_spawn_records_the_sessions_running_before_it(started, monkeypatch, tmp_path):
+    _sessions(monkeypatch, "codex", lambda: [LiveSession("codex", "old", str(tmp_path))])
+    monkeypatch.setattr(spawn, "screen", lambda name: "Review hooks")
+    CliRunner().invoke(build_live_group(["one-conv"]),
+                       ["spawn", "codex", "--cwd", str(tmp_path), "--brief", "b", "--timeout", "0", "--yes"])
+    assert spawn.load_registry()[f"codex-{tmp_path.name}"].before == ["old"]
+
+
+@pytest.fixture
+def held_on_a_prompt(monkeypatch):
+    """A codex spawn that timed out on a prompt; once answered, it registered next to an older session."""
+    spawn.record(spawn.Spawned("lstdocs-codex", "codex", "/w/docs", "", "claude:c1", 1.0, ["old"]))
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
+    monkeypatch.setattr(router, "list_all", lambda harness=None: [
+        LiveSession("codex", "old", "/w/docs"), LiveSession("codex", "new", "/w/docs")])
+
+
+def test_stop_lists_the_address_an_agent_registered_after_spawn_gave_up(held_on_a_prompt):
+    result = CliRunner().invoke(build_live_group(["one-conv"]), ["stop", "--json"])
+    assert json.loads(result.output)[0]["address"] == "codex:new"
+
+
+def test_stop_finds_by_address_an_agent_registered_after_spawn_gave_up(held_on_a_prompt, killed):
+    CliRunner().invoke(build_live_group(["one-conv"]), ["stop", "codex:new", "--yes"])
+    assert killed == ["lstdocs-codex"]
+
+
+def _unregistered(before):
+    return spawn.Spawned("codex-docs", "codex", "/w/docs", "", "", 1.0, before)
+
+
+@pytest.mark.parametrize(("registry", "sessions"), [
+    ({"codex-docs": _unregistered([])}, [LiveSession("codex", "new", "/w/other")]),
+    ({"codex-docs": _unregistered(None)}, [LiveSession("codex", "new", "/w/docs")]),
+    ({"codex-docs": _unregistered(["new"])}, [LiveSession("codex", "new", "/w/docs")]),
+    ({"codex-docs": _unregistered([]),
+      "codex-other": spawn.Spawned("codex-other", "codex", "/w/docs", "codex:new", "", 0.5)},
+     [LiveSession("codex", "new", "/w/docs")]),
+], ids=["other-folder", "older-spawner-row", "running-before", "already-claimed"])
+def test_claim_leaves_the_address_empty(monkeypatch, registry, sessions):
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
+    spawn.claim_addresses(registry, lambda harness: sessions)
+    assert registry["codex-docs"].address == ""
+
+
+def test_claim_saves_the_claimed_address(monkeypatch):
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
+    spawn.claim_addresses({"codex-docs": _unregistered([])}, lambda harness: [LiveSession("codex", "new", "/w/docs")])
+    assert spawn.load_registry()["codex-docs"].address == "codex:new"

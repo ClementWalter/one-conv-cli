@@ -24,6 +24,16 @@ HUB_MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
 BOX_PROBE_ATTEMPTS = 4
 
 
+def refuse_subagent() -> None:
+    """Stop a Claude Code subagent from passing its parent's address off as its own."""
+    agent = router.subagent_caller()
+    if agent:
+        raise click.ClickException(
+            f"This runs inside Claude Code subagent {agent}, which has no live address: its parent session "
+            "would get every reply. Run the agent as its own session with `one-conv live spawn claude "
+            "--brief-file BRIEF --yes`, or share notes through `one-conv board`.")
+
+
 def examples(*lines: str) -> str:
     """A help epilog click prints as written: its leading \\b keeps the line breaks."""
     return "\b\nExamples:\n" + "\n".join(f"  {line}" for line in lines)
@@ -181,6 +191,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
             message = sys.stdin.read()
         if not message:
             raise click.UsageError("Give MESSAGE or --stdin.")
+        refuse_subagent()
         try:
             me = router.whoami(sender)
             origin = router.origin(sys.stdin.isatty() and not from_stdin)
@@ -363,6 +374,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     @live.command("whoami", context_settings=HELP, epilog=examples('one-conv live whoami'))
     def whoami_command():
         """Show which session this process is running inside, as other sessions see it."""
+        refuse_subagent()
         me = router.whoami()
         if me is None:
             click.echo("user (not inside an agent session)")
@@ -464,6 +476,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         text = brief if brief is not None else (brief_file.read() if brief_file else "")
         if not text.strip():
             raise click.UsageError("Give the agent a brief with --brief or --brief-file: it starts working on it.")
+        refuse_subagent()
         sender = router.whoami()
         text = spawn.with_reply_path(text, sender)
         try:
@@ -482,7 +495,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         except (RuntimeError, OSError) as error:
             raise click.ClickException(str(error)) from None
         # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
-        row = spawn.Spawned(name, harness, cwd, "", sender.address if sender else "", time.time())
+        row = spawn.Spawned(name, harness, cwd, "", sender.address if sender else "", time.time(), sorted(before))
         spawn.record(row)
         session = spawn.wait_for(adapter.list_sessions, before, cwd, timeout, lambda: spawn.tmux_taken(name))
         if session is None:
@@ -514,6 +527,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         are refused: stop those yourself.
         """
         registry = spawn.load_registry()
+        spawn.claim_addresses(registry, router.list_all)
         if not targets and not stop_all:
             rows = [{**vars(row), "running": spawn.tmux_taken(row.tmux)} for row in registry.values()]
             if as_json:

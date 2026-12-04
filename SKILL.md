@@ -302,6 +302,12 @@ a tmux pane can be attached, and on another machine only a box (`NODE/address` o
 When a spawned agent's work is done and reported, end it with `one-conv live stop
 ADDRESS --yes`; `one-conv live stop` lists the agents you can stop.
 
+A Claude Code subagent (started with the Agent tool) cannot be a live peer: it has no
+address, and every reply to its parent's address lands in the parent's conversation.
+`live whoami`, `live send` and `live spawn` refuse to run from a subagent's Bash tool. To
+lead peers, start the lead as its own session with `one-conv live spawn claude`, or share
+notes through `one-conv board`.
+
 When the user asks you to continue on another machine of the relay, teleport
 yourself: the MCP `teleport` tool (`node`, `check_only`, `force`, `cwd`, `mode`),
 or `one-conv live teleport NODE` from your shell.

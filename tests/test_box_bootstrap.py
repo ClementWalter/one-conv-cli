@@ -59,3 +59,48 @@ def test_public_key_prefers_first_existing_default(bootstrap, tmp_path, monkeypa
 def test_public_key_missing_names_the_flag(bootstrap, tmp_path):
     with pytest.raises(click.ClickException, match="--key"):
         bootstrap.public_key(str(tmp_path / "none.pub"))
+
+
+def test_packages_script_installs_no_firewall(bootstrap):
+    assert "ufw" not in bootstrap.packages_script()
+
+
+def test_packages_script_creates_no_user(bootstrap):
+    assert "useradd" not in bootstrap.packages_script()
+
+
+def test_packages_script_leaves_ssh_config_alone(bootstrap):
+    assert "sshd_config" not in bootstrap.packages_script()
+
+
+def test_linger_targets_the_sudo_caller(bootstrap):
+    assert 'loginctl enable-linger "${SUDO_USER:?run through sudo}"' in bootstrap.linger_script()
+
+
+def test_root_script_still_locks_down_after_packages(bootstrap):
+    script = bootstrap.root_script("me", KEY)
+    assert script.index("apt-get install -y -qq git") < script.index("PermitRootLogin no")
+
+
+def test_no_host_setup_dry_run_touches_no_root_keys(bootstrap, monkeypatch):
+    from click.testing import CliRunner
+    monkeypatch.setattr(bootstrap, "git_identity", lambda: ("Me", "me@example.com"))
+    result = CliRunner().invoke(bootstrap.main, ["box.example", "--no-host-setup"])
+    assert "/root/.ssh/authorized_keys" not in result.output
+
+
+def test_no_host_setup_runs_through_sudo_on_the_given_destination(bootstrap, monkeypatch):
+    from click.testing import CliRunner
+    calls = []
+    monkeypatch.setattr(bootstrap, "git_identity", lambda: ("Me", "me@example.com"))
+    monkeypatch.setattr(bootstrap, "ssh", lambda target, script, command="bash -s": calls.append((target, command)) or "ok")
+    CliRunner().invoke(bootstrap.main, ["box.example", "--no-host-setup", "--yes"])
+    assert calls == [("box.example", "sudo -n bash -s"), ("box.example", "bash -s")]
+
+
+def test_bashrc_env_line_is_prepended(bootstrap):
+    assert "| cat - ~/.bashrc > ~/.bashrc.tmp" in bootstrap.user_script("Me", "me@example.com")
+
+
+def test_bashrc_env_line_sets_runtime_dir(bootstrap):
+    assert 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"' in bootstrap.BASHRC_LINE

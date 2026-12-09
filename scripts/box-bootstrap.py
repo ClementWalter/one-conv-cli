@@ -16,8 +16,13 @@ only port 22, behind fail2ban. Project keys are often CI deploy keys that would 
 here. What a teleported session installs later stays on the
 box's disk; logins (claude, gh, ...) are the person's and never travel.
 
+With --no-host-setup, HOST is an ssh destination that already logs in as the box user (a Coder
+workspace, an ssh config alias, a machine someone else manages): packages, Node.js and lingering go
+through its sudo, then the user tools; the user account, the ssh lockdown, the firewall and the
+Scaleway CLI are left to whoever runs the machine.
+
 Then join it: `one-conv live invite NODE` here, `one-conv live join '<invite>' --accept-teleport --yes`
-there, and `one-conv live box add NODE --scaleway <id> --yes` here.
+there, and for a Scaleway VM `one-conv live box add NODE --scaleway <id> --yes` here.
 """
 
 import getpass
@@ -34,18 +39,35 @@ REPO = "https://github.com/ClementWalter/one-conv-cli"
 PACKAGES = "git tmux curl jq ripgrep sqlite3 build-essential unzip python3 ca-certificates gh"
 NODE_MAJOR = 22
 PUBLIC_KEYS = ("~/.ssh/id_ed25519.pub", "~/.ssh/id_rsa.pub")
+# First line of ~/.bashrc: Ubuntu's returns early for the non-interactive shells `ssh host cmd` runs,
+# and sessions not opened through logind (Coder's agent) get no XDG_RUNTIME_DIR for `systemctl --user`.
+BASHRC_MARK = "# one-conv box env"
+BASHRC_LINE = f'export PATH="$HOME/.local/bin:$PATH" XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"  {BASHRC_MARK}'
 
 
-def root_script(user: str, public_key: str) -> str:
-    """As root: packages, Node.js, the Scaleway CLI, the box user and the ssh lockdown."""
+def packages_script() -> str:
+    """As root: the system packages and Node.js every box needs, whoever manages the machine."""
     return f"""set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq {PACKAGES} ufw fail2ban >/dev/null
+apt-get install -y -qq {PACKAGES} >/dev/null
 if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt {NODE_MAJOR} ]; then
   curl -fsSL https://deb.nodesource.com/setup_{NODE_MAJOR}.x | bash - >/dev/null
   apt-get install -y -qq nodejs >/dev/null
 fi
+"""
+
+
+def linger_script() -> str:
+    """As root through sudo: lingering for the user who ran sudo, so its bridge runs without a login."""
+    return 'loginctl enable-linger "${SUDO_USER:?run through sudo}"\n'
+
+
+def host_setup_script(user: str, public_key: str) -> str:
+    """As root: the Scaleway CLI, the box user and the ssh lockdown; only on a VM this machine owns."""
+    return f"""set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get install -y -qq ufw fail2ban >/dev/null
 command -v scw >/dev/null || curl -fsSL https://raw.githubusercontent.com/scaleway/scaleway-cli/master/scripts/get.sh | sh >/dev/null
 id {user} >/dev/null 2>&1 || useradd -m -s /bin/bash {user}
 echo '{user} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-{user}
@@ -73,6 +95,11 @@ systemctl restart fail2ban
 """
 
 
+def root_script(user: str, public_key: str) -> str:
+    """As root on a VM this machine owns: packages, then the box user and the ssh lockdown."""
+    return packages_script() + host_setup_script(user, public_key)
+
+
 def user_script(name: str, email: str) -> str:
     """As the box user: uv, Claude Code, prek, git identity and the one-conv checkout."""
     return f"""set -e
@@ -85,7 +112,8 @@ git config --global user.email {shlex.quote(email)}
 mkdir -p ~/Documents ~/.local/bin
 [ -d ~/Documents/one-conv-cli ] || git clone -q {REPO} ~/Documents/one-conv-cli
 ln -sf ~/Documents/one-conv-cli/bin/one-conv ~/.local/bin/one-conv
-grep -q '.local/bin' ~/.bashrc || echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.bashrc
+touch ~/.bashrc
+grep -q '{BASHRC_MARK}' ~/.bashrc || {{ printf '%s\\n' {shlex.quote(BASHRC_LINE)} | cat - ~/.bashrc > ~/.bashrc.tmp && mv ~/.bashrc.tmp ~/.bashrc; }}
 echo "uv $(uv --version | cut -d' ' -f2), claude $(claude --version | cut -d' ' -f1), node $(node --version), prek $(prek --version | cut -d' ' -f2)"
 """
 
@@ -125,11 +153,30 @@ def git_identity() -> tuple[str, str]:
 @click.argument("host")
 @click.option("--user", default=getpass.getuser(), show_default=True, help="The box user to create.")
 @click.option("--key", "key_path", default=None, help="Public key the box user accepts (default: ~/.ssh/id_ed25519.pub, else id_rsa.pub).")
-@click.option("--yes", is_flag=True, help="Run it. Without it, only prints the two scripts.")
-def main(host: str, user: str, key_path: str | None, yes: bool) -> None:
-    """Install a cloud box's base on HOST (an ssh host reachable as root, or as USER with sudo)."""
+@click.option("--no-host-setup", is_flag=True,
+              help="HOST is a working ssh destination (e.g. claudine.coder): install through it with sudo; "
+                   "create no user, leave ssh, the firewall and scw alone.")
+@click.option("--yes", is_flag=True, help="Run it. Without it, only prints the scripts.")
+def main(host: str, user: str, key_path: str | None, no_host_setup: bool, yes: bool) -> None:
+    """Install a cloud box's base on HOST (an ssh host reachable as root, or as USER with sudo).
+
+    \b
+    Examples:
+      box-bootstrap.py 51.15.0.1 --yes                     # fresh Scaleway VM, reachable as root
+      box-bootstrap.py claudine.coder --no-host-setup --yes  # a Coder workspace, as its own user
+    """
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     name, email = git_identity()
+    if no_host_setup:
+        script = packages_script() + linger_script()
+        if not yes:
+            click.echo(f"# sudo on {host}\n{script}\n# as {host}\n{user_script(name, email)}")
+            click.echo("DRY-RUN: re-run with --yes to install.")
+            return
+        ssh(host, script, "sudo -n bash -s")
+        logger.info("%s: system packages, Node.js and lingering ready (host setup left alone)", host)
+        logger.info("%s: %s", host, ssh(host, user_script(name, email)))
+        return
     script = root_script(user, public_key(key_path))
     if not yes:
         click.echo(f"# as root@{host}\n{script}\n# as {user}@{host}\n{user_script(name, email)}")
@@ -138,7 +185,6 @@ def main(host: str, user: str, key_path: str | None, yes: bool) -> None:
     as_root(host, user, script)
     logger.info("%s: system packages, Node.js, scw, user %s and the ssh lockdown ready", host, user)
     logger.info("%s: %s", host, ssh(f"{user}@{host}", user_script(name, email)))
-
 
 if __name__ == "__main__":
     main()

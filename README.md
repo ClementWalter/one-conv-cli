@@ -709,6 +709,20 @@ project ssh key (`scw-fetch-ssh-keys`) is masked, because project keys are often
 CI deploy keys that would otherwise be root on the box. ufw lets in only port
 22, behind fail2ban. Later runs go through the box user with sudo.
 
+A machine someone else manages (a Coder workspace, a company VM) already has
+its user, its keys and its network rules. `--no-host-setup` takes HOST as an ssh
+destination that works as is and installs only the packages, Node.js,
+lingering and the user tools, through that user's passwordless sudo:
+
+```bash
+coder config-ssh --yes                                  # once, adds the *.coder ssh hosts
+scripts/box-bootstrap.py claudine.coder --no-host-setup --yes
+```
+
+Join it with `live invite` and `live join` like any machine. `live box add`
+only drives Scaleway, so the bridge does not power such a machine on or off
+(`coder start` / `coder stop` do).
+
 The bridge only dials out, so the box needs no inbound port besides ssh. A
 Scaleway project's default security group accepts all inbound traffic and is
 shared with its other servers, so give the box its own:

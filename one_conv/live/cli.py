@@ -893,5 +893,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     add_share_command(live)
     from .nodes_cli import add_node_commands
     add_node_commands(live)
+    from .expose_cli import add_expose_command
+    add_expose_command(live)
 
     return live

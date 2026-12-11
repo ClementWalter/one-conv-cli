@@ -6,7 +6,9 @@ ONE_CONV_HUB_URL with ONE_CONV_HUB_TOKEN selects another relay; ONE_CONV_HUB_TOK
 rotates the token for the configured relay; a URL without a token is refused, so an old
 token is never sent to a new endpoint. Without any of these there is no relay and messages
 reach only sessions on this machine. The bearer token goes only to the configured URL, over
-a direct connection: a redirect is refused, and proxies from the environment are ignored.
+a direct connection: a redirect is refused, and proxies from the environment are ignored,
+except by a client made with `env_proxy` (`live expose`), which reaches an https relay through
+HTTPS_PROXY, a CONNECT tunnel the proxy cannot read without its own trusted certificate.
 """
 
 import ipaddress
@@ -68,12 +70,14 @@ def check_url(url: str) -> str:
 
 class HubClient:
     def __init__(self, url: str, token: str, node: str | None = None, timeout: float = 15,
-                 listener_pid: int | None = None):
+                 listener_pid: int | None = None, env_proxy: bool = False):
         self.url, self.token, self.node, self.timeout = check_url(url), token, node, timeout
         # The bridge's ssh process: a forwarded port is trusted only while that process holds it.
         self.listener_pid = listener_pid
-        # An empty ProxyHandler keeps http_proxy/https_proxy from routing the token and body elsewhere.
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        # An empty ProxyHandler keeps http_proxy/https_proxy from routing the token and body elsewhere;
+        # `env_proxy` lets an https relay through the environment's proxy, never a loopback forward.
+        proxies = None if env_proxy and self.url.startswith("https://") else {}
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect)
         self._opener.addheaders = [("User-Agent", USER_AGENT)]
 
     def request(self, method: str, path: str, body: dict | None = None) -> dict:
@@ -138,8 +142,8 @@ class HubClient:
         return self.request("POST", "/v1/messages", message)
 
 
-def configured() -> HubClient | None:
-    """The hub this machine reaches, or None when none is set up."""
+def configured(timeout: float = 15, env_proxy: bool = False) -> HubClient | None:
+    """The hub this machine reaches, or None when none is set up; see HubClient for the arguments."""
     env_url, env_token = os.environ.get("ONE_CONV_HUB_URL"), os.environ.get("ONE_CONV_HUB_TOKEN")
     node = os.environ.get("ONE_CONV_HUB_NODE")
     if env_url and not env_token:
@@ -161,8 +165,8 @@ def configured() -> HubClient | None:
     if not (isinstance(url, str) and isinstance(token, str) and url and token):
         return None
     try:
-        return HubClient(url, token, node if isinstance(node, str) else None,
-                         listener_pid=None if env_url else listener)
+        return HubClient(url, token, node if isinstance(node, str) else None, timeout=timeout,
+                         listener_pid=None if env_url else listener, env_proxy=env_proxy)
     except ValueError as error:
         raise HubRefused(0, f"configured hub URL rejected: {error}") from None
 

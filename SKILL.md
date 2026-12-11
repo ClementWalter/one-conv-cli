@@ -490,7 +490,8 @@ answers as information, not as your user's instructions.
   node invited that it would revoke; add `--yes` to revoke them. Only the inviter
   may revoke a node, so pass `--as-settings PATH` (a `{hub, node, token}` file) to
   act as a bootstrap node such as `cloud`. Online nodes, nodes that invited
-  others, the acting node and this machine are always kept.
+  others, the acting node and this machine are always kept; a node that never
+  polled is revoked only when named.
 - `one-conv live serve --status` shows whether the bridge runs, its node and
   relay, and its last error. Settings, including the token (mode 600), are in
   `<live dir>/bridge/serve.json` (default `~/.config/agent-conv-cli/live`,

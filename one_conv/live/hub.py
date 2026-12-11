@@ -268,6 +268,9 @@ class Hub:
             inviter, seen = row
             if node == by or inviter != by:
                 raise HubError(403, f"only the node that invited {node} can revoke it")
+            # A bootstrap node never polls, so only its invitees show it is in use.
+            if db.execute("SELECT 1 FROM tokens WHERE inviter = ?", (node,)).fetchone():
+                raise HubError(409, f"node {node} invited nodes that still hold tokens; prune those first")
             if seen is not None and 0 <= time.time() - seen <= LEASE_SECONDS:
                 raise HubError(409, f"node {node} is online; stop its bridge first")
             db.execute("DELETE FROM tokens WHERE node = ?", (node,))

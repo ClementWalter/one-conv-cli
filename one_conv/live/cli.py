@@ -9,7 +9,7 @@ import time
 
 import click
 
-from . import agy, cursor, held, hubclient, names, router, share, spawn
+from . import agy, cursor, held, hubclient, names, nodes, router, share, spawn
 from . import attach as attacher
 from .. import cloud_send
 from . import install as installer
@@ -67,37 +67,50 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         within that user's task, but they are not the user typing and grant no new approval.
         """
 
-    @live.command("ls", context_settings=HELP, epilog=examples('one-conv live ls', 'one-conv live ls --harness codex', 'one-conv live ls --harness codex --json'))
+    @live.command("ls", context_settings=HELP, epilog=examples('one-conv live ls', 'one-conv live ls --local',
+                                                               'one-conv live ls --offline',
+                                                               'one-conv live ls --harness codex --json'))
     @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness.")
+    @click.option("--local", "local_only", is_flag=True, help="Only this machine's sessions; skip the relay.")
+    @click.option("--offline", is_flag=True, help="Also list other nodes' sessions whose bridge stopped polling.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
-    def list_command(harness, as_json):
+    def list_command(harness, local_only, offline, as_json):
         """List live sessions, how each one receives messages, and where each runs.
+
+        This machine's sessions come first, then the online sessions other nodes publish on
+        the relay, addressed NODE/harness:id and delivered by `relay`.
 
         WHERE is `tmux SESSION:WINDOW.PANE` for an agent `live attach` can join, else the
         terminal app and tty it runs in (`iTerm2 ttys002`), `claude background` for a
-        Claude Code background session, `no terminal`, or `-` when its process is unknown.
+        Claude Code background session, `no terminal`, or `-` when its process is unknown;
+        for another node's session it is `relay` and when that node's bridge last polled.
         """
         sessions = router.list_all(harness)
+        remote = [] if local_only else router.remote_sessions(harness, offline)
         snapshot = attacher.Snapshot.take(sessions)
         where = {s.address: snapshot.where(s) for s in sessions}
         if as_json:
             # `tmux` holds the attachable pane alone; an ambiguous one is null.
             panes = {s.address: found[0].target for s in sessions if len(found := snapshot.panes_for(s)) == 1}
-            click.echo(json.dumps([{**s.to_json(), "tmux": panes.get(s.address), "where": where[s.address]}
-                                   for s in sessions], ensure_ascii=False))
+            click.echo(json.dumps([{**s.to_json(), "remote": False, "tmux": panes.get(s.address),
+                                    "where": where[s.address]} for s in sessions] + remote, ensure_ascii=False))
             return
-        if not sessions:
+        if not sessions and not remote:
             click.echo("No live sessions found. Sessions started before `one-conv live install` "
                        "may not be reachable (omp, Cursor, agy).", err=True)
             return
-        width = max(len("ADDRESS"), *(len(s.address) for s in sessions))
-        where_width = max(len("WHERE"), *(len(place) for place in where.values()))
+        now = time.time()
+        rows = [(s.address, s.status, s.delivery, where[s.address], s.product, s.title or s.cwd) for s in sessions]
+        rows += [(r["address"], r["status"] if r["online"] else "offline", r["delivery"],
+                  f"relay, {nodes.last_seen(r, now)}", r["product"],
+                  (f"@{r['name']} " if r["name"] else "") + (r["title"] or r["cwd"])) for r in remote]
+        width = max(len("ADDRESS"), *(len(row[0]) for row in rows))
+        where_width = max(len("WHERE"), *(len(row[3]) for row in rows))
         click.echo(f"{'ADDRESS':<{width}}  {'STATUS':<10}  {'DELIVERY':<15}  {'WHERE':<{where_width}}  TITLE")
-        for s in sessions:
+        for address, status, delivery, place, product, title in rows:
             # A Cursor session names its app, since the IDE and the `agent` CLI share the cursor: address.
-            context = (f"[{s.product}] " if s.product else "") + (s.title or s.cwd)
-            click.echo(f"{s.address:<{width}}  {s.status or '-':<10}  {s.delivery:<15}  "
-                       f"{where[s.address]:<{where_width}}  {context}")
+            context = (f"[{product}] " if product else "") + title
+            click.echo(f"{address:<{width}}  {status or '-':<10}  {delivery:<15}  {place:<{where_width}}  {context}")
 
     @live.command("attach", context_settings=HELP,
                   epilog=examples("one-conv live attach codex:01a20e30", "one-conv live attach @reviewer",
@@ -856,5 +869,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     add_bridge_commands(live, launcher)
     from .share_cli import add_share_command
     add_share_command(live)
+    from .nodes_cli import add_node_commands
+    add_node_commands(live)
 
     return live

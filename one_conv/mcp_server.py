@@ -175,10 +175,16 @@ def create_server(update_notice: str = "") -> MCPServer:
         return read_cli("cloud", "cached-accounts", limit=limit)
 
     @server.tool(annotations=readonly, structured_output=True)
-    def list_live_sessions(harness: str | None = None) -> dict[str, Any]:
-        """List running agent sessions (claude, codex, omp, cursor, agy) with their message addresses."""
+    def list_live_sessions(harness: str | None = None, offline: bool = False) -> dict[str, Any]:
+        """List running agent sessions (claude, codex, omp, cursor, agy) with their message addresses.
+
+        This machine's sessions have remote=false; other nodes' sessions on the relay have
+        remote=true, a NODE/harness:id address, their @name and online. offline=true also
+        lists other nodes' sessions whose bridge stopped polling.
+        """
         from .live import router
-        return {"sessions": [session.to_json() for session in router.list_all(harness)]}
+        local = [{**session.to_json(), "remote": False} for session in router.list_all(harness)]
+        return {"sessions": local + router.remote_sessions(harness, offline)}
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True),
                  structured_output=True)

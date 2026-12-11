@@ -384,7 +384,7 @@ on other machines too, connect this one to a relay
 ```bash
 one-conv live install          # lists the missing pieces
 one-conv live install --yes    # applies them
-one-conv live ls               # running sessions and their addresses
+one-conv live ls               # running sessions here, then other machines' online ones (NODE/harness:id)
 one-conv live send codex:01a1 "run the migration first" --yes
 ```
 
@@ -591,6 +591,20 @@ steps, installs the bridge as a login service and starts it. An invite works onc
 and expires after 15 minutes (`--ttl 2h`, at most 24h). The code travels after
 `#`, which no HTTP client sends, and only ever in a request body. An invite for a
 node that already has a token needs `--replace`; joining then revokes the old one.
+
+Each token remembers the node that invited it, and only that node can revoke it,
+once its bridge has stopped polling. A bootstrap node that invites one node per
+short-lived machine (such as one per cloud session) prunes the ones left behind:
+
+```bash
+one-conv live nodes                                                              # every node: online, last seen, sessions, inviter
+one-conv live nodes prune --prefix cloud- --older-than 1d --as-settings boot.json   # dry run as the inviter
+one-conv live nodes prune --prefix cloud- --older-than 1d --as-settings boot.json --yes
+```
+
+`--as-settings` reads a `{hub, node, token}` file (mode 600); without it the
+command acts as this machine. Online nodes, nodes that invited others, the acting
+node and this machine are always kept.
 
 Then, from any connected machine:
 

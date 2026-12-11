@@ -60,6 +60,12 @@ def test_reader_protects_query_from_option_parsing(reader_stub):
     assert reader_stub[0][0][-2:] == ["--", "--refresh"]
 
 
+@pytest.mark.parametrize("command", ["chats", "find", "read"])
+def test_reader_accepts_claude_code_source(reader_stub, command):
+    mcp_server.read_cli("cloud", command, query=None if command == "chats" else "task", source="claude-code-cloud")
+    assert reader_stub[0][0][reader_stub[0][0].index("--source") + 1] == "claude-code-cloud"
+
+
 def test_read_keeps_unread_state(reader_stub):
     mcp_server.read_cli("cloud", "read", query="example")
     assert "--no-mark-read" in reader_stub[0][0]

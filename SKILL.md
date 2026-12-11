@@ -2,7 +2,8 @@
 name: one-conv-cli
 description: >-
   Read the user's AI conversation history with one-conv. Use cloud for ChatGPT,
-  Claude Chat, Codex cloud and Cowork; use local for Claude Code, Codex CLI,
+  Claude Chat, Codex cloud, Cowork and Claude Code cloud sessions (claude.ai/code);
+  use local for Claude Code, Codex CLI,
   Cursor, Oh My Pi and the Antigravity CLI (agy), on this machine and in the shared archive. Discover accounts, pull cloud
   history, list conversations, search messages, read threads and build cited
   answer packs (token-budgeted excerpts answering a question). Message
@@ -35,6 +36,8 @@ one-conv local --help
 - `cloud claude`: Claude web chat, distinct from local Claude Code.
 - `cloud codex`: Codex cloud tasks, distinct from local Codex CLI.
 - `cloud cowork`: remote Cowork sessions and paginated event transcripts.
+- `cloud claude-code`: Claude Code cloud sessions (claude.ai/code, Remote Control
+  included) and their event transcripts, distinct from local Claude Code.
 - `local`: Claude Code, Codex CLI, Cursor (IDE and CLI), Oh My Pi and the Antigravity CLI (agy), read on this machine and from the archive.
 
 Old top-level commands remain compatibility aliases. Prefer namespaces for new
@@ -136,16 +139,17 @@ one-conv cloud search QUERY --json
 one-conv cloud pack 'QUESTION' --json
 ```
 
-### Sending into a Claude chat or Cowork session
+### Sending into a Claude chat or cloud session
 
 A saved Claude chat is a live address, `claude-chat:<ID prefix or title>`, and so
-is a saved Cowork session, `cowork:<ID prefix or title>`. `one-conv live send
+are a saved Cowork session, `cowork:<ID prefix or title>`, and a saved Claude Code
+cloud session, `claude-code:<ID prefix or title>`. `one-conv live send
 ADDRESS MESSAGE --yes` and the `send_message` MCP tool post MESSAGE as the next
 turn, as the account that owns it, and return the reply (`reply` in JSON and
-tool results). A Cowork turn is an agent run in the cloud: the send waits until
+tool results). A Cowork or Claude Code turn is an agent run in the cloud: the send waits until
 it ends (10 minutes at most; past that the message stays posted and the reply is
-read later with `cloud read`). `cloud claude send` and `cloud cowork send` are
-the same route. QUERY is an ID prefix or title from
+read later with `cloud read`). `cloud claude send`, `cloud cowork send` and
+`cloud claude-code send` are the same route. QUERY is an ID prefix or title from
 `cloud chats`; the account comes from the saved conversation, so pull it first.
 The message carries the live `<one-conv-message>` envelope with `reply="inline"`
 (the chat has no one-conv tools, so it answers in the conversation). The sender is the calling agent,
@@ -161,13 +165,14 @@ account afterwards to save the exchange. ChatGPT and Codex cloud have no send. A
 
 `--image PATH` (repeat, up to 4; PNG, JPEG, GIF or WebP, 10 MB each; `images` in
 `send_message`) attaches pictures. A Claude chat receives them as uploads, a
-Cowork session inline, and an agent a saved copy under `<live home>/attachments`
+Cowork or Claude Code session inline, and an agent a saved copy under `<live home>/attachments`
 on its own machine, named in the text as `[Attached image N: PATH ...]`. An image
 for an agent on another machine is uploaded to the relay, and that machine's
 bridge saves it. Images are checked before anything is sent.
 
 ```bash
 one-conv live send 'cowork:Weekly report' 'Add last week numbers' --yes
+one-conv live send 'claude-code:Fix flaky test' 'Also run the e2e suite' --yes
 one-conv live send 'claude-chat:Trip planning' 'Summarize where we stopped' --yes
 one-conv live send claude-chat:abcd1234 --stdin --yes --json < note.md
 one-conv live send claude-chat:abcd1234 'What is on this receipt?' --image receipt.jpg --yes
@@ -270,8 +275,9 @@ delivers MESSAGE as a new user turn; without `--yes` it is a dry run. TARGET is 
 address, id prefix, title/cwd substring, `@name` of an agent (on this machine
 first, else one another machine published), `NODE/harness:<full id>` for an agent
 on another machine when `one-conv live serve` connects this one to a relay, or
-`claude-chat:<id or title>` / `cowork:<id or title>` for a saved Claude chat or Cowork
-session (see Sending into a Claude chat or Cowork session). A message from
+`claude-chat:<id or title>` / `cowork:<id or title>` / `claude-code:<id or title>` for a
+saved Claude chat, Cowork or Claude Code cloud session (see Sending into a Claude chat or
+cloud session). A message from
 another machine names its sender as `NODE/harness:id`; reply to that address.
 `one-conv live status ID` shows what became of a message sent through the relay.
 From inside an agent, prefer the MCP tools: `send_message` and `set_name`
@@ -562,7 +568,7 @@ settings, and apply supported personal settings only. Use `uv` for Python helper
   files and avoid `--ephemeral`. Check the [configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
 - **Cursor IDE/CLI and Oh My Pi:** check for supported retention controls;
   do not invent an infinite-retention setting. Keep session persistence enabled.
-- **ChatGPT, Claude Chat, Codex cloud and remote Cowork:** check account/workspace
+- **ChatGPT, Claude Chat, Codex cloud, remote Cowork and Claude Code cloud:** check account/workspace
   retention separately; local settings cannot override it. Use saved conversations
   rather than temporary/incognito sessions. Do not change organization policies,
   training consent, or privacy settings as part of this setup.

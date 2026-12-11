@@ -46,6 +46,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
                         "  NODE/claude:<full id>                      a session on another machine (live join, live serve)\n"
                         "  @name                                      the agent that chose the name, here or elsewhere\n"
                         "  claude-chat:<id> cowork:<id>               a saved Claude chat or Cowork session\n"
+                        "  claude-code:<id>                           a saved Claude Code cloud session (claude.ai/code)\n"
                         "  user                                       you: a note in your inbox (`live inbox`), never a new turn\n"
                         "  guest:<share id>                           the guest of a share link (`live share`), answered on its page\n"
                         "\b\nExamples:\n  one-conv live name reviewer\n"
@@ -178,7 +179,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
                   help="To a share link: post without waiting for the session's answer.")
     @click.option("--json", "as_json", is_flag=True, help="Emit the delivery receipt as JSON.")
     def send_command(target, message, from_stdin, sender, fyi, no_reply, images, tags, when, no_wait, yes, as_json):
-        """Send MESSAGE to TARGET: an address, id prefix, title, NODE/address, @name, claude-chat:, cowork: or share link.
+        """Send MESSAGE to TARGET: an address, id prefix, title, NODE/address, @name, claude-chat:, cowork:, claude-code: or share link.
 
         A share link (`https://<relay>/s/<id>#<secret>`, from someone's `live share`) reaches the
         one session they shared; its answer is printed, like a claude-chat: reply.

@@ -8,10 +8,11 @@ import stat
 import click
 
 from .cloud import synchronize
+from .namespaces import CLAUDE_PRODUCTS
 from .providers.base import ProviderAccount, ProviderError
 
 
-PRODUCTS = ("chatgpt", "claude-chat", "codex-cloud", "cowork-cloud")
+PRODUCTS = ("chatgpt", "claude-chat", "codex-cloud", "cowork-cloud", "claude-code-cloud")
 
 
 def browser_provider(product, selector, accounts, organization=None):
@@ -43,6 +44,12 @@ def browser_provider(product, selector, accounts, organization=None):
         return CoworkProvider(account["session"], account["organization_id"],
                               authenticated_account=ProviderAccount(account["account_id"],
                                   account.get("organization_label") or account["organization_id"], CAPABILITIES))
+    if product == "claude-code-cloud":
+        from .providers.cowork import ClaudeCodeProvider, CLAUDE_CODE_CAPABILITIES
+        return ClaudeCodeProvider(account["session"], account["organization_id"],
+                                  authenticated_account=ProviderAccount(account["account_id"],
+                                      account.get("organization_label") or account["organization_id"],
+                                      CLAUDE_CODE_CAPABILITIES))
     if product == "chatgpt":
         from .providers.chatgpt import ChatGPTProvider
         return ChatGPTProvider(account["session"], authenticated_account=ProviderAccount(
@@ -55,8 +62,9 @@ def browser_provider(product, selector, accounts, organization=None):
 
 def session_provider(product, path, organization):
     """Accept a private broker-provisioned session; never inspect browser stores."""
-    if product == "cowork-cloud":
-        raise click.ClickException("Cowork requires browser authentication; use cloud cowork pull --account ACCOUNT.")
+    if product in ("cowork-cloud", "claude-code-cloud"):
+        name = "cowork" if product == "cowork-cloud" else "claude-code"
+        raise click.ClickException(f"This product requires browser authentication; use cloud {name} pull --account ACCOUNT.")
     if path is None:
         raise click.ClickException("No managed session is configured. The cloud login flow is not implemented yet.")
     try:
@@ -114,6 +122,7 @@ def providers():
         {"product": "claude-chat", "adapter": "experimental", "coverage": "organization chat conversation trees", "verification": "browser responses verified 2026-09-08", "hosted_login_verified": False},
         {"product": "codex-cloud", "adapter": "experimental", "coverage": "current tasks with turn graphs", "verification": "browser responses verified 2026-09-08", "hosted_login_verified": False},
         {"product": "cowork-cloud", "adapter": "experimental", "coverage": "remote Cowork sessions with paginated event snapshots", "verification": "session and event routes observed 2026-09-08", "hosted_login_verified": False},
+        {"product": "claude-code-cloud", "adapter": "experimental", "coverage": "Claude Code cloud sessions (claude.ai/code) with paginated event snapshots", "verification": "session and event routes verified 2026-12-11", "hosted_login_verified": False},
     ]))
 
 
@@ -134,7 +143,7 @@ def sync(context, product, session_file, browser_account, organization, limit):
         raise click.UsageError("--browser-account and --session-file are mutually exclusive.")
     try:
         if browser_account is not None:
-            callback = "claude_accounts" if product in ("claude-chat", "cowork-cloud") else "browser_accounts"
+            callback = "claude_accounts" if product in CLAUDE_PRODUCTS else "browser_accounts"
             provider = browser_provider(product, browser_account,
                                         (context.obj or {}).get(callback), organization=organization)
         else:

@@ -468,7 +468,7 @@ def _submit_published(hub, message: dict) -> dict | None:
 
 def _send_cloud(target: str, text: str, sender: LiveSession | None, origin: str, fyi: bool,
                 reply: str, message_id: str, images=()) -> dict:
-    """Post into a saved Claude chat or Cowork session; it answers inline, so the reply comes back in the receipt."""
+    """Post into a saved Claude chat, Cowork or Claude Code cloud session; it answers inline, so the reply comes back in the receipt."""
     from .. import cloud_send
     if fyi:
         raise LiveError("A cloud conversation has no feed to hold a notice; send it without fyi.")

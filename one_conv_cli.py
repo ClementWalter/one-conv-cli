@@ -121,7 +121,9 @@ logging.basicConfig(
 )
 log = logging.getLogger("one-conv")
 
-CLOUD_SOURCES = ("claude-chat", "codex-cloud", "cowork-cloud")
+CLOUD_SOURCES = ("claude-chat", "codex-cloud", "cowork-cloud", "claude-code-cloud")
+# Cloud sources saved with claude.ai content blocks, so tool and thinking blocks render like a chat's.
+CLAUDE_BLOCK_SOURCES = ("claude-chat", "cowork-cloud", "claude-code-cloud")
 SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "agy", "chatgpt", "corpus", *CLOUD_SOURCES)
 
 # Resolve the checkout behind the launcher symlink for the shared provider package.
@@ -2543,7 +2545,7 @@ def _handle_iter_turns(handle: SessionHandle, include_subagents: bool) -> list[T
     if handle.source in CLOUD_SOURCES or (handle.source == "chatgpt" and handle.path.parent.parent == Path(os.environ.get("ONE_CONV_CLOUD_CACHE", str(Path.home() / ".cache/one-conv-cli/cloud")))):
         rows = json.loads(handle.path.read_text()).get("turns", [])
         return [Turn(ts=row.get("ts") or "", role=row.get("role") or "user",
-                     blocks=(row["content_blocks"] if handle.source in ("claude-chat", "cowork-cloud")
+                     blocks=(row["content_blocks"] if handle.source in CLAUDE_BLOCK_SOURCES
                              and row.get("content_blocks") else
                              [{"type": "text", "text": row.get("text") or
                                json.dumps(row.get("content_blocks") or [], ensure_ascii=False)}]))
@@ -2583,7 +2585,7 @@ def _handle_token_total(handle: SessionHandle) -> int | None:
 
 
 def _handle_drop_noise(handle: SessionHandle, turns: list[Turn]) -> list[Turn]:
-    if handle.source in ("claude-chat", "cowork-cloud"):
+    if handle.source in CLAUDE_BLOCK_SOURCES:
         # Provider block types distinguish conversation prose from tool traffic.
         return [turn for turn in turns if _render_turn(turn, raw=False) is not None]
     if handle.source == "claude":

@@ -19,13 +19,14 @@ The experimental cloud path separates three responsibilities:
 | Claude Chat | `anthropic.py` | Explicit organization, v2 conversation listing and message tree | Four conversations listed; two real transcripts parsed |
 | Codex cloud | `codex.py` | Current tasks and full returned turn graphs | Three tasks listed; two task graphs parsed |
 | Cowork cloud | `cowork.py` | Remote sessions with paginated event snapshots | Zama task listed and its transcript pulled through the CLI on 2026-09-08 |
+| Claude Code cloud | `cowork.py` (`ClaudeCodeProvider`) | claude.ai/code sessions (every code session not tagged `cowork-remote`) with paginated event snapshots | Verified 2026-12-11 on the Zama org: listing, events of a session, and its `https://claude.ai/code/<id>` URL |
 
 Codex reads the returned turn graph, including its active branch, for current
 tasks. Archived discovery is not implemented; the browser's archived listing
-was empty. Claude Code and Cowork are not inferred from Claude Chat access.
+was empty. Claude Code cloud and Cowork are not inferred from Claude Chat access.
 Provider capabilities remain distinct from account login. `one-conv cloud
-providers` reports these limits. Cowork uses browser authentication; managed
-session-file authentication is not implemented for it.
+providers` reports these limits. Cowork and Claude Code cloud use browser
+authentication; managed session-file authentication is not implemented for them.
 
 Live evidence was collected on 2026-09-08 from authenticated Chrome interface
 requests through the supported browser connection. Response bodies were fed
@@ -127,8 +128,9 @@ installation needs developer tools for its first build. A distributed release
 must use a stable signing identity across helper updates. No credentials are
 written into arguments, logs or files by this helper.
 
-The public hierarchy is `cloud chatgpt|claude|codex|cowork pull`. Internal source
-IDs (`claude-chat`, `codex-cloud`, `cowork-cloud`) remain unchanged in stored data.
+The public hierarchy is `cloud chatgpt|claude|codex|cowork|claude-code pull`. Internal
+source IDs (`claude-chat`, `codex-cloud`, `cowork-cloud`, `claude-code-cloud`) remain
+unchanged in stored data.
 The old `cloud sync PRODUCT` and top-level commands remain compatibility aliases.
 
 The bounded sync refetches up to `--limit` conversations per invocation; it is
@@ -177,3 +179,11 @@ contract. They can migrate independently without changing the normalized API.
   uses `cursor`/`next_cursor` pagination, distinct from its streaming resume
   cursor. Snapshots retain message content blocks; operational control events
   are excluded. Local Cowork sessions and hosted login are outside this adapter.
+- Claude Code cloud sessions (claude.ai/code) live on the same `/v1/code/sessions`
+  API with the same ccr headers. The listing without a `tags` filter returns every
+  code session; Claude Code rows carry tags such as `config:agent-config-recorded`
+  or `config:auto-create-pr:ready`, sometimes none, and Remote Control rows carry
+  `remote-control-sdk`. No tag is shared by all of them, so `ClaudeCodeProvider`
+  keeps every row not tagged `cowork-remote` and refuses to read a Cowork session.
+  Events and the user-event POST are the Cowork routes unchanged. A session's web
+  URL is `https://claude.ai/code/<id>`. Verified 2026-12-11 on the Zama org.

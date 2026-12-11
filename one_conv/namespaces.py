@@ -7,7 +7,10 @@ import click
 
 LOCAL_SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "agy", "corpus")
 CLOUD_PRODUCTS = {"chatgpt": "chatgpt", "claude": "claude-chat",
-                  "codex": "codex-cloud", "cowork": "cowork-cloud"}
+                  "codex": "codex-cloud", "cowork": "cowork-cloud", "claude-code": "claude-code-cloud"}
+# Products whose accounts are claude.ai logins, as opposed to ChatGPT ones.
+CLAUDE_PRODUCTS = ("claude-chat", "cowork-cloud", "claude-code-cloud")
+CLAUDE_NAMES = tuple(name for name, product in CLOUD_PRODUCTS.items() if product in CLAUDE_PRODUCTS)
 READ_COMMANDS = ("chats", "read", "thread", "search", "pack", "find", "unread")
 HELP_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
@@ -132,7 +135,7 @@ def _refresh_accounts(context, sources):
     errors = []
     refreshed = 0
     for product in sources:
-        key = "claude_accounts" if product in ("claude-chat", "cowork-cloud") else "browser_accounts"
+        key = "claude_accounts" if product in CLAUDE_PRODUCTS else "browser_accounts"
         if key not in discovered:
             try:
                 discovered[key] = list(context.obj[key]())
@@ -219,7 +222,9 @@ def install(root, browser_accounts, claude_accounts, login_profiles):
                             help={"chatgpt": "ChatGPT web conversations.",
                                   "claude": "Claude web conversations (not local Claude Code).",
                                   "codex": "Codex cloud tasks (not local Codex CLI).",
-                                  "cowork": "Cowork cloud sessions and their saved event transcripts."}[name],
+                                  "cowork": "Cowork cloud sessions and their saved event transcripts.",
+                                  "claude-code": ("Claude Code cloud sessions (claude.ai/code) and their saved event "
+                                                  "transcripts (not local Claude Code).")}[name],
                             context_settings=HELP_SETTINGS,
                             epilog=f"\b\nExamples:\n  one-conv cloud {name} accounts\n  one-conv cloud {name} pull --help\n  one-conv cloud {name} chats")
         for reader in READ_COMMANDS:
@@ -231,7 +236,7 @@ def install(root, browser_accounts, claude_accounts, login_profiles):
         group.add_command(_pull(sync, name, product))
         group.add_command(_accounts(name))
         group.add_command(_connect(name))
-        if name in ("claude", "cowork"):
+        if name in CLAUDE_NAMES:
             # The cloud products whose send route is verified.
             from .cloud_send import send_command
             group.add_command(send_command(name, product))
@@ -245,7 +250,7 @@ def _pull(sync, name, product):
     def invoke(context, **kwargs):
         if (kwargs.get("browser_account") is None
                 and kwargs.get("session_file") is None):
-            callback_key = "claude_accounts" if product in ("claude-chat", "cowork-cloud") else "browser_accounts"
+            callback_key = "claude_accounts" if product in CLAUDE_PRODUCTS else "browser_accounts"
             from .providers.base import ProviderError
             try:
                 accounts = list(context.obj[callback_key]())
@@ -277,7 +282,8 @@ def _pull(sync, name, product):
 
 
 # The site each product signs in on; Codex cloud uses the ChatGPT account.
-SIGN_IN_SITES = {"chatgpt": "chatgpt.com", "codex": "chatgpt.com", "claude": "claude.ai", "cowork": "claude.ai"}
+SIGN_IN_SITES = {"chatgpt": "chatgpt.com", "codex": "chatgpt.com",
+                 **{name: "claude.ai" for name in CLAUDE_NAMES}}
 
 
 def _connect_hint(name):
@@ -293,7 +299,7 @@ def _accounts(name):
 
     @click.pass_context
     def invoke(context, as_json):
-        callback = (context.obj or {}).get("claude_accounts" if name in ("claude", "cowork") else "browser_accounts")
+        callback = (context.obj or {}).get("claude_accounts" if name in CLAUDE_NAMES else "browser_accounts")
         try:
             rows = [{key: account.get(key) for key in (
                 "account_id", "email", "organization_id", "organization_label", "profile")}
@@ -331,7 +337,7 @@ def _open_login_window(name, browser, profile, root):
     import sys
     from pathlib import Path
 
-    site = "claude" if name in ("claude", "cowork") else "chatgpt"
+    site = "claude" if name in CLAUDE_NAMES else "chatgpt"
     url = "https://claude.ai/login" if site == "claude" else "https://chatgpt.com/auth/login"
     if sys.platform != "darwin":
         raise click.ClickException("Opening a sign-in window currently supports macOS only.")

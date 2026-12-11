@@ -532,7 +532,8 @@ terminal, so attach from that machine instead.
 
 ```bash
 one-conv live name reviewer               # others can now write to @reviewer
-one-conv live names                       # names on this machine and their addresses
+one-conv live names                       # names here, then other machines' names on the relay
+one-conv live names --local               # names on this machine only
 one-conv live whoami                      # the calling session, as others address it
 ```
 
@@ -540,7 +541,9 @@ A name is an alias: messages route and reply by address, so renaming never
 breaks a reply. A name held by a running session is refused; one held by a
 stopped session is taken only with `--replace`. The bridge publishes names with
 the sessions, so `@name` reaches a session on another machine; a name already
-taken on another machine is not published. The MCP tool `set_name` does the same
+taken on another machine is not published. `live names` lists the names other
+machines' online sessions publish after this machine's, as `NODE/harness:<id>`
+with WHERE `relay`; `--offline` adds those whose bridge stopped. The MCP tool `set_name` does the same
 from inside an agent.
 
 ### Trust and limits

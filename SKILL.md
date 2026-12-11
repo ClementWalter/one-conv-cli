@@ -280,7 +280,9 @@ first, else one another machine published), `NODE/harness:<full id>` for an agen
 on another machine when `one-conv live serve` connects this one to a relay, or
 `claude-chat:<id or title>` / `cowork:<id or title>` / `claude-code:<id or title>` for a
 saved Claude chat, Cowork or Claude Code cloud session (see Sending into a Claude chat or
-cloud session). A message from
+cloud session). `one-conv live names` lists the names agents chose, this machine's
+first, then the ones online sessions on other machines publish, with their
+`NODE/harness:<id>` address (`--offline`, `--local` as for `live ls`). A message from
 another machine names its sender as `NODE/harness:id`; reply to that address.
 `one-conv live status ID` shows what became of a message sent through the relay.
 From inside an agent, prefer the MCP tools: `send_message` and `set_name`

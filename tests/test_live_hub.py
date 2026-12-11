@@ -627,6 +627,12 @@ def test_an_invitee_whose_bridge_stopped_is_revoked(studio):
     assert call(url, "/v1/nodes/studio", mac, "DELETE")[0] == 200
 
 
+def test_a_node_whose_invitees_hold_tokens_is_not_revoked(studio):
+    _, url, mac, token = studio
+    join(url, invite(url, token, node="leaf")[1]["code"])
+    assert call(url, "/v1/nodes/studio", mac, "DELETE")[0] == 409
+
+
 def test_revoking_an_unknown_node_is_a_404(inviter):
     _, url, mac = inviter
     assert call(url, "/v1/nodes/ghost", mac, "DELETE")[0] == 404

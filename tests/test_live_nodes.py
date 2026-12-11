@@ -211,8 +211,13 @@ def test_prune_of_an_unknown_node_fails(mesh):
 
 
 def test_a_dry_run_lists_the_dead_invitee_for_revoking(bootstrap):
-    out = live("nodes", "prune", "--prefix", "boot", "--older-than", "0s", "--as-settings", bootstrap).stdout
+    out = live("nodes", "prune", "boot-dead", "--older-than", "0s", "--as-settings", bootstrap).stdout
     assert next(line for line in out.splitlines() if line.startswith("boot-dead")).endswith("revoke")
+
+
+def test_a_dry_run_by_prefix_keeps_a_node_that_never_polled(bootstrap):
+    out = live("nodes", "prune", "--prefix", "boot", "--older-than", "0s", "--as-settings", bootstrap).stdout
+    assert next(line for line in out.splitlines() if line.startswith("boot-dead")).endswith("name it to revoke it")
 
 
 def test_a_dry_run_keeps_the_online_invitee(bootstrap):
@@ -227,19 +232,19 @@ def test_a_dry_run_keeps_the_bootstrap_node(bootstrap):
 
 def test_a_dry_run_revokes_nothing(mesh, bootstrap):
     _, url, tokens = mesh
-    live("nodes", "prune", "--prefix", "boot-", "--older-than", "0s", "--as-settings", bootstrap)
+    live("nodes", "prune", "boot-dead", "--older-than", "0s", "--as-settings", bootstrap)
     assert call(url, "/v1/whoami", tokens["boot-dead"])[0] == 200
 
 
 def test_prune_yes_revokes_the_dead_invitee(mesh, bootstrap):
     _, url, tokens = mesh
-    live("nodes", "prune", "--prefix", "boot-", "--older-than", "0s", "--as-settings", bootstrap, "--yes")
+    live("nodes", "prune", "boot-dead", "boot-live", "--older-than", "0s", "--as-settings", bootstrap, "--yes")
     assert call(url, "/v1/whoami", tokens["boot-dead"])[0] == 401
 
 
 def test_prune_yes_leaves_the_online_invitee(mesh, bootstrap):
     _, url, tokens = mesh
-    live("nodes", "prune", "--prefix", "boot-", "--older-than", "0s", "--as-settings", bootstrap, "--yes")
+    live("nodes", "prune", "boot-dead", "boot-live", "--older-than", "0s", "--as-settings", bootstrap, "--yes")
     assert call(url, "/v1/whoami", tokens["boot-live"])[0] == 200
 
 
@@ -264,17 +269,20 @@ def node(name, inviter="boot", seen=NOW - 7200, online=False):
     ([node("mac", inviter=None)], "mac", "it is this machine"),
     ([node("hub", inviter="boot"), node("leaf", inviter="hub")], "hub", "it invited other nodes"),
     ([node("boot-a", online=True)], "boot-a", "online"),
+    ([node("boot-a", seen=None)], None, "it never polled: name it to revoke it"),
     ([node("boot-a", inviter="mac")], "boot-a", "invited by mac, not boot"),
     ([node("boot-a", inviter=None)], "boot-a", "invited by the operator, not boot"),
     ([node("boot-a", seen=NOW - 60)], "boot-a", "silent for 1m only"),
     ([node("boot-a")], "boot-a", ""),
-], ids=["actor", "this machine", "bootstrap", "online", "other inviter", "operator", "recent", "revoked"])
+], ids=["actor", "this machine", "bootstrap", "online", "never polled", "other inviter", "operator", "recent",
+         "revoked"])
 def test_plan_reason(rows, name, reason):
-    choices = nodes.plan(rows, "boot", [name], None, 3600, NOW, {"mac"})
+    # No name selects by prefix alone.
+    choices = nodes.plan(rows, "boot", [name] if name else [], None if name else "boot-a", 3600, NOW, {"mac"})
     assert [choice.reason for choice in choices] == [reason]
 
 
-def test_plan_falls_back_to_token_age_for_a_node_that_never_polled():
+def test_plan_revokes_a_named_node_that_never_polled():
     assert nodes.plan([node("boot-a", seen=None)], "boot", ["boot-a"], None, 3600, NOW, set())[0].revoke
 
 

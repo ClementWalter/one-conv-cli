@@ -57,8 +57,9 @@ def plan(nodes: list[dict], actor: str, names: list[str], prefix: str | None, ol
     """The nodes NAMES or PREFIX select, each revoked or kept with the reason.
 
     Kept: the acting node, any node in `keep` (this machine), a node that invited a node
-    still holding a token (a bootstrap node), an online node, a node another node invited,
-    and a node silent for less than `older_than` seconds.
+    still holding a token, a node that never polled unless NAMES names it (a bootstrap node
+    such as `cloud` only invites, so it never polls), an online node, a node another node
+    invited, and a node silent for less than `older_than` seconds.
     """
     inviters = {node["inviter"] for node in nodes if node.get("inviter")}
     chosen = [node for node in nodes if node["node"] in names or (prefix and node["node"].startswith(prefix))]
@@ -71,6 +72,8 @@ def plan(nodes: list[dict], actor: str, names: list[str], prefix: str | None, ol
             reason = "it is this machine"
         elif name in inviters:
             reason = "it invited other nodes"
+        elif not node.get("seen") and name not in names:
+            reason = "it never polled: name it to revoke it"
         elif node.get("online"):
             reason = "online"
         elif node.get("inviter") != actor:

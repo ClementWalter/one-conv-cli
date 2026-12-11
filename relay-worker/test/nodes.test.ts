@@ -116,6 +116,12 @@ describe("revoking an invited node", () => {
     expect((await revoke(mac, "studio")).status).toBe(200);
   });
 
+  test("a node whose invitees hold tokens is refused", async () => {
+    const mac = await mint("mac");
+    await invited(await invited(mac), "leaf");
+    expect((await revoke(mac, "studio")).status).toBe(409);
+  });
+
   test("an unknown node is a 404", async () => {
     expect((await revoke(await mint("mac"), "ghost")).status).toBe(404);
   });

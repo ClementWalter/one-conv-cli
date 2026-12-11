@@ -344,6 +344,10 @@ export class Relay extends DurableObject<Env> {
       const row = this.sql.exec("SELECT t.inviter, n.seen FROM tokens t LEFT JOIN nodes n ON n.node = t.node WHERE t.node = ?", node).toArray()[0];
       if (!row) throw new HttpError(404, `no token for node ${node}`);
       if (node === by || row.inviter !== by) throw new HttpError(403, `only the node that invited ${node} can revoke it`);
+      // A bootstrap node never polls, so only its invitees show it is in use.
+      if (this.sql.exec("SELECT 1 FROM tokens WHERE inviter = ?", node).toArray().length) {
+        throw new HttpError(409, `node ${node} invited nodes that still hold tokens; prune those first`);
+      }
       const seen = row.seen as number | null;
       // A bridge holding /v1/stream is connected even between polls.
       const polling = seen !== null && now() - seen >= 0 && now() - seen <= LEASE_SECONDS;

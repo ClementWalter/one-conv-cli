@@ -604,7 +604,9 @@ one-conv live nodes prune --prefix cloud- --older-than 1d --as-settings boot.jso
 
 `--as-settings` reads a `{hub, node, token}` file (mode 600); without it the
 command acts as this machine. Online nodes, nodes that invited others, the acting
-node and this machine are always kept.
+node and this machine are always kept, and the relay refuses to revoke a node whose
+invitees still hold tokens. A node that never polled (a bootstrap node only invites)
+is revoked only when named.
 
 Then, from any connected machine:
 

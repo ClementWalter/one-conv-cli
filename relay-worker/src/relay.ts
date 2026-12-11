@@ -22,7 +22,10 @@
  *
  * A connected node (or the admin API) can invite a new machine: POST /v1/invites returns a
  * one-time code bound to a node name, kept only as a digest, that expires within a day.
- * POST /v1/join, unauthenticated, trades the code for that node's token exactly once.
+ * POST /v1/join, unauthenticated, trades the code for that node's token exactly once, and the
+ * token remembers the node that invited it. GET /v1/nodes lists every node with its last poll;
+ * DELETE /v1/nodes/{node} revokes an offline node the caller invited, so a bootstrap node can
+ * prune the machines it let in without the admin secret.
  *
  * A node can share one of its sessions with a guest through a link: see shares.ts.
  *
@@ -89,7 +92,7 @@ const MAX_CODE = 256;
 const JOIN_BODY = 4096;
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS tokens (node TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens (node TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created REAL NOT NULL, inviter TEXT);
 CREATE TABLE IF NOT EXISTS nodes (node TEXT PRIMARY KEY, seen REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (node TEXT NOT NULL, address TEXT NOT NULL, name TEXT, title TEXT, cwd TEXT,
     status TEXT, updated REAL NOT NULL, product TEXT NOT NULL DEFAULT '', PRIMARY KEY (node, address));
@@ -110,6 +113,10 @@ CREATE TABLE IF NOT EXISTS notes (seq INTEGER PRIMARY KEY AUTOINCREMENT, from_no
 CREATE TABLE IF NOT EXISTS invites (hash TEXT PRIMARY KEY, node TEXT NOT NULL, inviter TEXT NOT NULL,
     takes_over INTEGER NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, used REAL);
 `;
+// The inviter of the invite redeemed when each token was minted: join spends the invite and
+// stores the token within the same second.
+export const BACKFILL_INVITERS =
+  "UPDATE tokens SET inviter = (SELECT i.inviter FROM invites i WHERE i.node = tokens.node AND i.used IS NOT NULL AND abs(i.used - tokens.created) < 5 ORDER BY i.used DESC LIMIT 1) WHERE inviter IS NULL";
 // The columns a delivery is handed out with, by /v1/inbox and /v1/stream alike. A guest's post
 // has no sending node; its sender is guest:<share id>, whose share gives the label.
 const PENDING =
@@ -162,10 +169,17 @@ export class Relay extends DurableObject<Env> {
     if (!this.sql.exec("PRAGMA table_info(deliveries)").toArray().some((column) => column.name === "result")) {
       this.sql.exec("ALTER TABLE deliveries ADD COLUMN result TEXT");
     }
+    // A relay stored before inviters were kept learns them from the invites it still holds.
+    if (!this.sql.exec("PRAGMA table_info(tokens)").toArray().some((column) => column.name === "inviter")) {
+      this.sql.exec("ALTER TABLE tokens ADD COLUMN inviter TEXT");
+      this.sql.exec(BACKFILL_INVITERS);
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     const work = (handler: Work) => (request: Request, params: Record<string, string>) => this.handle(request, params, handler);
     this.routes = [
       { pattern: path("/v1/whoami"), methods: ["GET"], handle: work((node) => ({ node })) },
+      { pattern: path("/v1/nodes"), methods: ["GET"], handle: work(() => ({ nodes: this.nodes() })) },
+      { pattern: path("/v1/nodes/{node}"), methods: ["DELETE"], handle: work((node, _, __, params) => this.revokeInvited(node, params.node)) },
       {
         pattern: path("/v1/sessions"),
         methods: ["GET", "PUT"],
@@ -213,7 +227,7 @@ export class Relay extends DurableObject<Env> {
   async addToken(node: string): Promise<{ token?: string; error?: string }> {
     if (!NODE.test(node)) return { error: `node names are lowercase letters, digits and dashes: ${pyRepr(node)}` };
     const token = tokenUrlsafe();
-    this.sql.exec("INSERT OR REPLACE INTO tokens VALUES (?, ?, ?)", node, await sha256(token), now());
+    this.sql.exec("INSERT OR REPLACE INTO tokens (node, hash, created, inviter) VALUES (?, ?, ?, NULL)", node, await sha256(token), now());
     // A socket opened with the replaced token must not outlive it.
     this.closeStreams(node, "this node's token was replaced");
     return { token };
@@ -274,7 +288,7 @@ export class Relay extends DurableObject<Env> {
       const token = tokenUrlsafe();
       const tokenHash = await sha256(token);
       const node = this.ctx.storage.transactionSync(() => {
-        const row = this.sql.exec("SELECT node, takes_over, expires, used FROM invites WHERE hash = ?", digest).toArray()[0];
+        const row = this.sql.exec("SELECT node, inviter, takes_over, expires, used FROM invites WHERE hash = ?", digest).toArray()[0];
         if (!row) throw new HttpError(404, "unknown invite code");
         if (row.used !== null) throw new HttpError(410, "this invite was already used; ask for a new one with `one-conv live invite`");
         if ((row.expires as number) < now()) throw new HttpError(410, "this invite expired; ask for a new one with `one-conv live invite`");
@@ -283,7 +297,7 @@ export class Relay extends DurableObject<Env> {
           throw new HttpError(409, `node ${invited} got a token after this invite was made; ask for one with --replace`);
         }
         this.sql.exec("UPDATE invites SET used = ? WHERE hash = ?", now(), digest);
-        this.sql.exec("INSERT OR REPLACE INTO tokens VALUES (?, ?, ?)", invited, tokenHash, now());
+        this.sql.exec("INSERT OR REPLACE INTO tokens (node, hash, created, inviter) VALUES (?, ?, ?, ?)", invited, tokenHash, now(), row.inviter);
         return invited;
       });
       // A socket opened with a replaced token must not outlive it.
@@ -304,6 +318,42 @@ export class Relay extends DurableObject<Env> {
     });
     this.closeStreams(node, "unknown or revoked token");
     return removed;
+  }
+
+  /** Every node holding a token: who invited it ("" for the admin API), its last poll and its published sessions. */
+  nodes(): Body[] {
+    const at = now();
+    return this.sql
+      .exec(
+        "SELECT t.node, t.created, t.inviter, n.seen, (SELECT count(*) FROM sessions s WHERE s.node = t.node) AS sessions FROM tokens t LEFT JOIN nodes n ON n.node = t.node ORDER BY t.node",
+      )
+      .toArray()
+      .map((row) => ({
+        node: row.node,
+        created: row.created,
+        inviter: row.inviter,
+        seen: row.seen,
+        sessions: row.sessions,
+        online: row.seen !== null && at - (row.seen as number) >= 0 && at - (row.seen as number) <= LEASE_SECONDS,
+      }));
+  }
+
+  /** Revoke NODE for the node that invited it, once NODE's bridge has stopped polling. */
+  revokeInvited(by: string, node: string): { revoked: string } {
+    this.ctx.storage.transactionSync(() => {
+      const row = this.sql.exec("SELECT t.inviter, n.seen FROM tokens t LEFT JOIN nodes n ON n.node = t.node WHERE t.node = ?", node).toArray()[0];
+      if (!row) throw new HttpError(404, `no token for node ${node}`);
+      if (node === by || row.inviter !== by) throw new HttpError(403, `only the node that invited ${node} can revoke it`);
+      const seen = row.seen as number | null;
+      // A bridge holding /v1/stream is connected even between polls.
+      const polling = seen !== null && now() - seen >= 0 && now() - seen <= LEASE_SECONDS;
+      if (polling || this.ctx.getWebSockets(node).length) throw new HttpError(409, `node ${node} is online; stop its bridge first`);
+      this.sql.exec("DELETE FROM tokens WHERE node = ?", node);
+      this.sql.exec("DELETE FROM sessions WHERE node = ?", node);
+      this.sql.exec("DELETE FROM nodes WHERE node = ?", node);
+    });
+    this.closeStreams(node, "unknown or revoked token");
+    return { revoked: node };
   }
 
   private closeStreams(node: string, reason: string): void {

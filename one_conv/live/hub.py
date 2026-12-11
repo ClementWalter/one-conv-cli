@@ -19,7 +19,10 @@ that any of the person's nodes reads back in order through GET /v1/user, and no 
 
 A connected node (or the relay's operator) can invite a new machine: POST /v1/invites returns
 a one-time code bound to a node name, kept only as a digest, that expires within a day.
-POST /v1/join, unauthenticated, trades the code for that node's token exactly once.
+POST /v1/join, unauthenticated, trades the code for that node's token exactly once, and the
+token remembers the node that invited it. GET /v1/nodes lists every node with its last poll;
+DELETE /v1/nodes/<node> revokes an offline node the caller invited, so a bootstrap node can
+prune the machines it let in without the operator's secret.
 
 A node can share one of its published sessions with a guest (POST /v1/shares): the grant is
 bound to that session's address, and only a digest of its secret is kept. Whoever holds the
@@ -130,7 +133,7 @@ PAGE_HEADERS = {
 }
 # CREATE IF NOT EXISTS only: a database holding other tables or extra nullable columns opens unchanged.
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS tokens (node TEXT PRIMARY KEY, hash TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens (node TEXT PRIMARY KEY, hash TEXT NOT NULL, created REAL NOT NULL, inviter TEXT);
 CREATE TABLE IF NOT EXISTS nodes (node TEXT PRIMARY KEY, seen REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (node TEXT NOT NULL, address TEXT NOT NULL, name TEXT, title TEXT, cwd TEXT,
     status TEXT, updated REAL NOT NULL, product TEXT NOT NULL DEFAULT '', PRIMARY KEY (node, address));
@@ -156,6 +159,11 @@ CREATE TABLE IF NOT EXISTS share_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT
     created REAL NOT NULL, post INTEGER, UNIQUE (from_node, id));
 CREATE INDEX IF NOT EXISTS share_exchange ON share_messages (share, seq);
 """
+# The inviter of the invite redeemed when each token was minted: join spends the invite and
+# stores the token within the same second.
+BACKFILL_INVITERS = ("UPDATE tokens SET inviter = (SELECT i.inviter FROM invites i WHERE i.node = tokens.node"
+                     " AND i.used IS NOT NULL AND abs(i.used - tokens.created) < 5 ORDER BY i.used DESC LIMIT 1)"
+                     " WHERE inviter IS NULL")
 # A guest's post has no sending node; its sender is guest:<share id>, whose share gives the label.
 PENDING = ("SELECT d.delivery, p.id, d.to_address, p.from_node, p.sender, p.reply, p.mode, p.text, p.created,"
            " p.attachments, p.timing, s.label FROM deliveries d JOIN posts p ON p.seq = d.post"
@@ -203,6 +211,10 @@ class Hub:
             # A relay database from before requests existed gains the column for their answers.
             if "result" not in {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}:
                 db.execute("ALTER TABLE deliveries ADD COLUMN result TEXT")
+            # A relay database from before inviters were kept learns them from the invites it still holds.
+            if "inviter" not in {row[1] for row in db.execute("PRAGMA table_info(tokens)")}:
+                db.execute("ALTER TABLE tokens ADD COLUMN inviter TEXT")
+                db.execute(BACKFILL_INVITERS)
         from .hub_board import SCHEMA as BOARD_SCHEMA, Board
         with self._db() as db:
             db.executescript(BOARD_SCHEMA)
@@ -223,7 +235,8 @@ class Hub:
             raise HubError(400, f"node names are lowercase letters, digits and dashes: {node!r}")
         token = secrets.token_urlsafe(32)
         with self.lock, self._db() as db:
-            db.execute("INSERT OR REPLACE INTO tokens VALUES (?, ?, ?)", (node, _hash(token), time.time()))
+            db.execute("INSERT OR REPLACE INTO tokens (node, hash, created, inviter) VALUES (?, ?, ?, NULL)",
+                       (node, _hash(token), time.time()))
         return token
 
     def revoke(self, node: str) -> bool:
@@ -232,6 +245,35 @@ class Hub:
             db.execute("DELETE FROM sessions WHERE node = ?", (node,))
             db.execute("DELETE FROM nodes WHERE node = ?", (node,))
         return bool(removed)
+
+    def nodes(self) -> list[dict]:
+        """Every node holding a token: who invited it ("" for the operator), its last poll and its published sessions."""
+        now = time.time()
+        with self._db() as db:
+            rows = db.execute("SELECT t.node, t.created, t.inviter, n.seen, (SELECT count(*) FROM sessions s"
+                              " WHERE s.node = t.node) FROM tokens t LEFT JOIN nodes n ON n.node = t.node"
+                              " ORDER BY t.node").fetchall()
+        return [{"node": node, "created": created, "inviter": inviter, "seen": seen, "sessions": sessions,
+                 "online": seen is not None and 0 <= now - seen <= LEASE_SECONDS}
+                for node, created, inviter, seen, sessions in rows]
+
+    def revoke_invited(self, by: str, node: str) -> dict:
+        """Revoke NODE for the node that invited it, once NODE's bridge has stopped polling."""
+        with self.lock, self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT t.inviter, n.seen FROM tokens t LEFT JOIN nodes n ON n.node = t.node"
+                             " WHERE t.node = ?", (node,)).fetchone()
+            if row is None:
+                raise HubError(404, f"no token for node {node}")
+            inviter, seen = row
+            if node == by or inviter != by:
+                raise HubError(403, f"only the node that invited {node} can revoke it")
+            if seen is not None and 0 <= time.time() - seen <= LEASE_SECONDS:
+                raise HubError(409, f"node {node} is online; stop its bridge first")
+            db.execute("DELETE FROM tokens WHERE node = ?", (node,))
+            db.execute("DELETE FROM sessions WHERE node = ?", (node,))
+            db.execute("DELETE FROM nodes WHERE node = ?", (node,))
+        return {"revoked": node}
 
     def create_invite(self, by: str, node, ttl=INVITE_TTL, replace=False) -> dict:
         """A one-time code that `redeem_invite` trades for NODE's token; `by` is the inviting node ("" for the operator).
@@ -262,11 +304,11 @@ class Hub:
         digest = _hash(code)
         with self.lock, self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            rows = db.execute("SELECT hash, node, takes_over, expires, used FROM invites").fetchall()
+            rows = db.execute("SELECT hash, node, takes_over, expires, used, inviter FROM invites").fetchall()
             found = next((row for row in rows if hmac.compare_digest(row[0], digest)), None)
             if found is None:
                 raise HubError(404, "unknown invite code")
-            stored, node, replace, expires, used = found
+            stored, node, replace, expires, used, inviter = found
             if used is not None:
                 raise HubError(410, "this invite was already used; ask for a new one with `one-conv live invite`")
             if expires < time.time():
@@ -275,7 +317,8 @@ class Hub:
                 raise HubError(409, f"node {node} got a token after this invite was made; ask for one with --replace")
             token = secrets.token_urlsafe(32)
             db.execute("UPDATE invites SET used = ? WHERE hash = ?", (time.time(), stored))
-            db.execute("INSERT OR REPLACE INTO tokens VALUES (?, ?, ?)", (node, _hash(token), time.time()))
+            db.execute("INSERT OR REPLACE INTO tokens (node, hash, created, inviter) VALUES (?, ?, ?, ?)",
+                       (node, _hash(token), time.time(), inviter))
         return {"node": node, "token": token}
 
     def node_for(self, token: str | None) -> str:
@@ -886,6 +929,12 @@ def application(hub: Hub, archive_db: str | None = None):
     async def whoami(request):
         return await handle(request, lambda node, body, _: {"node": node})
 
+    async def nodes(request):
+        return await handle(request, lambda node, body, _: {"nodes": hub.nodes()})
+
+    async def node(request):
+        return await handle(request, lambda node, body, req: hub.revoke_invited(node, req.path_params["node"]))
+
     def int_param(request, name: str, default: int) -> int:
         try:
             return int(float(request.query_params.get(name, str(default))))
@@ -1124,6 +1173,8 @@ def application(hub: Hub, archive_db: str | None = None):
 
     routes = [
         Route("/v1/whoami", whoami, methods=["GET"]),
+        Route("/v1/nodes", nodes, methods=["GET"]),
+        Route("/v1/nodes/{node}", node, methods=["DELETE"]),
         Route("/v1/shares", shares, methods=["GET", "POST"]),
         Route("/v1/shares/{share}", share, methods=["DELETE"]),
         Route("/v1/shares/{share}/messages", guest, methods=["GET", "POST"]),

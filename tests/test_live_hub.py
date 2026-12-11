@@ -36,7 +36,7 @@ import pytest
 uvicorn = pytest.importorskip("uvicorn")
 pytest.importorskip("starlette")
 
-from one_conv.live.hub import MAX_BODY, Hub, application
+from one_conv.live.hub import BACKFILL_INVITERS, MAX_BODY, Hub, application
 from relay_worker import BACKENDS, local_database
 
 
@@ -551,6 +551,93 @@ def test_the_relay_keeps_only_a_digest_of_the_code(inviter):
     with sqlite3.connect(local_database(state)) as db:
         rows = db.execute("SELECT * FROM invites").fetchall()
     assert code not in json.dumps(rows)
+
+
+# --- nodes: an inviter lists and prunes the machines it let in -------------------------------------
+
+@pytest.fixture
+def studio(inviter):
+    """(state, url, mac's token, studio's token): studio joined through mac's invite."""
+    state, url, mac = inviter
+    return state, url, mac, join(url, invite(url, mac)[1]["code"])[1]["token"]
+
+
+def listed(url, token, node):
+    return next(row for row in call(url, "/v1/nodes", token)[1]["nodes"] if row["node"] == node)
+
+
+def stale(state, node):
+    with sqlite3.connect(local_database(state)) as db:
+        db.execute("UPDATE nodes SET seen = 0 WHERE node = ?", (node,))
+
+
+def test_a_joined_node_names_its_inviter(studio):
+    _, url, mac, _ = studio
+    assert listed(url, mac, "studio")["inviter"] == "mac"
+
+
+def test_an_operator_token_has_no_inviter(inviter):
+    _, url, mac = inviter
+    assert listed(url, mac, "mac")["inviter"] is None
+
+
+def test_a_node_that_never_polled_is_offline(studio):
+    _, url, mac, _ = studio
+    assert listed(url, mac, "studio")["online"] is False
+
+
+def test_a_node_that_just_published_is_online(studio):
+    _, url, mac, token = studio
+    call(url, "/v1/sessions", token, "PUT", {"sessions": [{"address": "claude:aaa"}]})
+    assert listed(url, mac, "studio")["online"] is True
+
+
+def test_the_inviter_revokes_an_offline_invitee(studio):
+    _, url, mac, _ = studio
+    assert call(url, "/v1/nodes/studio", mac, "DELETE")[1] == {"revoked": "studio"}
+
+
+def test_a_revoked_invitee_token_is_refused(studio):
+    _, url, mac, token = studio
+    call(url, "/v1/nodes/studio", mac, "DELETE")
+    assert call(url, "/v1/whoami", token)[0] == 401
+
+
+def test_another_node_cannot_revoke_an_invitee(studio):
+    state, url, _, _ = studio
+    assert call(url, "/v1/nodes/studio", state.add_token("box"), "DELETE")[0] == 403
+
+
+def test_an_operator_token_cannot_be_revoked_by_a_node(inviter):
+    state, url, mac = inviter
+    state.add_token("box")
+    assert call(url, "/v1/nodes/box", mac, "DELETE")[0] == 403
+
+
+def test_an_online_invitee_is_not_revoked(studio):
+    _, url, mac, token = studio
+    call(url, "/v1/sessions", token, "PUT", {"sessions": [{"address": "claude:aaa"}]})
+    assert call(url, "/v1/nodes/studio", mac, "DELETE")[0] == 409
+
+
+def test_an_invitee_whose_bridge_stopped_is_revoked(studio):
+    state, url, mac, token = studio
+    call(url, "/v1/sessions", token, "PUT", {"sessions": [{"address": "claude:aaa"}]})
+    stale(state, "studio")
+    assert call(url, "/v1/nodes/studio", mac, "DELETE")[0] == 200
+
+
+def test_revoking_an_unknown_node_is_a_404(inviter):
+    _, url, mac = inviter
+    assert call(url, "/v1/nodes/ghost", mac, "DELETE")[0] == 404
+
+
+def test_a_relay_from_before_inviters_learns_them_from_its_invites(studio):
+    state, url, mac, _ = studio
+    with sqlite3.connect(local_database(state)) as db:
+        db.execute("UPDATE tokens SET inviter = NULL")
+        db.execute(BACKFILL_INVITERS)
+    assert listed(url, mac, "studio")["inviter"] == "mac"
 
 
 # requests: a node asks another node's bridge, which answers on its ack ---------------------------

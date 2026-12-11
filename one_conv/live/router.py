@@ -37,6 +37,8 @@ GUEST = "guest:"
 TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 TAGS_PER_NOTE = 8
 NOTES_LIMIT = 200
+# Seconds `live ls` waits for the relay's directory before listing local sessions alone.
+REMOTE_LIST_TIMEOUT = 5
 
 
 def _valid_fyi_time(at: object, now: float) -> bool:
@@ -62,6 +64,32 @@ def list_all(harness: str | None = None) -> list[LiveSession]:
             # One broken harness must not hide the others' sessions.
             logger.warning("%s: cannot list live sessions: %s", name, error)
     return sessions
+
+
+def remote_sessions(harness: str | None = None, offline: bool = False) -> list[dict]:
+    """The sessions other nodes publish on the relay, online ones only unless `offline`; [] without a relay."""
+    try:
+        hub = hubclient.configured()
+        if hub is None:
+            return []
+        # A listing must not stall on an unreachable relay the way a send may.
+        hub.timeout = REMOTE_LIST_TIMEOUT
+        rows = hub.request("GET", "/v1/sessions")["sessions"]
+    except (hubclient.HubUnavailable, hubclient.HubRefused, KeyError, TypeError) as error:
+        logger.warning("relay: cannot list other nodes' sessions: %s", error)
+        return []
+    own = hub.node or node_name()
+    found = []
+    for row in rows:
+        kind, _, ident = str(row.get("local", "")).partition(":")
+        if row.get("node") == own or (harness and kind != harness) or not (offline or row.get("online")):
+            continue
+        found.append({"address": row["address"], "node": row["node"], "harness": kind, "id": ident,
+                      "name": row.get("name"), "title": row.get("title") or "", "cwd": row.get("cwd") or "",
+                      "status": row.get("status") or "", "product": row.get("product") or "",
+                      "online": bool(row.get("online")), "seen": row.get("seen"), "remote": True,
+                      "delivery": "relay"})
+    return found
 
 
 def _process(pid: int) -> tuple[int, str] | None:

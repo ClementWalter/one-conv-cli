@@ -113,6 +113,8 @@
     "live box rm",
     "live share",
     "live invite",
+    "live nodes ls",
+    "live nodes prune",
     "board topics",
     "board read",
     "board post",

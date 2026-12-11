@@ -422,16 +422,38 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
             raise click.ClickException(str(error)) from None
         click.echo(f"you are @{chosen}")
 
-    @live.command("names", context_settings=HELP, epilog=examples('one-conv live names', 'one-conv live names --json'))
+    @live.command("names", context_settings=HELP, epilog=examples('one-conv live names', 'one-conv live names --local',
+                                                                  'one-conv live names --offline',
+                                                                  'one-conv live names --json'))
+    @click.option("--local", "local_only", is_flag=True, help="Only this machine's names; skip the relay.")
+    @click.option("--offline", is_flag=True, help="Also list names of other nodes' sessions whose bridge stopped polling.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
-    def names_command(as_json):
-        """List agent names and the addresses they stand for."""
-        table = names.names()
+    def names_command(local_only, offline, as_json):
+        """List agent names and the addresses they stand for.
+
+        This machine's names come first, then the names other nodes publish on the relay,
+        addressed NODE/harness:id, in `live ls` order. WHERE is `local`, or `relay` and when
+        that node's bridge last polled.
+        """
+        remote = [] if local_only else [r for r in router.remote_sessions(offline=offline) if r["name"]]
+        rows = [{"name": name, "address": address, "remote": False} for name, address in sorted(names.names().items())]
+        rows += [{"name": r["name"], "address": r["address"], "remote": True, "node": r["node"],
+                  "online": r["online"], "seen": r["seen"]} for r in remote]
         if as_json:
-            click.echo(json.dumps(table))
+            click.echo(json.dumps(rows, ensure_ascii=False))
             return
-        for name, address in sorted(table.items()):
-            click.echo(f"@{name}  {address}")
+        if not rows:
+            click.echo("No agent has a name yet; an agent takes one with `one-conv live name NAME`.", err=True)
+            return
+        now = time.time()
+        table = [(f"@{row['name']}", row["address"],
+                  f"relay, {nodes.last_seen(row, now)}" + ("" if row["online"] else ", offline")
+                  if row["remote"] else "local") for row in rows]
+        name_width = max(len("NAME"), *(len(line[0]) for line in table))
+        address_width = max(len("ADDRESS"), *(len(line[1]) for line in table))
+        click.echo(f"{'NAME':<{name_width}}  {'ADDRESS':<{address_width}}  WHERE")
+        for name, address, place in table:
+            click.echo(f"{name:<{name_width}}  {address:<{address_width}}  {place}")
 
     @live.command("install", context_settings=HELP, epilog=examples('one-conv live install', 'one-conv live install --yes', 'one-conv live install --harness omp --yes'))
     @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness.")

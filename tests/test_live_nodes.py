@@ -1,4 +1,4 @@
-"""Other nodes' sessions in `live ls` and the MCP tool, and `live nodes` / `live nodes prune`, on a local relay.
+"""Other nodes' sessions in `live ls`, `live names` and the MCP tool, and `live nodes` / `live nodes prune`, on a local relay.
 
 Each machine is its own live dir (ONE_CONV_LIVE_DIR); the relay is the Python relay, or the
 Worker with ONE_CONV_TEST_RELAY_WORKER=1.
@@ -20,7 +20,7 @@ pytest.importorskip("starlette")
 from mcp import Client  # noqa: E402
 
 from one_conv import mcp_server  # noqa: E402
-from one_conv.live import bridge, nodes, router  # noqa: E402
+from one_conv.live import bridge, names, nodes, router  # noqa: E402
 from one_conv.live.cli import build_live_group  # noqa: E402
 from one_conv.live.hub import Hub, application  # noqa: E402
 from relay_worker import BACKENDS, local_database  # noqa: E402
@@ -176,6 +176,51 @@ def test_the_mcp_tool_lists_remote_sessions(mesh):
         async with Client(mcp_server.create_server()) as client:
             return (await client.call_tool("list_live_sessions", {})).structured_content
     assert "boot-live/claude:aaa" in [row["address"] for row in asyncio.run(listed())["sessions"]]
+
+
+# --- live names ----------------------------------------------------------------------------------
+
+@pytest.fixture
+def named(mesh):
+    """`mesh` with a local session of this machine named `lead`."""
+    names.set_name("lead", "claude:here", lambda address: False)
+    return mesh
+
+
+def test_live_names_lists_a_remote_name_with_its_full_address(named):
+    assert "@worker  boot-live/claude:aaa  relay, " in live("names").stdout
+
+
+def test_live_names_lists_local_names_first(named):
+    assert [line.split()[0] for line in live("names").stdout.splitlines()[1:]] == ["@lead", "@worker"]
+
+
+def test_live_names_skips_unnamed_remote_sessions(named):
+    assert "codex:bbb" not in live("names").stdout
+
+
+def test_live_names_local_skips_the_relay(named):
+    assert "@worker" not in live("names", "--local").output
+
+
+def test_live_names_json_marks_remote_names(named):
+    assert [(row["name"], row["remote"]) for row in json.loads(live("names", "--json").stdout)] == [
+        ("lead", False), ("worker", True)]
+
+
+def test_live_names_hides_an_offline_nodes_names(named):
+    state, _, _ = named
+    with sqlite3.connect(local_database(state)) as db:
+        db.execute("UPDATE nodes SET seen = 0 WHERE node = 'boot-live'")
+    assert "@worker" not in live("names").stdout
+
+
+def test_live_names_offline_lists_an_offline_nodes_names(named):
+    state, _, _ = named
+    with sqlite3.connect(local_database(state)) as db:
+        db.execute("UPDATE nodes SET seen = 0 WHERE node = 'boot-live'")
+    line = next(line for line in live("names", "--offline").stdout.splitlines() if line.startswith("@worker"))
+    assert line.endswith(", offline")
 
 
 # --- live nodes ----------------------------------------------------------------------------------

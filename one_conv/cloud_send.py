@@ -1,8 +1,9 @@
-"""Deliver one-conv messages to saved Claude chats and Cowork sessions, as the account that owns each.
+"""Deliver one-conv messages to saved Claude chats, Cowork and Claude Code cloud sessions, as the account that owns each.
 
-A Claude chat is addressed `claude-chat:<ID prefix or title>` and a Cowork session
-`cowork:<ID prefix or title>` in `live send` and the `send_message` tool, next to
-local agent sessions; `cloud claude send` and `cloud cowork send` are the same route.
+A Claude chat is addressed `claude-chat:<ID prefix or title>`, a Cowork session
+`cowork:<ID prefix or title>` and a Claude Code cloud session `claude-code:<ID prefix or title>`
+in `live send` and the `send_message` tool, next to local agent sessions;
+`cloud claude|cowork|claude-code send` are the same route.
 The message carries the live `<one-conv-message>` envelope. Neither can message back,
 so each answers in its own conversation and the reply returns to the sender.
 """
@@ -21,10 +22,12 @@ from .cloud import cache_root
 
 CLAUDE_CHAT = "claude-chat:"
 COWORK = "cowork:"
+CLAUDE_CODE = "claude-code:"
 # Address prefix -> saved-history product; each product's provider implements send_message.
-PRODUCTS = {CLAUDE_CHAT: "claude-chat", COWORK: "cowork-cloud"}
+PRODUCTS = {CLAUDE_CHAT: "claude-chat", COWORK: "cowork-cloud", CLAUDE_CODE: "claude-code-cloud"}
 PREFIXES = {product: prefix for prefix, product in PRODUCTS.items()}
-URLS = {"claude-chat": "https://claude.ai/chat/", "cowork-cloud": "https://claude.ai/cowork/"}
+URLS = {"claude-chat": "https://claude.ai/chat/", "cowork-cloud": "https://claude.ai/cowork/",
+        "claude-code-cloud": "https://claude.ai/code/"}
 # Account discovery lives in the launcher (it reads browser logins and the vault), which registers it.
 _accounts: Callable[[], Iterable[dict]] | None = None
 
@@ -113,7 +116,7 @@ def deliver(product: str, query: str, wrapped: str, accounts: Callable[[], Itera
     except click.ClickException as error:
         raise CloudSendError(error.message) from None
     try:
-        # Only a Claude chat dates the turn; a Cowork agent runs on its own clock.
+        # Only a Claude chat dates the turn; a session agent runs on its own clock.
         options = {"timezone_name": local_timezone()} if product == "claude-chat" else {}
         if images:
             options["images"] = tuple(images)
@@ -131,7 +134,7 @@ def deliver(product: str, query: str, wrapped: str, accounts: Callable[[], Itera
 
 
 def send_command(name: str, product: str) -> click.Command:
-    """`one-conv cloud claude|cowork send`: `live send PREFIX:CONVERSATION`, with a conversation-first dry run."""
+    """`one-conv cloud claude|cowork|claude-code send`: `live send PREFIX:CONVERSATION`, with a conversation-first dry run."""
 
     def invoke(conversation, message, from_stdin, sender, images, yes, as_json):
         from . import images as attached

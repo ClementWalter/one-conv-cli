@@ -172,7 +172,7 @@ def cloud_tool_history(saved_conversations):
     return path
 
 
-@pytest.mark.parametrize("source", ["claude-chat", "cowork-cloud"])
+@pytest.mark.parametrize("source", ["claude-chat", "cowork-cloud", "claude-code-cloud"])
 def test_cloud_compact_read_hides_tools_and_thinking(app, cloud_tool_history, source):
     document = json.loads(cloud_tool_history.read_text())
     document["source"] = source
@@ -198,14 +198,14 @@ def test_short_help_survives_legacy_help_cache(app):
     assert CliRunner().invoke(app.cli, ["cloud", "-h"]).exit_code == 0
 
 
-@pytest.mark.parametrize("path", ["local", "cloud", "cloud claude", "cloud chatgpt", "cloud codex", "cloud cowork", "cloud claude pull"])
+@pytest.mark.parametrize("path", ["local", "cloud", "cloud claude", "cloud chatgpt", "cloud codex", "cloud cowork", "cloud claude-code", "cloud claude pull"])
 def test_nested_short_help(app, path):
     assert CliRunner().invoke(app.cli, [*path.split(), "-h"]).exit_code == 0
 
 
 @pytest.mark.parametrize(("path", "expected"), [
     (["local"], ("claude", "codex", "cursor", "cursor-cli", "omp", "agy", "corpus")),
-    (["cloud"], ("chatgpt", "claude-chat", "codex-cloud", "cowork-cloud")),
+    (["cloud"], ("chatgpt", "claude-chat", "codex-cloud", "cowork-cloud", "claude-code-cloud")),
     (["cloud", "claude"], ("claude-chat",)),
     (["cloud", "codex"], ("codex-cloud",)),
 ])
@@ -264,7 +264,7 @@ def refresh_accounts(app, monkeypatch, saved_conversations):
 def test_global_refresh_visits_all_supported_accounts(app, refresh_accounts):
     CliRunner().invoke(app.cli, ["cloud", "chats", "--refresh", "--json"])
     assert refresh_accounts == [("chatgpt", "personal"), ("chatgpt", "work"),
-                                ("claude-chat", "work"), ("codex-cloud", "personal"), ("codex-cloud", "work"), ("cowork-cloud", "work")]
+                                ("claude-chat", "work"), ("codex-cloud", "personal"), ("codex-cloud", "work"), ("cowork-cloud", "work"), ("claude-code-cloud", "work")]
 
 
 def test_global_refresh_respects_source_filter(app, refresh_accounts):
@@ -285,7 +285,7 @@ def test_global_refresh_errors_do_not_prevent_other_accounts(app, refresh_accoun
         return product, selector
     monkeypatch.setattr(cloud_cli, "browser_provider", provider)
     CliRunner().invoke(app.cli, ["cloud", "chats", "--refresh", "--json"])
-    assert refresh_accounts == [("claude-chat", "work"), ("codex-cloud", "personal"), ("codex-cloud", "work"), ("cowork-cloud", "work")]
+    assert refresh_accounts == [("claude-chat", "work"), ("codex-cloud", "personal"), ("codex-cloud", "work"), ("cowork-cloud", "work"), ("claude-code-cloud", "work")]
 
 
 def test_global_refresh_with_no_accounts_fails(app, saved_conversations, monkeypatch):
@@ -330,6 +330,7 @@ def test_another_login_gets_its_own_profile(app, opened):
 @pytest.mark.parametrize(("product", "login", "url"), [
     ("claude", "claude-1", "https://claude.ai/login"),
     ("cowork", "claude-1", "https://claude.ai/login"),
+    ("claude-code", "claude-1", "https://claude.ai/login"),
     ("chatgpt", "chatgpt-1", "https://chatgpt.com/auth/login"),
     ("codex", "chatgpt-1", "https://chatgpt.com/auth/login"),
 ])

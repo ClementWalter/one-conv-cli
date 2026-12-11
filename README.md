@@ -31,7 +31,7 @@ one, and read or continue a session wherever it ran.
 
 | Namespace | Sources |
 | --- | --- |
-| `cloud` | ChatGPT, Claude Chat, Codex cloud, Cowork cloud |
+| `cloud` | ChatGPT, Claude Chat, Codex cloud, Cowork cloud, Claude Code cloud (claude.ai/code) |
 | `local` | Claude Code, Codex CLI, Cursor (IDE and CLI), Oh My Pi, Antigravity CLI (agy), on this machine and every machine syncing to the archive |
 | `live` | Messages between running agent sessions, names, and the relay that links machines |
 | `board` | Shared notes and files on named topics, kept on the relay and read later; nobody is notified |
@@ -131,8 +131,8 @@ password dialogs.
 `accounts` lists sessions the CLI can actually access. An empty result means
 no account is accessible, not that its conversation history is empty.
 
-Replace `claude` with `chatgpt`, `codex`, or `cowork` for the other products.
-Claude Chat and Cowork use the Claude login; ChatGPT and Codex use the OpenAI
+Replace `claude` with `chatgpt`, `codex`, `cowork`, or `claude-code` for the other products.
+Claude Chat, Cowork and Claude Code cloud use the Claude login; ChatGPT and Codex use the OpenAI
 login. Keychain authorization for a browser is shared across these products.
 
 ## Refresh, list, and read
@@ -153,7 +153,7 @@ one-conv cloud read ID
 Replace `ID` with the displayed value, or use a unique title. Ambiguous matches
 require a more specific ID. `cloud chat ID` and `cloud thread ID` are aliases.
 
-The default reader shows conversation text. Claude Chat and Cowork tool calls,
+The default reader shows conversation text. Claude Chat, Cowork and Claude Code cloud tool calls,
 tool results, and thinking blocks are hidden. `--raw` exposes additional
 retained details; tool calls and results are summarized by the renderer.
 
@@ -205,7 +205,7 @@ is read once. Pulls run from the CLI wait out provider throttling (ChatGPT
 spaces out conversation reads) instead of failing; MCP refreshes keep short
 timeouts. The sync report distinguishes `ready`, `partial`, and `error`.
 `partial` can mean the batch limit was reached or a transcript was incomplete.
-A complete Cowork event snapshot does not mean the task itself has finished.
+A complete Cowork or Claude Code event snapshot does not mean the task itself has finished.
 
 ## Accounts and sources
 
@@ -221,12 +221,12 @@ or account ID. Claude accepts an organization name or ID, or the full account
 ID. Ambiguous selectors require the full ID. A product's `pull` automatically
 selects the account when only one is accessible.
 
-For one product, use `cloud chatgpt`, `cloud claude`, `cloud codex`, or
-`cloud cowork`. Each has `connect`, `accounts`, `pull`, `chats`, `read`,
+For one product, use `cloud chatgpt`, `cloud claude`, `cloud codex`,
+`cloud cowork`, or `cloud claude-code`. Each has `connect`, `accounts`, `pull`, `chats`, `read`,
 `thread`, `search`, `pack`, `find`, and `unread`. Product readers accept `--refresh`.
 
 Shared commands accept `--source` with the stored names `chatgpt`,
-`claude-chat`, `codex-cloud`, or `cowork-cloud`. On `cloud chats --refresh`,
+`claude-chat`, `codex-cloud`, `cowork-cloud`, or `claude-code-cloud`. On `cloud chats --refresh`,
 this restricts both fetching and listing.
 
 `chats --limit` controls displayed rows, not the refresh batch size. It defaults
@@ -349,6 +349,7 @@ Cloud adapters use unofficial provider APIs and remain experimental:
 | Claude Chat | Organization-scoped conversations and message trees |
 | Codex cloud | Current tasks and returned turn graphs; no archived-task discovery |
 | Cowork cloud | Remote sessions and paginated event transcripts; no local Cowork sessions |
+| Claude Code cloud | Sessions of claude.ai/code (Remote Control included) and paginated event transcripts; local Claude Code is under `local` |
 
 The credential helper is installed once and reused across normal CLI updates.
 This local build uses ad hoc signing; replacing the executable can require
@@ -394,7 +395,7 @@ One `live send` reaches any of these, and defaults to a dry run until `--yes`:
 | `claude:<id>`, `codex:<id>`, `omp:<id>`, `cursor:<id>`, `agy:<id>` | a session on this machine; a unique id prefix or a substring of its title or folder works too |
 | `NODE/claude:<full id>` (also `codex`, `omp`, `cursor`, `agy`) | a session on another machine, through the relay (see [Working across machines](#working-across-machines)); the id must be complete |
 | `@name` | the agent that chose that name: on this machine first, else one another machine published |
-| `claude-chat:<id or title>`, `cowork:<id or title>` | a saved Claude chat or Cowork session; it answers inline and the reply comes back in the receipt |
+| `claude-chat:<id or title>`, `cowork:<id or title>`, `claude-code:<id or title>` | a saved Claude chat, Cowork or Claude Code cloud session; it answers inline and the reply comes back in the receipt |
 | `user` | you: a note in your inbox, never a new turn; `--tag WORD` labels it |
 
 Inside an agent, the one-conv MCP tools `list_live_sessions` and `send_message`

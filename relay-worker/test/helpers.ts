@@ -10,10 +10,11 @@ export interface Call {
   body?: unknown;
   raw?: BodyInit;
   headers?: Record<string, string>;
+  redirect?: "follow" | "manual";
 }
 
-export function call(path: string, { method = "GET", token = null, body, raw, headers = {} }: Call = {}): Promise<Response> {
-  const init: RequestInit = { method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers } };
+export function call(path: string, { method = "GET", token = null, body, raw, headers = {}, redirect = "follow" }: Call = {}): Promise<Response> {
+  const init: RequestInit = { method, redirect, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers } };
   if (body !== undefined) {
     init.body = JSON.stringify(body);
     (init.headers as Record<string, string>)["content-type"] = "application/json";

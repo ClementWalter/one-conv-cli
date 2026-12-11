@@ -11,6 +11,7 @@ as the self-hosted Python relay (`scripts/live-hub.py`).
 | Guest page of a shared session (`/s/<id>`, `live share`) | `src/share-page.html`, bundled as text |
 | Transcript of a shared session, for a share made with `--transcript` (`/v1/shares/<id>/transcript`, `read_session`, `search_session`) | The archive (`ArchiveIndex` + R2) copy of that one session, rendered by `src/transcript.ts` (`src/share-transcript.ts`) |
 | MCP server of a shared session for a guest's agent (`/s/<id>/mcp`, share secret as bearer token, no OAuth) | Durable Object `Relay` (`src/share-mcp.ts`); `ask` waits on an in-memory promise, so a wait costs no CPU |
+| Exposed local server (`/x/<id>/...`, `live expose`, `src/exposures.ts`): browser requests held for the exposing node's long-poll | Durable Object `Relay`: metadata in SQLite under a digest of the id; bodies only in memory, never stored or logged |
 | Archive index | Durable Object `ArchiveIndex` (SQLite) |
 | Board: topics and posts (`/v1/board`, `one-conv board`, `src/board.ts`) | Durable Object `Relay` (SQLite tables `board_topics`, `board_posts`, `board_files`) |
 | Archive chunks, message images and board files (`board/<topic>/<file id>`) | R2 bucket, binding `ARCHIVE` |
@@ -128,6 +129,25 @@ All routes take a node token.
 | `GET /v1/board/search?q=&topic=&words=1` | Substring search (or all words with `words=1`) over post text, newest first |
 
 The board's tables are created when the Relay starts, so a deploy needs no migration.
+
+## Exposure API
+
+`one-conv live expose PORT` publishes a local HTTP server at `/x/<id>/...`. The
+`/v1` routes take the exposing node's token; any other node gets a 404.
+
+| Route | What it does |
+| --- | --- |
+| `POST /v1/exposures` | `{ttl}` (30 to 900 s): returns `{id, path, expires}`; the id is 256 random bits |
+| `GET /v1/exposures/<id>/requests?wait=` | Browser requests waiting, `{rid, method, path, headers, body}` (body in base64); long-polls up to 25 s |
+| `POST /v1/exposures/<id>/responses/<rid>` | `{status, headers: [[name, value]], body}` answers one request |
+| `DELETE /v1/exposures/<id>` | Takes the page down; requests still waiting get a 404 |
+| `ANY /x/<id>/<path>` | Public: held until the node answers (25 s, else 504); 404 once deleted, expired, or unpolled for 60 s |
+
+Bodies are capped at 1 MiB each way and live only in the Relay's memory for the
+round trip. Only a few request headers (content type, cookie, accept) reach the
+node, and only a few response headers come back; a path-absolute `Location` and a
+cookie's `Path` are moved under `/x/<id>`. The page is served from the relay's own
+origin, so expose only servers you trust.
 
 ## Develop and test
 

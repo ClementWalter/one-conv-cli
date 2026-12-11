@@ -29,6 +29,9 @@
  *
  * A node can share one of its sessions with a guest through a link: see shares.ts.
  *
+ * A node can expose a local HTTP server at /x/<id>/..., carried over its own long-poll, bodies
+ * held in memory only: see exposures.ts.
+ *
  * The board keeps notes on shared topics under /v1/board, posted once and read by whoever pulls
  * them, never delivered to anyone: see board.ts.
  *
@@ -44,6 +47,7 @@ import { HttpError, type Route, bearer, boundedBody, decodedPath, dispatch, erro
 import { pyLen, pyRepr, pyStr, truthy } from "./pyrepr";
 import { BOARD_PREFIX, BOARD_SCHEMA, BOARD_TABLES, Board, type BoardFile, parseReads } from "./board";
 import { GUEST, SHARE_SCHEMA, SHARE_TABLES, Shares } from "./shares";
+import { EXPOSE_PREFIX, EXPOSE_SCHEMA, EXPOSE_TABLES, Exposures } from "./exposures";
 
 export const NODE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const MESSAGE_ID = /^[0-9a-f]{32}$/;
@@ -121,7 +125,7 @@ export const BACKFILL_INVITERS =
 // has no sending node; its sender is guest:<share id>, whose share gives the label.
 const PENDING =
   "SELECT d.delivery, p.id, d.to_address, p.from_node, p.sender, p.reply, p.mode, p.text, p.created, p.attachments, p.timing, s.label FROM deliveries d JOIN posts p ON p.seq = d.post LEFT JOIN shares s ON p.from_node = '' AND p.sender = 'guest:' || s.id";
-const TABLES = ["tokens", "nodes", "sessions", "deliveries", "posts", "attachments", "notes", "invites", ...SHARE_TABLES, ...BOARD_TABLES];
+const TABLES = ["tokens", "nodes", "sessions", "deliveries", "posts", "attachments", "notes", "invites", ...SHARE_TABLES, ...BOARD_TABLES, ...EXPOSE_TABLES];
 
 type Row = Record<string, SqlStorageValue>;
 type Body = Record<string, unknown>;
@@ -152,6 +156,7 @@ export class Relay extends DurableObject<Env> {
   private routes: Route<null>[];
   private shares: Shares;
   private board: Board;
+  private exposures: Exposures;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -161,6 +166,8 @@ export class Relay extends DurableObject<Env> {
     this.shares = new Shares(ctx.storage, (node, delivery) => this.wake(node, delivery), env);
     this.sql.exec(BOARD_SCHEMA);
     this.board = new Board(ctx.storage, env, (node, sender) => this.published(node, sender));
+    this.sql.exec(EXPOSE_SCHEMA);
+    this.exposures = new Exposures(ctx.storage);
     // A relay stored before `when` existed gains the column, every old post being `now`.
     if (!this.sql.exec("PRAGMA table_info(posts)").toArray().some((column) => column.name === "timing")) {
       this.sql.exec("ALTER TABLE posts ADD COLUMN timing TEXT NOT NULL DEFAULT 'now'");
@@ -215,10 +222,20 @@ export class Relay extends DurableObject<Env> {
       { pattern: path("/v1/shares/{share}/transcript"), methods: ["GET"], handle: (request, params) => this.shares.transcriptRoute(request, params.share, false) },
       { pattern: path("/v1/shares/{share}/transcript/search"), methods: ["GET"], handle: (request, params) => this.shares.transcriptRoute(request, params.share, true) },
       { pattern: path("/s/{share}/mcp"), methods: ["POST"], handle: (request, params) => this.shares.mcp(request, params.share) },
+      { pattern: path("/v1/exposures"), methods: ["POST"], handle: work((node, body) => this.exposures.create(node, body)) },
+      { pattern: path("/v1/exposures/{id}"), methods: ["DELETE"], handle: work((node, _, __, params) => this.exposures.remove(node, params.id)) },
+      { pattern: path("/v1/exposures/{id}/requests"), methods: ["GET"], handle: work((node, _, request, params) => this.exposures.poll(node, params.id, new URL(request.url))) },
+      {
+        pattern: path("/v1/exposures/{id}/responses/{rid}"),
+        methods: ["POST"],
+        handle: (request, params) => this.raw(request, (node) => this.exposures.respond(node, params.id, params.rid, request)),
+      },
     ];
   }
 
   fetch(request: Request): Promise<Response> {
+    // An exposed page takes any path and method under its prefix; see exposures.ts.
+    if (new URL(request.url).pathname.startsWith(EXPOSE_PREFIX)) return this.exposures.serve(request);
     return dispatch(this.routes, request, decodedPath(new URL(request.url)), null);
   }
 
@@ -314,6 +331,7 @@ export class Relay extends DurableObject<Env> {
       const removed = this.sql.exec("DELETE FROM tokens WHERE node = ?", node).rowsWritten;
       this.sql.exec("DELETE FROM sessions WHERE node = ?", node);
       this.sql.exec("DELETE FROM nodes WHERE node = ?", node);
+      this.sql.exec("DELETE FROM exposures WHERE node = ?", node);
       return removed > 0;
     });
     this.closeStreams(node, "unknown or revoked token");
@@ -355,6 +373,7 @@ export class Relay extends DurableObject<Env> {
       this.sql.exec("DELETE FROM tokens WHERE node = ?", node);
       this.sql.exec("DELETE FROM sessions WHERE node = ?", node);
       this.sql.exec("DELETE FROM nodes WHERE node = ?", node);
+      this.sql.exec("DELETE FROM exposures WHERE node = ?", node);
     });
     this.closeStreams(node, "unknown or revoked token");
     return { revoked: node };
@@ -384,6 +403,7 @@ export class Relay extends DurableObject<Env> {
   /** Empties every table and attachment; only reachable when the deployment enables resets (tests). */
   async reset(): Promise<void> {
     for (const table of TABLES) this.sql.exec(`DELETE FROM ${table}`);
+    this.exposures.reset();
     this.sql.exec("DELETE FROM sqlite_sequence WHERE name IN ('posts', 'notes', 'share_messages', 'board_posts')");
     for (const prefix of ["attachments/", BOARD_PREFIX]) {
       for (;;) {

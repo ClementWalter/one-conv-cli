@@ -298,6 +298,33 @@ def delivery_of(url, token):
     return call(url, "/v1/inbox?wait=0", token)[1]["messages"][0]["delivery"]
 
 
+def test_a_session_route_its_node_did_not_publish_reaches_that_nodes_bridge(two_nodes):
+    _, url, mac, box = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("box/claude:stopped"))
+    assert call(url, "/v1/inbox?wait=0", box)[1]["messages"][0]["to"] == "claude:stopped"
+
+
+def test_a_session_route_on_an_unknown_node_is_a_404(two_nodes):
+    _, url, mac, _ = two_nodes
+    assert call(url, "/v1/messages", mac, "POST", message("ghost/claude:stopped"))[0] == 404
+
+
+def test_the_sender_reads_a_queued_delivery_as_queued(two_nodes):
+    _, url, mac, box = two_nodes
+    sent = message("box/claude:bbb")
+    call(url, "/v1/messages", mac, "POST", sent)
+    call(url, "/v1/acks", box, "POST", {"delivery": delivery_of(url, box), "outcome": "queued"})
+    assert call(url, f"/v1/messages/{sent['id']}", mac)[1]["recipients"][0]["outcome"] == "queued"
+
+
+def test_a_final_outcome_replaces_queued(two_nodes):
+    _, url, mac, box = two_nodes
+    call(url, "/v1/messages", mac, "POST", message("box/claude:bbb"))
+    delivery = delivery_of(url, box)
+    call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "queued"})
+    assert call(url, "/v1/acks", box, "POST", {"delivery": delivery, "outcome": "accepted"})[1]["outcome"] == "accepted"
+
+
 def test_an_acknowledged_delivery_leaves_the_inbox(two_nodes):
     _, url, mac, box = two_nodes
     call(url, "/v1/messages", mac, "POST", message("box/claude:bbb"))
@@ -388,7 +415,7 @@ def test_a_chunked_body_growing_too_large_is_refused(two_nodes):
 
 
 @pytest.mark.parametrize("bad", [
-    {"id": "short"}, {"text": ""}, {"reply": "maybe"}, {"mode": "wake"}, {"to": "nowhere"}, {"to": "box/claude:nobody"},
+    {"id": "short"}, {"text": ""}, {"reply": "maybe"}, {"mode": "wake"}, {"to": "nowhere"}, {"to": "ghost/claude:nobody"},
     {"to": "#release"}, {"to": "@nobody"}])
 def test_a_malformed_message_is_refused(two_nodes, bad):
     _, url, mac, _ = two_nodes

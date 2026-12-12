@@ -236,6 +236,11 @@ def resolve(target: str, sessions: list[LiveSession] | None = None,
         stored = codex.stored_session(query)
         if stored:
             return stored
+    if harness == "claude" and is_session_id(query):
+        # A session no process runs, such as a background job between turns, takes queued messages.
+        stored = claude.stored_session(query)
+        if stored:
+            return stored
     if harness == "cursor":
         if not is_session_id(query):
             raise LiveError(f"{query!r} is not a Cursor conversation id.")
@@ -512,8 +517,9 @@ def _send_cloud(target: str, text: str, sender: LiveSession | None, origin: str,
 
 def _send_one(target: str, text: str, sender: LiveSession | None, origin: str, fyi: bool,
               reply: str, message_id: str, when: str = "now") -> dict:
-    """Deliver to a session on this machine, or hold it for the bridge while the session is busy."""
+    """Deliver to a session on this machine, or hold it for the bridge while the session is busy or not running."""
     session = resolve(target, exclude=sender)
+    queued = not fyi and session.harness == "claude" and session.status == claude.NOT_RUNNING
     holding = when == "idle" and not fyi and held.is_busy(session)
     if holding and not held.bridge_running():
         raise LiveError(f"{session.address} is busy and only this machine's bridge delivers held messages: "
@@ -527,6 +533,10 @@ def _send_one(target: str, text: str, sender: LiveSession | None, origin: str, f
         if fyi:
             _append_fyi(session.address, sender_label, wrapped)
             status, delivery = "stored FYI", "fyi"
+        elif queued:
+            held.hold(message_id, session.address, sender_label, wrapped,
+                      until=held.IDLE if when == "idle" else held.RUNNING, running=False)
+            status, delivery = held.queued_label(session.address), "queued"
         elif holding:
             held.hold(message_id, session.address, sender_label, wrapped)
             status, delivery = held.held_label(session.address), "held"
@@ -534,6 +544,8 @@ def _send_one(target: str, text: str, sender: LiveSession | None, origin: str, f
             status, delivery = ADAPTERS[session.harness].deliver(session, wrapped), session.delivery
     receipt = {"to": session.address, "title": session.title, "cwd": session.cwd,
                "delivery": delivery, "status": status, "from": sender_label, "id": message_id}
+    if queued and not held.bridge_running():
+        receipt["warning"] = "only this machine's bridge hands queued messages over: start it with `one-conv live serve`"
     # Only two identified sessions form a pair; "user", "unknown" and "?unknown" ids do not.
     if sender is not None and not sender.id.startswith("?"):
         try:

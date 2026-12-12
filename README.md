@@ -962,7 +962,16 @@ reference must point at the receiver's thread.
   once and under the same id; without a bridge here, an idle send to a busy local
   agent is refused. `live status ID` shows `held until ... is idle`, then
   `delivered`, `unconfirmed` or `expired` (the session ended, or stayed busy for
-  24 hours).
+  7 days).
+- A Claude Code session that is not running but whose transcript is on its
+  machine (a background job between turns, a closed terminal) takes messages
+  too, by address, by @name, or through the relay as `NODE/claude:<id>`: the
+  message is queued and `live status ID` shows `queued until ... runs again`.
+  When the session runs again (a resumed background job, `claude --resume`),
+  that machine's bridge delivers its queued messages oldest first, at most once;
+  one still waiting after 7 days expires. A named session keeps its @name, here
+  and on the relay, while it is not running; another session can still take the
+  name with `--replace`.
 
 Delivery order is not guaranteed across harnesses: a `codex queue` message can
 arrive after one sent later through another route.

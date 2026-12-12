@@ -41,7 +41,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import held, hubclient, names, provision, router, tunnel
+from . import claude, held, hubclient, names, provision, router, tunnel
 from .stream import InboxStream, StreamUnsupported
 from .model import envelope, guest_envelope, live_home, parse_address
 
@@ -183,6 +183,8 @@ class RemoteSender:
         return self.address
 
 
+# Outcomes that leave a delivery in held.py; the final one is acked once it leaves.
+PROVISIONAL = ("held", "queued")
 # Adapter results that say the outcome is not known yet; the sender must not read them as accepted.
 UNKNOWN_RESULTS = ("pending", "unconfirmed")
 
@@ -221,8 +223,10 @@ def with_attachments(text: str, attachments, fetch) -> str:
 def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=None) -> tuple[str, str]:
     """Hand one relay delivery to the session here it is addressed to; returns (outcome, detail).
 
-    Only a session listed live on this machine receives it: a stored-only Codex thread or a
-    stopped one is refused rather than queued for nobody. An fyi is filed for `local feed`
+    A session listed live on this machine receives it. A Claude Code session no process runs
+    but whose transcript is here (a background job between turns) gets it queued in held.py
+    until it runs again, reported `queued`; any other unlisted session, a stored-only Codex
+    thread included, is refused rather than queued for nobody. An fyi is filed for `local feed`
     and never wakes the session. `fetch` saves an attached image locally and returns its path.
     A push with when=idle to a busy session is stored in held.py and reported `held`.
     """
@@ -231,10 +235,13 @@ def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=
     if harness is None:
         return "refused", f"{target!r} is not a session address"
     session = next((s for s in router.list_all(harness) if s.address == target), None)
+    if session is None and harness == "claude":
+        session = claude.stored_session(target.partition(":")[2])
     if session is None:
         return "refused", f"{target} is not live on this machine"
+    queued = harness == "claude" and session.status == claude.NOT_RUNNING
     if item.get("kind") == "guest":
-        return _deliver_guest(item, session)
+        return _deliver_guest(item, session, queued)
     remote = (directory or {}).get(sender_route, {})
     local = sender_route.partition("/")[2]
     # A sender that is not a session (the person at that node's terminal) has no return address.
@@ -248,6 +255,10 @@ def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=
     wrapped = envelope(text, sender, sender_route, reply, item.get("id"), remote.get("name"))
     try:
         with router._rate_slot(sender_route, target):
+            if queued:
+                held.hold(str(item.get("id")), target, sender_route, wrapped, delivery=item["delivery"],
+                          until=held.IDLE if item.get("when") == "idle" else held.RUNNING, running=False)
+                return "queued", held.queued_label(target)
             if item.get("when") == "idle" and held.is_busy(session):
                 held.hold(str(item.get("id")), target, sender_route, wrapped, delivery=item["delivery"])
                 return "held", held.held_label(target)
@@ -264,16 +275,21 @@ def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=
         return "refused", str(error)
 
 
-def _deliver_guest(item: dict, session) -> tuple[str, str]:
+def _deliver_guest(item: dict, session, queued: bool = False) -> tuple[str, str]:
     """Hand a guest's message to the shared session, wrapped with the guest trust rules.
 
     The relay rate-limits guests per share, so the agent-to-agent rate slot does not apply.
+    A session that is not running gets it queued, as an agent's message would be.
     """
     try:
         wrapped = guest_envelope(str(item.get("text", "")), str(item.get("from", "")),
                                  str(item.get("label") or ""), item.get("id"))
     except ValueError as error:
         return "refused", str(error)
+    if queued:
+        held.hold(str(item.get("id")), session.address, str(item.get("from", "")), wrapped,
+                  delivery=item["delivery"], until=held.RUNNING, running=False)
+        return "queued", held.queued_label(session.address)
     try:
         detail = router.ADAPTERS[session.harness].deliver(session, wrapped)
     except Exception as error:
@@ -286,10 +302,18 @@ def publish_sessions(client: hubclient.HubClient) -> tuple[int, list[str]]:
     """Replace this node's entries in the relay directory with the sessions running here; (count, notes).
 
     The bridge does this on a timer; `live send` does it too when the relay does not know a
-    session that just started here yet.
+    session that just started here yet. A named Claude Code session that is not running is
+    published too, as not running, so its @name keeps reaching it through the relay.
     """
+    sessions = router.list_all()
+    running = {s.address for s in sessions}
+    for address in sorted(set(names.names().values()) - running):
+        harness, _, ident = address.partition(":")
+        stopped = claude.stored_session(ident) if harness == "claude" else None
+        if stopped is not None:
+            sessions.append(stopped)
     rows = [{"address": s.address, "name": names.name_for(s.address), "title": s.title, "cwd": s.cwd,
-             "status": s.status, "product": s.product} for s in router.list_all()]
+             "status": s.status, "product": s.product} for s in sessions]
     try:
         return client.request("PUT", "/v1/sessions", {"sessions": rows})["published"], []
     except hubclient.HubRefused as error:
@@ -432,19 +456,24 @@ class Bridge:
             self.ingress.finish(item["delivery"], outcome, "the bridge stopped while delivering it")
         else:
             outcome = recorded
-        if outcome == "held":
-            self.ack_held(item["delivery"])
+        if outcome in PROVISIONAL:
+            self.ack_held(item["delivery"], outcome)
         else:
             self.client.request("POST", "/v1/acks", {"delivery": item["delivery"], "outcome": outcome})
         return outcome
 
-    def ack_held(self, delivery: str) -> None:
-        """Tell the relay a delivery is held; a relay without the `held` outcome hands it out again, harmlessly."""
+    def ack_held(self, delivery: str, outcome: str = "held") -> None:
+        """Tell the relay a delivery waits in held.py, `held` for a busy session or `queued` for a stopped one.
+
+        A relay without `queued` is told `held`; one without either hands the delivery out again, harmlessly.
+        """
         try:
-            self.client.request("POST", "/v1/acks", {"delivery": delivery, "outcome": "held"})
+            self.client.request("POST", "/v1/acks", {"delivery": delivery, "outcome": outcome})
         except hubclient.HubRefused as error:
             if error.status != 400:
                 raise
+            if outcome != "held":
+                return self.ack_held(delivery)
             logger.info("the relay does not record held deliveries: %s", error)
 
     def ack_finished_held(self) -> int:

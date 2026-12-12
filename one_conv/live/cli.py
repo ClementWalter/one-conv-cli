@@ -200,6 +200,8 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         The message arrives as a new user turn wrapped with the sender's address and name,
         so the receiver can answer with the one-conv send_message tool. A session on another
         machine is reached through this machine's bridge; `live status ID` shows the outcome.
+        A Claude Code session that is not running (a background job between turns) gets the
+        message queued until it runs again, then the bridge (`live serve`) hands it over.
         """
         if from_stdin:
             message = sys.stdin.read()
@@ -268,7 +270,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
                 click.echo(receipt["reply"])
         # Notes to user and answers to a guest have no delivery to follow; the relay tracks deliveries to agents only.
         if ((receipt.get("via") == "hub" and receipt["to"] != router.USER and receipt.get("delivery") != "guest")
-                or receipt.get("delivery") == "held") \
+                or receipt.get("delivery") in ("held", "queued")) \
                 and not as_json:
             click.echo(f"  follow it with: one-conv live status {receipt['id']}")
         if receipt.get("warning") and not as_json:
@@ -357,8 +359,9 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         """Show what became of a held message or one sent through the relay, by its 32-character id.
 
         The outcome per recipient is what that machine's harness did (accepted, refused,
-        unconfirmed), held while the agent is busy, or stored while it has not been handed
-        over yet. A message held on this machine shows `held until ... is idle`, then
+        unconfirmed), held while the agent is busy, queued while a Claude Code session is not
+        running, or stored while it has not been handed over yet. A message held on this
+        machine shows `held until ... is idle` or `queued until ... runs again`, then
         delivered, unconfirmed or expired.
         """
         if not HUB_MESSAGE_ID.fullmatch(message_id):
@@ -383,7 +386,9 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
             click.echo(json.dumps(record))
             return
         for row in record.get("recipients", []):
-            click.echo(held.held_label(row["to"]) if row["outcome"] == "held" else f"{row['outcome']}: {row['to']}")
+            labels = {"held": held.held_label, "queued": held.queued_label}
+            label = labels.get(row["outcome"])
+            click.echo(label(row["to"]) if label else f"{row['outcome']}: {row['to']}")
 
     @live.command("whoami", context_settings=HELP, epilog=examples('one-conv live whoami'))
     def whoami_command():

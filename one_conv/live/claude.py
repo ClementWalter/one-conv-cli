@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .model import LiveSession, pid_alive
+from .model import LiveSession, is_session_id, pid_alive
 
 
 def claude_home() -> Path:
@@ -96,6 +96,46 @@ def list_sessions() -> list[LiveSession]:
             data.get("status", ""), data.get("pid"),
             "socket" if socket_path and Path(socket_path).exists() else "none", socket_path))
     return sessions
+
+
+# Status of a session whose transcript exists but no process runs it (a background job between turns).
+NOT_RUNNING = "not running"
+
+
+def stored_transcript(session_id: str) -> Path | None:
+    """The transcript of a session in any project folder, or None when this machine has none."""
+    if not is_session_id(session_id):
+        return None
+    return next((p for p in sorted((claude_home() / "projects").glob(f"*/{session_id}.jsonl")) if p.is_file()), None)
+
+
+def _transcript_cwd(path: Path) -> str:
+    """The cwd the first transcript lines record; Claude Code stamps it on every message."""
+    try:
+        with path.open("rb") as handle:
+            for _ in range(50):
+                line = handle.readline()
+                if not line:
+                    break
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(cwd, str) and cwd:
+                    return cwd
+    except OSError:
+        pass
+    return ""
+
+
+def stored_session(session_id: str) -> LiveSession | None:
+    """A session no process runs: a message for it waits in held.py until it runs again."""
+    path = stored_transcript(session_id)
+    if path is None:
+        return None
+    cwd = _transcript_cwd(path)
+    return LiveSession("claude", session_id, cwd, session_title(session_id, cwd) if cwd else "", NOT_RUNNING, None,
+                       "held until it runs again")
 
 
 def session_for_pid(pid: int) -> LiveSession | None:

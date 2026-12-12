@@ -61,9 +61,10 @@ NODE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
 # What the receiving bridge reports: the adapter accepted it (not that the agent read it),
 # the adapter refused it, or the bridge cannot tell (it crashed between claiming and reporting).
-# `held` is provisional: the bridge keeps a when=idle message for a busy session and reports
-# one of the others once it leaves; a held delivery is not handed out again.
-OUTCOMES = ("accepted", "refused", "unconfirmed", "held")
+# `held` and `queued` are provisional: the bridge keeps a when=idle message for a busy session
+# (held), or a message for a session that is not running (queued), and reports one of the others
+# once it leaves; a held or queued delivery is not handed out again.
+OUTCOMES = ("accepted", "refused", "unconfirmed", "held", "queued")
 # request: for the receiving node's bridge itself, answered with a result on the ack.
 MODES = ("push", "fyi", "request")
 # The address a request delivery carries: the receiving node's bridge.
@@ -398,15 +399,20 @@ class Hub:
         return db.execute("SELECT 1 FROM sessions WHERE node = ? AND address = ?", (node, address)).fetchone() is not None
 
     def _recipient(self, db, target: str) -> tuple[str, str]:
-        """Where a message goes: one published session, by its route or by the @name it chose."""
+        """Where a message goes: a published session by its @name, or any session route on a node holding a token.
+
+        An unpublished route (a session not running there) is left to that node's bridge, which
+        queues it for a session that can run again and refuses it otherwise.
+        """
         if target.startswith("@"):
             row = db.execute("SELECT node, address FROM sessions WHERE name = ?", (target[1:],)).fetchone()
             if row is None:
                 raise HubError(404, f"no published session is named {target}")
             return row
         node, address = split_address(target)
-        if not self._published(db, node, address):
-            raise HubError(404, f"{target} is not a published session")
+        if (not self._published(db, node, address)
+                and db.execute("SELECT 1 FROM tokens WHERE node = ?", (node,)).fetchone() is None):
+            raise HubError(404, f"{target} is not a published session and no node is called {node}")
         return node, address
 
     @staticmethod
@@ -601,7 +607,7 @@ class Hub:
     def ack(self, node: str, delivery: str, outcome: str, result=None) -> dict:
         """Record the outcome of one of this node's deliveries; the first final outcome reported stands.
 
-        `held` is recorded only on a delivery without an outcome, and a final outcome replaces it.
+        `held` or `queued` is recorded only on a delivery without an outcome, and a final outcome replaces it.
         `result` is a JSON object answering a request, kept with the outcome it came with.
         """
         if outcome not in OUTCOMES:
@@ -621,7 +627,8 @@ class Hub:
             if stored is not None and row[1] != "request":
                 raise HubError(400, "only a request is answered with a result")
             db.execute("UPDATE deliveries SET outcome = ?, outcome_at = ?, result = COALESCE(?, result)"
-                       " WHERE delivery = ? AND (outcome IS NULL OR (outcome = 'held' AND ? != 'held'))",
+                       " WHERE delivery = ? AND (outcome IS NULL OR (outcome IN ('held', 'queued')"
+                       " AND ? NOT IN ('held', 'queued')))",
                        (outcome, time.time(), stored, delivery, outcome))
             current = db.execute("SELECT outcome FROM deliveries WHERE delivery = ?", (delivery,)).fetchone()[0]
         return {"delivery": delivery, "outcome": current}

@@ -221,6 +221,9 @@ def create_server(update_notice: str = "") -> MCPServer:
         when="now" lets a busy agent take the message at its next tool boundary, steering its
         run; when="idle" holds it until the agent's current turn ends (the result's status
         says "held until ... is idle", and `one-conv live status ID` follows it).
+        A Claude Code session that is not running, such as a background job between turns,
+        still takes the message: the status says "queued until ... runs again", and it is
+        handed over when the session runs again.
         """
         from .live import names, router
         meta = dict(ctx.request_context.meta or {})

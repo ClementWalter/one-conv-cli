@@ -52,9 +52,10 @@ import { EXPOSE_PREFIX, EXPOSE_SCHEMA, EXPOSE_TABLES, Exposures } from "./exposu
 export const NODE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const MESSAGE_ID = /^[0-9a-f]{32}$/;
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
-// `held` is provisional: the bridge keeps a when=idle message for a busy session and reports
-// a final outcome once it leaves; a held delivery is not handed out again.
-const OUTCOMES = ["accepted", "refused", "unconfirmed", "held"];
+// `held` and `queued` are provisional: the bridge keeps a when=idle message for a busy session
+// (held), or a message for a session that is not running (queued), and reports a final outcome
+// once it leaves; a held or queued delivery is not handed out again.
+const OUTCOMES = ["accepted", "refused", "unconfirmed", "held", "queued"];
 // request: for the receiving node's bridge itself, answered with a result on the ack.
 const MODES = ["push", "fyi", "request"];
 // The address a request delivery carries: the receiving node's bridge.
@@ -642,7 +643,11 @@ export class Relay extends DurableObject<Env> {
     return this.sql.exec("SELECT 1 FROM sessions WHERE node = ? AND address = ?", node, address).toArray().length > 0;
   }
 
-  /** Where a message goes: one published session, by its route or by the @name it chose. */
+  /**
+   * Where a message goes: a published session by the @name it chose, or any session route on a
+   * node that holds a token. An unpublished route (a session not running there) is left to that
+   * node's bridge, which queues it for a session that can run again and refuses it otherwise.
+   */
   private recipient(target: string): [string, string] {
     if (target.startsWith("@")) {
       const row = this.sql.exec("SELECT node, address FROM sessions WHERE name = ?", target.slice(1)).toArray()[0];
@@ -650,7 +655,9 @@ export class Relay extends DurableObject<Env> {
       return [row.node as string, row.address as string];
     }
     const [node, address] = splitAddress(target);
-    if (!this.published(node, address)) throw new HttpError(404, `${target} is not a published session`);
+    if (!this.published(node, address) && !this.sql.exec("SELECT 1 FROM tokens WHERE node = ?", node).toArray().length) {
+      throw new HttpError(404, `${target} is not a published session and no node is called ${node}`);
+    }
     return [node, address];
   }
 
@@ -855,7 +862,7 @@ export class Relay extends DurableObject<Env> {
 
   /**
    * Record the outcome of one of this node's deliveries; the first final outcome reported stands.
-   * `held` is recorded only on a delivery without an outcome, and a final outcome replaces it.
+   * `held` or `queued` is recorded only on a delivery without an outcome, and a final outcome replaces it.
    * `result` is a JSON object answering a request, kept with the outcome it came with.
    */
   ack(node: string, delivery: string, outcome: string, result: unknown = null): Body {
@@ -872,7 +879,7 @@ export class Relay extends DurableObject<Env> {
     if (!row) throw new HttpError(404, "no such delivery for this node");
     if (stored !== null && row.mode !== "request") throw new HttpError(400, "only a request is answered with a result");
     this.sql.exec(
-      "UPDATE deliveries SET outcome = ?, outcome_at = ?, result = COALESCE(?, result) WHERE delivery = ? AND (outcome IS NULL OR (outcome = 'held' AND ? != 'held'))",
+      "UPDATE deliveries SET outcome = ?, outcome_at = ?, result = COALESCE(?, result) WHERE delivery = ? AND (outcome IS NULL OR (outcome IN ('held', 'queued') AND ? NOT IN ('held', 'queued')))",
       outcome,
       now(),
       stored,

@@ -128,7 +128,7 @@ describe("sending", () => {
     [{ reply: null }, 400],
     [{ mode: "wake" }, 400],
     [{ to: "nowhere" }, 400],
-    [{ to: "box/claude:nobody" }, 404],
+    [{ to: "ghost/claude:nobody" }, 404],
     [{ to: "@nobody" }, 404],
     [{ attachments: ["0".repeat(32)] }, 400],
     [{ attachments: "x" }, 400],
@@ -291,6 +291,38 @@ describe("delivery", () => {
     const { box, delivery } = await delivered();
     await call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "held" } });
     expect(await body(call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "accepted" } }))).toEqual({ delivery, outcome: "accepted" });
+  });
+
+  test("the sender reads a queued delivery as queued", async () => {
+    const { mac, box, id, delivery } = await delivered();
+    await call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "queued" } });
+    const status = await body<{ recipients: { outcome: string }[] }>(call(`/v1/messages/${id}`, { token: mac }));
+    expect(status.recipients[0].outcome).toBe("queued");
+  });
+
+  test("a queued delivery leaves the inbox", async () => {
+    const { box, delivery } = await delivered();
+    await call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "queued" } });
+    expect(await body(call("/v1/inbox?wait=0", { token: box }))).toEqual({ messages: [] });
+  });
+
+  test("a final outcome replaces queued", async () => {
+    const { box, delivery } = await delivered();
+    await call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "queued" } });
+    expect(await body(call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "accepted" } }))).toEqual({ delivery, outcome: "accepted" });
+  });
+
+  test("held does not replace queued", async () => {
+    const { box, delivery } = await delivered();
+    await call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "queued" } });
+    expect(await body(call("/v1/acks", { method: "POST", token: box, body: { delivery, outcome: "held" } }))).toEqual({ delivery, outcome: "queued" });
+  });
+
+  test("a session route its node did not publish reaches that node's bridge", async () => {
+    const { mac, box } = await twoNodes();
+    await call("/v1/messages", { method: "POST", token: mac, body: message("box/claude:stopped") });
+    const { messages } = await body<{ messages: { to: string }[] }>(call("/v1/inbox?wait=0", { token: box }));
+    expect(messages[0].to).toBe("claude:stopped");
   });
 
   test("held never replaces a final outcome", async () => {

@@ -378,6 +378,10 @@ so two polite agents can acknowledge each other forever.
   send it with `--when idle` (`when="idle"` in `send_message`): this machine's
   bridge (`one-conv live serve`) holds it until the receiver's turn ends, and
   `one-conv live status ID` shows "held until ... is idle", then the outcome.
+- A Claude Code session that is not running (a background job between turns, a
+  closed terminal) still takes messages, by address or @name, here or through
+  the relay: the status says "queued until ... runs again", and the bridge on
+  its machine hands it over once the session runs again. Do not give up on it.
 - Never answer a message marked `reply="none"` or "No reply expected", not even
   to confirm you saw it. Still act on the evidence it carries.
 - Say "done" once. Close a subject in the last message that needs action

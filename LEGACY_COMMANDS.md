@@ -1,61 +1,30 @@
 # Legacy command reference
 
-These compatibility commands remain callable but are hidden from the root help.
-Use [SKILL.md](SKILL.md) for the canonical cloud/local interface and current auth status.
+These compatibility commands remain callable but are hidden from root help. Use [SKILL.md](SKILL.md) for the current `cloud`, `local`, `live`, and `board` interface.
 
-# Claude Code / Codex / Cursor / Oh My Pi conversation reader CLI
+Experimental cloud adapters are available through `one-conv cloud providers` and `one-conv cloud sync --help`. Read [PROVIDERS.md](PROVIDERS.md) before using them. Sign in with `one-conv cloud PRODUCT connect` (or `--login` for an account outside your everyday browser), and never present manual token copying as onboarding.
 
-Experimental cloud adapters are available through `one-conv cloud providers`
-and `one-conv cloud sync --help`. Read [PROVIDERS.md](PROVIDERS.md) before using
-them: Claude Chat and Codex task graphs are verified against browser responses,
-Cowork needs a populated sample. Sign in with `one-conv cloud PRODUCT connect`
-(`--login` for an account outside your everyday browser); never present manual
-token copying as customer onboarding.
+## Supported local sources
 
-Terminal access to your **own** conversation history across four coding
-agents by reading each one's local storage directly, read-only:
+These commands read your own conversation history directly from each coding tool's local storage, read-only:
 
-- **Claude Code** — `~/.claude/projects/<cwd-encoded>/<uuid>.jsonl`, one
-  JSON-lines file per session (Anthropic Messages API shape).
-- **Codex CLI** — `~/.codex/sessions/<Y>/<m>/<d>/rollout-*.jsonl` and
-  `~/.codex/archived_sessions/*.jsonl` (OpenAI Responses-API shape); not
-  bucketed by project at all, so this CLI groups sessions by their own
-  recorded `cwd` itself.
-- **Cursor** — one SQLite database,
-  `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`. A
-  `composerHeaders` table (one row per chat, with a *real* stored title and
-  native unread flag) plus a `cursorDiskKV` blob table keyed by
-  `composerData:<id>` (bubble order) and `bubbleId:<composerId>:<bubbleId>`
-  (each bubble's text). Opened read-only (`mode=ro`) — no snapshot-copy
-  needed (the db is often 1GB+; SQLite's own WAL readers already get a
-  consistent view without one).
-- **Cursor CLI** — one directory per chat,
-  `~/.cursor/chats/<workspace-hash>/<chat-id>/` (override with `$CURSOR_CLI_HOME`):
-  `meta.json` carries the cwd, stored title and last-activity time, `store.db`
-  holds the transcript as one JSON message per `blobs` row. Subagent runs have
-  no `meta.json` and are skipped. Unread is local bookkeeping, same as Claude
-  Code/Codex.
-- **Oh My Pi** — `~/.omp/agent/sessions/<cwd-encoded>/<timestamp>_<uuid>.jsonl`
-  (override with `$OMP_HOME`). cwd/id/title live on the `session` event;
-  this CLI groups by that recorded cwd. Unread is local bookkeeping, same
-  as Claude Code/Codex.
+- **Claude Code.** `~/.claude/projects/<cwd-encoded>/<uuid>.jsonl`, one JSON-lines file per session in the Anthropic Messages API shape.
+- **Codex CLI.** `~/.codex/sessions/<Y>/<m>/<d>/rollout-*.jsonl` and `~/.codex/archived_sessions/*.jsonl` in the OpenAI Responses API shape. Because Codex does not bucket files by project, `one-conv` groups sessions by their recorded `cwd`.
+- **Cursor IDE.** One SQLite database at `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`. It uses a `composerHeaders` table (one row per chat, with a stored title and native unread flag) and a `cursorDiskKV` blob table keyed by `composerData:<id>` (bubble order) and `bubbleId:<composerId>:<bubbleId>` (each bubble's text). It is opened read-only (`mode=ro`) with no snapshot copy needed because SQLite WAL readers get a consistent view even on 1 GB+ databases.
+- **Cursor CLI.** One directory per chat under `~/.cursor/chats/<workspace-hash>/<chat-id>/` (override with `CURSOR_CLI_HOME`). `meta.json` holds the working directory, stored title, and last-activity time, while `store.db` holds the transcript as one JSON message per `blobs` row. Subagent runs have no `meta.json` and are skipped. Unread state uses local bookkeeping.
+- **Oh My Pi.** `~/.omp/agent/sessions/<cwd-encoded>/<timestamp>_<uuid>.jsonl` (override with `OMP_HOME`). Working directory, ID, and title live on the `session` event, and `one-conv` groups sessions by that recorded working directory. Unread state uses local bookkeeping.
 
-Every backend normalizes into the same `Turn(ts, role, blocks)` shape, so
-rendering, cleaning, and search all work identically regardless of source.
+Every backend normalizes into the same `Turn(ts, role, blocks)` shape so rendering, cleaning, and search work identically across sources.
 
 ## How to invoke
 
-Invoke it as **`one-conv`** — on `$PATH` via a symlink in `~/.local/bin` onto this
-repo's `bin/one-conv`, so it always runs the current checkout: a `git pull`, or even
-an uncommitted edit, takes effect immediately with nothing to reinstall.
+Invoke the CLI as `one-conv`, symlinked from `<repo>/bin/one-conv` into `~/.local/bin/one-conv` so `git pull` and local edits take effect immediately without reinstalling:
 
 ```bash
 one-conv chats
 ```
 
-Examples in this doc are written that way. If `one-conv` is not on `$PATH`, run the
-bundled launcher `bin/one-conv` resolved against this skill's own directory (PEP 723
-— `uv` resolves deps inline on first run), or link it once:
+If `one-conv` is not on `PATH`, run `<skill-dir>/bin/one-conv` directly (a PEP 723 script whose dependencies `uv` resolves on first run), or link it once:
 
 ```bash
 ln -sfn <skill-dir>/bin/one-conv ~/.local/bin/one-conv
@@ -63,252 +32,134 @@ ln -sfn <skill-dir>/bin/one-conv ~/.local/bin/one-conv
 
 ## Mental model
 
-Same shape as Slack, one level up: a **project** (the directory an agent ran
-in) is a **channel**, and a **session** IS a **thread** — an anchor message
-(its first turn) plus every turn tied to it. The command set mirrors Slack's
-exactly, across all five sources at once:
+The legacy commands follow the same structure as Slack, one level up. A project (the directory an agent ran in) maps to a channel, and a session maps to a thread (an anchor message plus every turn in that session):
 
-| Slack | one-conv-cli |
-|---|---|
+| Slack | Legacy `one-conv` |
+| --- | --- |
 | `channels` | `chats` |
-| `read <channel>` (flat) | bare `read <query>` (every thread's anchor) |
+| `read <channel>` (flat) | `read <query>` (every thread's anchor) |
 | `read <channel> --expand-thread` | `read <query> --expand` |
-| `thread <channel> <ts>` | `thread <query>` (`--session`/`--nth` instead of a `ts`, since a session has no natural timestamp handle) |
+| `thread <channel> <ts>` | `thread <query>` (uses `--session` or `--nth` instead of `ts`) |
 | `search <query>` | `search <text>` |
-| *(no equivalent)* | `find <text>` — locate a thread by its title across every project |
-| *(no equivalent)* | `fork` / `send` — continue a Claude Code thread, live or headless |
-| *(no equivalent)* | `unread` — read/unread tracking, native for Cursor, local bookkeeping for Claude Code/Codex |
-| *(no equivalent)* | `--source claude\|codex\|cursor\|cursor-cli\|omp\|chatgpt` — scope any command to one backend |
-| *(no equivalent)* | `chatgpt sync` — pull chatgpt.com web chats into the local cache |
+| None | `find <text>` locates a thread by title across every project |
+| None | `fork` and `send` continue a Claude Code thread, interactive or headless |
+| None | `unread` tracks unread state natively for Cursor and locally for other tools |
+| None | `--source claude\|codex\|cursor\|cursor-cli\|omp\|chatgpt` narrows any command to one backend |
+| None | `chatgpt sync` pulls `chatgpt.com` web chats into the local cache |
 
-Unlike Slack, there's no "loose message outside any thread" case — every turn
-belongs to exactly one session, so a project has nothing to show beyond its
-threads.
+Unlike Slack, every turn belongs to a session, so a project has no loose messages outside threads.
 
-**The unifying idea**: the same real directory is often driven by more than
-one of these three tools (you `cd` into a repo and reach for whichever agent
-fits). `chats` lists every (source, project) pair as its own row, tagged —
-but `read`/`thread`/`search`/`find`/`unread` treat a query that exactly names
-one real directory as spanning *all* sources for it at once, merging their
-threads into one recency-sorted list. `--source` narrows any of them back to
-one backend when that's what you want instead.
+Because the same directory is often used with multiple tools, `chats` lists each `(source, project)` pair as its own tagged row, while `read`, `thread`, `search`, `find`, and `unread` merge all sources for a directory when your query exactly matches that directory's name. Pass `--source` to restrict any command back to one backend.
 
 ## When to use
 
-Trigger when the user wants to **recall, search, or review a past coding-agent
-conversation** — "what did we decide about X last week", "find that
-conversation where I asked about Y", "show me the thread where I built Z",
-"how many threads have I had in project W", regardless of which of the three
-tools it happened in.
-
-Everything except `fork`/`send` is read-only by construction. Those two
-launch a real `claude` process (Claude Code only) — and both default to a
-dry-run, same convention as the personal-messaging CLIs' `send` commands.
+Use these commands to recall, search, or review past coding-agent conversations across tools. Every command except `fork`, `send`, and `port` is read-only. Those three launch a real agent process and default to a dry run until `--yes` is passed.
 
 ## Commands
 
 ### `one-conv chats [--source S] [--limit N] [--json]`
 
-List projects (channels) across every source, most recently active first:
-real cwd, which source, thread count, last-active timestamp, and an unread
-count when nonzero (see `unread`). The *same* real directory can appear as
-several rows — one per source that has history there.
+Lists projects across every source, most recently active first, showing the real working directory, source, thread count, last-active timestamp, and nonzero unread count. The same directory can appear on multiple rows, once per source with history there.
 
 ### `one-conv read <query> [--source S] [--expand] [--limit N] [--match N] [--raw] [--include-subagents] [--no-mark-read] [--json]`
 
-The channel's top-level view — never targets a single thread (use `thread`
-for that). Searches all four sources at once unless `--source` narrows it;
-an exact directory-name match merges every source's threads for it:
+Shows a project's top-level thread list rather than a single thread (use `thread` for one session). Searches all sources unless `--source` narrows it, and merges every source when `<query>` matches a directory name exactly:
 
 ```bash
-one-conv read myproject                     # every thread's anchor, across all sources for that project
-one-conv read myproject --source cursor     # same, but only Cursor's threads
-one-conv read myproject --expand            # every thread's FULL content, one after another
-one-conv read myproject --expand --limit 5  # cap to the 5 most recent threads in expand mode
-one-conv read myproject --raw               # (with --expand) include thinking + tool_use/tool_result
+one-conv read myproject                     # every thread's anchor across all sources for that project
+one-conv read myproject --source cursor     # only Cursor's threads
+one-conv read myproject --expand            # full content of every thread
+one-conv read myproject --expand --limit 5  # full content of the 5 most recent threads
+one-conv read myproject --raw               # with --expand, include thinking and tool blocks
 ```
 
-Bare, `--limit` caps how many threads are *listed*; with `--expand`, `--limit`
-caps how many are *shown in full* (turns aren't capped per-thread in this
-mode — use `thread --limit` for that). Bare mode never marks anything read
-(no content was actually shown); `--expand` marks every thread it renders as
-read (see `unread`) unless `--no-mark-read` is passed.
+Without `--expand`, `--limit` caps listed threads and nothing is marked read. With `--expand`, `--limit` caps how many threads are printed in full (turns per thread are not capped; use `thread --limit` for that) and marks every rendered thread read unless `--no-mark-read` is passed.
 
 ### `one-conv thread <query> [--source S] [--session UUID | --nth N] [--limit N] [--match N] [--raw] [--include-subagents] [--no-mark-read] [--json]`
 
-Read exactly one thread in full — Slack's `thread <channel> <ts>`, standing
-in a UUID or position (`--nth`) for the `ts` Slack would use. When a query
-merges threads from multiple sources, `--nth` ranks across all of them by
-recency together:
+Reads one thread in full, using a session UUID or recency position (`--nth`). When a query merges multiple sources, `--nth` ranks across all of them by recency:
 
 ```bash
-one-conv thread myproject                    # most recently active thread, any source, in full
-one-conv thread myproject --source codex     # most recent Codex thread specifically
-one-conv thread myproject --nth 2            # the thread before that
-one-conv thread myproject --session a1b2c3d4 # an exact thread (session UUID / composerId prefix)
-one-conv thread myproject --limit 20         # only its last 20 turns
-one-conv thread myproject --raw              # include thinking + tool_use/tool_result blocks
+one-conv thread myproject                    # most recently active thread, any source
+one-conv thread myproject --source codex     # most recent Codex thread
+one-conv thread myproject --nth 2            # second most recent thread
+one-conv thread myproject --session a1b2c3d4 # exact thread by UUID or composerId prefix
+one-conv thread myproject --limit 20         # last 20 turns only
+one-conv thread myproject --raw              # include thinking and tool_use/tool_result blocks
 ```
 
-Compact mode (default) shows only genuine assistant prose and user text.
-Each backend has its own noise stripped: Claude Code's `<system-reminder>`/
-`<task-notification>` blocks, slash-command wrappers (collapsed to `/name`),
-turns that were pure tool-calling (dropped, no placeholder), and a "user"
-turn that's really injected content — a *separate* follow-up `user` turn
-with no assistant turn in between, which never happens for genuine input
-(Skill's `tool_result` ack + a follow-up turn carrying the whole SKILL.md
-body; or a slash command's trigger turn + a follow-up turn with the command's
-entire expanded prompt substituted in). Codex has an analogous but distinct
-pattern: its `developer`-role permissions/sandbox preamble is never surfaced
-at all, and the `AGENTS.md` dump it prepends as its own separate `user` turn
-is dropped by content-prefix, not position (unlike Claude's case, here it's
-the *first* of the two consecutive turns that's synthetic). Cursor's bubbles
-are already clean user/assistant pairs — no equivalent noise to strip.
-Subagent/sidechain forks (Claude Code only) are excluded unless
-`--include-subagents` is passed. `--raw` disables all cleaning and shows
-everything, including thinking and full tool_use/tool_result detail. Marks
-the thread read (see `unread`) unless `--no-mark-read` is passed.
+Compact mode (default) prints only genuine user text and assistant prose. Each backend strips its own noise:
+
+- Claude Code strips `<system-reminder>` and `<task-notification>` blocks, collapses slash-command wrappers to `/name`, drops pure tool-calling turns, and drops injected follow-up `user` turns that occur without an intervening assistant turn (such as expanded `SKILL.md` bodies or slash-command prompts). Subagent and sidechain forks are excluded unless `--include-subagents` is passed.
+- Codex hides its `developer`-role permissions and sandbox preamble and drops the `AGENTS.md` dump prepended as a synthetic `user` turn by content prefix.
+- Cursor bubbles are already clean user and assistant pairs.
+
+`--raw` disables all cleaning and shows thinking and full `tool_use` and `tool_result` blocks. Reading marks the thread read unless `--no-mark-read` is passed.
 
 ### `one-conv search <text> [--source S] [--project QUERY] [--limit N] [--offline] [--json]`
 
-Search local transcripts and connected ChatGPT accounts together, without a
-preceding sync or provider-specific command. Use `--offline` to skip network
-access. Online failures are reported on stderr while local results are retained;
-Keychain access never opens a password prompt. Scope with `--project`/`--source`.
-A cheap pre-filter runs before any full parsing — a
-raw-bytes substring check for Claude Code/Codex's flat JSONL files, one
-batched SQL `LIKE` query for Cursor's SQLite store (no single-file check is
-possible there) — so searching everywhere stays fast even with a lot of
-history. Matches anywhere in a transcript, one row per matching turn — for a
-title-only, one-row-per-thread search see `find`.
+Searches local transcripts and connected ChatGPT accounts together without a preceding sync. Pass `--offline` to skip network requests. Online failures print to stderr while local results are still returned, and Keychain access never opens a password prompt. Narrow results with `--project` or `--source`.
+
+A fast pre-filter runs before full parsing, using raw-bytes substring checks on JSONL files for Claude Code and Codex and one batched SQL `LIKE` query for Cursor's SQLite store. `search` returns one row per matching turn; use `find` for title-only, one-row-per-thread matching.
 
 ### `one-conv find <text> [--source S] [--limit N] [--json]`
 
-Find a thread **by name** — i.e. by its derived title — across every project
-and source. Only Cursor stores a real thread title; Claude Code/Codex don't,
-so "name" there is the first substantive thing you said in it (same text
-`chats`/`read` derive titles from). Unlike `search` (matches anywhere, one row
-per matching turn), `find` matches only the title and returns one row per
-thread, most recently active first.
+Finds threads by title across all projects and sources, returning one row per thread, most recently active first. Cursor stores real thread titles, while Claude Code and Codex derive titles from the first substantive user message.
 
 ### `one-conv unread [--source S] [--project QUERY] [--limit N] [--mark-all-read] [--json]`
 
-List threads with activity you haven't seen yet, most recently active first,
-across every source. Claude Code and Codex have no concept of read/unread, so
-those two are tracked via local bookkeeping
-(`~/.config/one-conv-cli/read-state.json`, override with
-`$ONE_CONV_STATE_DIR`): a thread counts as unread until you view its full
-content via `thread` or `read --expand` (or catch up in bulk with
-`--mark-all-read`), same as a message you've never opened, and new activity
-since the last time makes it unread again. **Cursor already tracks its own
-unread state natively** — that flag is read directly and never written to;
-`--mark-all-read` skips Cursor threads (open them in Cursor itself to clear
-its own flag).
+Lists threads with unseen activity, most recently active first. Claude Code, Codex, Cursor CLI, and Oh My Pi track unread state locally in `~/.config/one-conv-cli/read-state.json` (override with `ONE_CONV_STATE_DIR`). A thread stays unread until opened with `thread` or `read --expand` (or cleared with `--mark-all-read`), and new activity marks it unread again. Cursor IDE tracks its own unread flag natively; `one-conv` reads it without writing to it, and `--mark-all-read` skips Cursor IDE threads.
 
 ```bash
-one-conv unread                        # everything unread, across every project and source
+one-conv unread                        # all unread threads across projects and sources
 one-conv unread --project myproject    # scoped to one project
 one-conv unread --source claude        # scoped to one backend
-one-conv unread --mark-all-read        # catch up in bulk instead of listing (claude/codex only)
+one-conv unread --mark-all-read        # mark all local-bookkeeping threads read
 ```
 
-The first run will likely show your whole Claude Code/Codex history as
-unread (nothing has ever been marked read yet) — run `unread --mark-all-read`
-once to start clean, then normal usage keeps it current. `chats` shows a
-per-project unread count and bare `read` prefixes unread rows with `●`.
+On first run, existing local history appears unread until you run `unread --mark-all-read`. `chats` shows per-project unread counts, and `read` prefixes unread rows with `●`.
 
 ### `one-conv chatgpt sync [IDS...] [--search TEXT] [--limit N] [--refresh] [--assets] [--until-complete] [--wait SECS] [--max-rounds N] [--account ID|EMAIL] [--json]`
 
-**ChatGPT only** — the other four sources write transcripts to disk, so they
-are read live; chatgpt.com keeps nothing locally, so its chats have to be
-pulled first. Sync writes them to `~/.cache/one-conv-cli/chatgpt/<account>/`
-(override with `$ONE_CONV_CHATGPT_CACHE`), and every other command reads
-that cache — offline, and with no browser needed.
+Pulls `chatgpt.com` web chats into `~/.cache/one-conv-cli/chatgpt/<account>/` (override with `ONE_CONV_CHATGPT_CACHE`) so every other command can read them offline.
 
-There is nothing to log into. The session is read straight out of a local
-Chromium profile's cookie store (Chrome/Arc/Brave/Edge, decrypted with the
-macOS keychain key), the same trick `notion-cli` and `rentalready-cli` use. So
-**sign in to chatgpt.com in a browser first**; sync follows.
-
-Multi-account is native: every signed-in profile is swept, so a work and a
-personal account sync side by side into separate caches. An account already
-synced stays readable after you sign out of it — the cache is the history.
+Sign in to `chatgpt.com` in Chrome, Arc, Brave, or Edge first. `one-conv` reads the browser cookie store (decrypted with the macOS Keychain key) and sweeps every signed-in profile into separate account caches. Already-synced accounts remain readable after you sign out.
 
 ```bash
-one-conv chatgpt accounts                    # who is cached / who is signed in where
-one-conv chatgpt sync                        # every signed-in account
-one-conv chatgpt sync --account me@gmail.com # just one
-one-conv chatgpt sync --refresh              # refetch bodies even when unchanged
-one-conv read "chatgpt:me@gmail.com"         # then read it like any other channel
+one-conv chatgpt accounts                         # cached and signed-in accounts
+one-conv chatgpt sync                             # sync every signed-in account
+one-conv chatgpt sync --account me@gmail.com      # sync one account
+one-conv chatgpt sync --refresh                   # refetch bodies even when unchanged
+one-conv read "chatgpt:me@gmail.com"              # read the synced cache
 ```
 
-**Attachments.** Uploads and inline images are always named in the transcript
-from their original filename (`[image_asset_pointer: pfp.jpeg]`), and a
-message that is nothing but an upload still renders as a turn. The files
-themselves are only downloaded with `--assets`, which writes them to
-`<account>/assets/<file_id><ext>` — off by default because every file costs
-two more requests against the same tight quota. Downloads are deduplicated by
-file id, so each page of a scanned PDF resolves back to one fetch of the
-source document. Older attachments are frequently gone from ChatGPT's storage
-(a permanent 404); sync counts those separately from files a spent quota only
-deferred, so "gone" never hides "try again later".
-
-**One verb, scoped by argument.** Copying conversations into the cache is a
-single job; only the selection differs, so it is a single command:
+- **Attachments.** Uploads and inline images appear in transcripts with their original filenames (`[image_asset_pointer: pfp.jpeg]`). Pass `--assets` to download the files into `<account>/assets/<file_id><ext>`. Downloads are off by default because each file uses two extra requests against the rate quota, and are deduplicated by file ID. Permanent 404s for older deleted attachments are counted separately from rate-limited deferrals.
+- **Scoped versus full sync.** Scope `chatgpt sync` by `--search` or explicit IDs to fetch specific conversations in seconds rather than hours:
 
 ```bash
-one-conv chatgpt sync --search "assurance habitation"  # just those (seconds)
-one-conv chatgpt sync 690326c8-...                     # just these ids
-one-conv chatgpt sync                                  # the whole account (hours)
+one-conv chatgpt sync --search "assurance habitation"  # matching conversations only
+one-conv chatgpt sync 690326c8-...                     # specific conversation IDs
+one-conv chatgpt sync                                  # entire account (can take hours)
 ```
 
-A scoped sync skips the account listing entirely and answers in seconds — it
-is the normal way to read something `chatgpt search` turned up, and reports
-each conversation as `synced`, `gone from chatgpt.com` or `rate-limited, retry
-later`. Running an unscoped sync at the same time competes for the same quota
-and will make a scoped one crawl; do one or the other.
+Scoped syncs skip the account listing and report each conversation as `synced`, `gone from chatgpt.com`, or `rate-limited, retry later`. Avoid running a scoped sync alongside a full sync because they share the same rate quota.
 
-**An unscoped sync is an optimisation, not a prerequisite.** `chatgpt search` plus a scoped sync
-already reach the entire history on demand. The bulk form exists so
-conversations land in the offline, cross-source `one-conv search`/`read`
-without a round trip — useful, but not something to wait on.
+An unscoped full sync is optional; `chatgpt search` followed by a scoped `chatgpt sync` already reaches your entire history on demand.
 
-**Expect a big history to need many passes.** chatgpt.com allows only a
-couple of conversation reads back-to-back and then answers `429` until its
-window rolls over — it is a quota, not a pace, so slowing down does not help.
-Sync backs off and retries, then stops and reports how many are left rather
-than silently dropping them. Re-running skips everything already cached, so
-each pass resumes where the last stopped, and an unchanged conversation is
-never refetched (its server-side `update_time` decides).
-
-`--until-complete` does the re-running for you: it repeats the pass every
-`--wait` seconds (default 900) until nothing is outstanding, up to
-`--max-rounds`. Budget hours for a first full sync of a few hundred
-conversations. It re-authenticates each round, so a long run survives a stale
-token, and it treats files already gone from chatgpt.com as settled rather
-than retrying them forever. Interrupting it is safe — the cache is the
-progress.
+`chatgpt.com` enforces a strict quota and returns HTTP 429 after a few back-to-back conversation reads. Sync backs off, retries, and reports remaining conversations rather than dropping them. Re-running skips unchanged cached conversations (checked via server `update_time`). Pass `--until-complete` to repeat passes every `--wait` seconds (default 900) up to `--max-rounds`, re-authenticating each round and treating permanent 404s as settled. Interrupting is safe because progress lives in the cache:
 
 ```bash
-one-conv chatgpt sync --assets --until-complete   # the unattended full sync
+one-conv chatgpt sync --assets --until-complete
 ```
 
 ### `one-conv chatgpt search <text> [--limit N] [--account ID|EMAIL] [--json]`
 
-**ChatGPT only, and the primary way to read this source.** Asks chatgpt.com to
-search its own index of the account, so it matches across the entire history —
-including conversations that have never been pulled into the local cache,
-which are marked `(not synced)`. Each hit carries the matching message as a
-snippet, so it is often answer enough on its own; `chatgpt sync` is what
-brings the full text down.
+Queries `chatgpt.com`'s own search index across your entire account history, including unsynced conversations (marked `(not synced)`). Each hit includes a matching snippet, and a scoped `chatgpt sync` downloads the full conversation when needed.
 
-This plus a scoped `chatgpt sync` is the whole workflow — an unscoped bulk
-backfill is never required. Note the distinction:
-
-| | reads | covers |
-|---|---|---|
-| `one-conv search <text>` | the local cache, offline | every source, but only what is synced |
-| `one-conv chatgpt search <text>` | chatgpt.com, live | the whole ChatGPT history |
+| Command | Reads | Covers |
+| --- | --- | --- |
+| `one-conv search <text>` | Local cache, offline | Every source, synced items only |
+| `one-conv chatgpt search <text>` | `chatgpt.com`, live | Entire ChatGPT history |
 
 ```bash
 one-conv chatgpt search "assurance habitation"
@@ -317,165 +168,68 @@ one-conv chatgpt search "recette" --limit 50 --json
 
 ### `one-conv skill-usage [--since-days N] [--recent N] [--json]`
 
-**Claude Code only** — Codex and Cursor have no equivalent "Skill" tool
-concept. Tallies every `Skill` tool invocation across every project's
-session history: Claude Code records `{"name": "Skill", "input": {"skill":
-"<name>"}}` in the main transcript the moment a skill is invoked (even when
-the skill's own work then forks into a background subagent), so this never
-needs to scan subagent/sidechain turns. Reports one row per distinct skill
-name actually invoked — count and most recent use, most recently used first:
+Claude Code only. Counts `Skill` tool invocations (`{"name": "Skill", "input": {"skill": "<name>"}}`) across main project transcripts without scanning subagent turns, printing one row per skill with count and last-used timestamp, most recently used first:
 
 ```bash
-one-conv skill-usage                     # every skill ever invoked: count + last-used timestamp
-one-conv skill-usage --since-days 30     # only sessions touched in the last 30 days
-one-conv skill-usage --json              # machine-readable, includes drill-down pointers
-one-conv skill-usage --json --recent 10  # keep the last 10 invocations' pointers per skill (default 5)
+one-conv skill-usage                     # all invoked skills with count and last-used time
+one-conv skill-usage --since-days 30     # sessions touched in the last 30 days
+one-conv skill-usage --json              # structured output with drill-down pointers
+one-conv skill-usage --json --recent 10  # keep last 10 invocation pointers per skill (default 5)
 ```
 
-In `--json`, each row also carries `recent`: its last N invocations'
-`session`/`cwd`/`ts`, enough to jump straight to the transcript right after a
-given load — `one-conv thread <cwd> --source claude --session <uuid>` (add
-`--match N` if that `cwd` is ambiguous among nested worktrees) — to actually
-judge how the skill got used (one clean action vs. floundering, unclear
-back-and-forth), not just whether it got used at all. Text mode only prints
-the count + most recent timestamp.
+With `--json`, each row includes `recent` entries (`session`, `cwd`, `ts`) so you can open the transcript with `one-conv thread <cwd> --source claude --session <uuid>` (adding `--match N` if needed) to inspect how the skill performed.
 
-`--since-days 0` (the default) scans full history — a cheap raw-bytes
-pre-filter on each session file (same trick `search`/`find` use) before any
-JSON parsing keeps this fast even across years of transcripts. This command
-only reports what got *used*; it has no notion of which skills are currently
-installed, so pair it with a listing of your skills directory to work out
-what's unused — that comparison is left to the caller.
+`--since-days 0` (default) scans full history using a raw-bytes pre-filter before JSON parsing. This command reports only invoked skills; compare against your skills directory to find unused ones.
 
 ### `one-conv fork <query> [--nth N] [--session UUID] [--match N] [--yes]`
 
-**Claude Code only** — Codex has an analogous `codex exec resume` but no fork
-flag, and Cursor has no CLI at all. Continue a past thread as a **new**
-thread, via Claude Code's own `claude --resume <uuid> --fork-session` — the
-original is left untouched, exactly like branching in git. Resolves the
-thread the same way `thread` does (but only within Claude Code — no
-`--source`). **Defaults to a dry-run** that prints the resolved thread and
-the command that would run; pass `--yes` to actually launch it (this replaces
-the current process and hands the terminal off to a real, writable
-interactive `claude` session — run it from an actual terminal, not scripted).
+Claude Code only. Branches a past thread into a new interactive Claude Code session via `claude --resume <uuid> --fork-session`, leaving the original thread untouched. Defaults to a dry run showing the resolved thread and command. Pass `--yes` from an interactive terminal to replace the current process with `claude`:
 
 ```bash
-one-conv fork myproject                     # dry-run: shows what would launch
-one-conv fork myproject --session a1b2c3d4 --yes  # actually fork that thread
+one-conv fork myproject                            # dry run
+one-conv fork myproject --session a1b2c3d4 --yes   # fork that thread
 ```
 
 ### `one-conv send <query> <message> [--nth N] [--session UUID] [--match N] [--fork] [--permission-mode MODE] [--timeout SECS] [--yes] [--json]`
 
-**Claude Code only.** Send `<message>` into a thread non-interactively and
-print Claude's reply — runs `claude --print --resume <uuid> <message>` from
-that thread's own directory. **Without `--fork` this appends to the same
-thread**, exactly as if you had resumed it in an interactive terminal and
-typed the message yourself; pass `--fork` to branch into a new thread instead
-(same `--fork-session` mechanism as `fork`, but the message is sent and the
-reply captured immediately rather than opening a terminal).
+Claude Code only. Sends `<message>` non-interactively via `claude --print --resume <uuid> <message>` in that thread's working directory and prints the reply. Without `--fork`, this appends to the existing thread; pass `--fork` to branch into a new thread instead.
 
 ```bash
-one-conv send myproject "what's the status of #123?"           # dry-run
-one-conv send myproject "what's the status of #123?" --yes     # actually sends, appends to that thread
-one-conv send myproject "try a different approach" --fork --yes  # sends into a NEW branch instead
+one-conv send myproject "what's the status of #123?"                     # dry run
+one-conv send myproject "what's the status of #123?" --yes               # append to that thread
+one-conv send myproject "try a different approach" --fork --yes          # send into a new branch
 ```
 
-This is a real write action: the resumed thread may run tools (edit files,
-run commands, ...) depending on its permission mode, which is why it defaults
-to a dry-run. `--permission-mode` passes straight through to `claude`
-(`plan`, `acceptEdits`, `bypassPermissions`, `dontAsk`, ...); without it,
-whatever the resumed thread's own default is applies — which may block on
-anything needing approval, since there's no interactive terminal to approve
-it in. Verified live: forking a small thread with `--permission-mode plan`
-and a tool-free prompt returns a reply in a few seconds, and the original
-thread's turn count is untouched (only a `--fork`'d branch grows).
+Because the resumed session can edit files or run tools, `send` defaults to a dry run. `--permission-mode` passes through to `claude` (`plan`, `acceptEdits`, `bypassPermissions`, `dontAsk`); without it, the thread's default mode applies and may block if a tool needs interactive approval.
 
 ### `one-conv port <query> --into claude|codex [--source S] [--session UUID | --nth N] [--match N] [--limit N] [--budget CHARS] [--raw] [--include-subagents] [--print] [--permission-mode MODE] [--timeout SECS] [--no-mark-read] [--yes]`
 
-Port a thread's content from **any** source into a **brand-new** conversation
-with another provider. This is *not* a true resume — each provider only
-understands its own session format, so a Codex or Cursor thread can never
-literally continue inside Claude Code (or vice versa) — instead, the source
-thread's rendered transcript (the same clean text `thread`/`read` show, no
-raw tool-call replay) becomes the *opening prompt* of a fresh session with
-the target provider, started in the same directory, so the model has full
-context to pick up from a similar point without an exact state replay.
+Starts a fresh Claude Code or Codex session in the same working directory, seeded with the rendered transcript from any source. Because each coding tool uses its own session format, this is a context handoff rather than a native state resume.
 
-The seed holds at most `--budget` characters of transcript (default 64000,
-about 16k tokens; `0` ports the whole thread). A thread that fits transfers
-whole. A longer one keeps its first user request and its most recent turns,
-newest first until the budget is spent, in chronological order, each turn
-whole with its number, role and time. Only a newest turn larger than the
-budget on its own is cut, keeping its end. The seed opens with a line naming
-what it leaves out and how to read it, e.g.:
+The seed fits within `--budget` characters (default 64000, about 16k tokens; `0` disables the cap). Threads that fit transfer whole. Longer threads keep the first user request and the most recent turns in chronological order, and open with a note naming omitted turns and the command to read them:
 
 ```text
-Turns 2–73 of 113 are omitted. Read them with `one-conv local thread NODE/claude:ID --no-mark-read --around TS --context 36` or the one-conv MCP read_conversation tool (...).
+Turns 2-73 of 113 are omitted. Read them with `one-conv local thread NODE/claude:ID --no-mark-read --around TS --context 36` or the one-conv MCP read_conversation tool (...).
 ```
 
-`--limit N` narrows the
-recent turns to the last N; the first request is kept either way. QUERY may
-also be a live address (`NODE/harness:id`), as `thread` accepts.
+`--limit N` narrows the recent turns to the last `N`, while always keeping the first request. `QUERY` also accepts a live address (`NODE/<tool>:id`).
 
-**Cursor can only ever be a source, never a `--into` target** — it has no CLI
-at all to start or seed a chat with a prompt (verified: `cursor --help` is
-purely an editor launcher — open files, diff, goto-line; no chat/composer
-flags exist).
+Cursor can only be a source, never a `--into` target, because the `cursor` CLI launches the editor and has no flag to start or seed a chat.
 
 ```bash
-one-conv port myproject --source cursor --into claude          # interactive: cursor thread -> new claude session
-one-conv port myproject --source codex --into claude --print   # headless: codex thread -> claude --print, capture reply
-one-conv port myproject --source claude --into codex           # claude thread -> new interactive codex session
-one-conv port myproject --into codex --session a1b2c3d4 --yes  # actually launch (any dry-run needs --yes)
+one-conv port myproject --source cursor --into claude          # interactive new Claude session from Cursor thread
+one-conv port myproject --source codex --into claude --print   # headless reply from Codex thread
+one-conv port myproject --source claude --into codex           # interactive new Codex session from Claude thread
+one-conv port myproject --into codex --session a1b2c3d4 --yes  # launch (dry run without --yes)
 ```
 
-Defaults to a dry-run (same convention as `fork`/`send`) that prints the
-resolved source thread and what would be launched, without dumping the full
-seed transcript into the terminal. Without `--print`, hands the terminal off
-to a real interactive session (`claude "<seed>"` or `codex "<seed>"`, both of
-which accept an initial prompt to start fresh); with `--print`, headless via
-`claude --print "<seed>"` / `codex exec "<seed>"`, capturing and printing
-just the reply. Since the source thread's full content gets rendered either
-way, marks it read (see `unread`) unless `--no-mark-read` is passed. Verified
-live: a real 2-turn Cursor thread ("Forge script profile") ported headlessly
-into a fresh `claude --print` session picked up the topic correctly and
-investigated the actual repo, with no interference to the source thread.
+Without `--print`, `port` launches an interactive session (`claude "<seed>"` or `codex "<seed>"`). With `--print`, it runs headlessly (`claude --print "<seed>"` or `codex exec "<seed>"`) and prints the reply. Reading the source thread marks it read unless `--no-mark-read` is passed.
 
 ## Notes
 
-- **The directory name is not the source of truth for the project path**
-  (Claude Code, and Cursor's workspace hash). Claude Code encodes the cwd by
-  turning every `/` and `.` into `-`, lossy on its own (a literal dash in a
-  folder name is indistinguishable from an encoded separator) — this CLI
-  instead reconciles the `cwd` values actually recorded inside each project's
-  session files against the directory name, so it correctly resolves distinct
-  projects that collide under a naive decode (e.g. a git worktree session
-  that started in the parent repo and only `cd`'d into
-  `.claude/worktrees/<branch>` partway through). Cursor's workspace id
-  resolves to a real path via that workspace's own `workspace.json`. Codex
-  just records the real `cwd` directly per session (no bucketing at all —
-  every project's sessions share one date-tree, grouped by this CLI itself,
-  cached per invocation since it means reading every session file once).
-- **A thread's own `cwd` can drift mid-conversation** (the agent runs `cd`,
-  works in a subdirectory, etc.) — every event's `cwd` reflects the live shell
-  state at that point, not a fixed identity.
-- **No title is stored**, except by Cursor. `find`/`read`/`thread` derive one
-  for Claude Code/Codex threads from the first substantive user message.
-- **An exact project-name match auto-merges across sources.** If a query
-  substring-matches many candidates (nested worktrees, subpackages, *and*
-  every source that has history there) but exactly one real directory's own
-  name equals the query, every source's entry for that directory is used
-  together — no `--match` needed for the common case. Genuinely ambiguous
-  queries still print a numbered `[source] cwd (N threads)` list.
-- Every command supports `--json` for structured output.
-- **Token counts (`chats`/`read`/`thread` and their `--json`) are input +
-  output only** — cache reads/writes are deliberately excluded. Prompt
-  caching means a long session's later turns each re-read nearly its whole,
-  ever-growing context, so summing cache fields across turns scales with
-  turns × context-size (verified: 552M cache-read tokens on one 1193-turn
-  Claude Code session — pure caching artifact, not real content). Codex's
-  own `total_token_usage` has the identical problem, so its total is built
-  by summing each call's *new* tokens instead
-  (`last_token_usage.input_tokens - cached_input_tokens + output_tokens`)
-  rather than trusting that cumulative field. No pricing/cost is computed —
-  raw token counts only.
+- **Project path resolution.** Claude Code encodes directory paths by turning `/` and `.` into `-`, which is lossy for folder names containing dashes. `one-conv` reconciles the `cwd` values recorded inside session files against the directory name so colliding projects (such as git worktrees) resolve accurately. Cursor resolves workspace IDs via `workspace.json`, and Codex records real `cwd` values directly in each session file.
+- **Working directory drift.** A thread's `cwd` can change mid-conversation if the agent runs `cd`. Recorded `cwd` values reflect shell state at each event.
+- **Derived titles.** Only Cursor stores thread titles. `find`, `read`, and `thread` derive titles for Claude Code and Codex from the first substantive user message.
+- **Exact project-name merging.** If a query matches multiple candidates by substring (such as nested worktrees across sources) and exactly one real directory name equals the query, all sources for that directory merge automatically without needing `--match`. Genuinely ambiguous queries print a numbered `[source] cwd (N threads)` list.
+- **Structured output.** Every command supports `--json`.
+- **Token counts.** `chats`, `read`, and `thread` count input plus output tokens only, excluding prompt-cache reads and writes. Including cache reads inflates long sessions proportionally to turns times context size. For Codex, `one-conv` sums per-call new tokens (`last_token_usage.input_tokens - cached_input_tokens + output_tokens`) instead of trusting the cumulative field. No pricing is computed.

@@ -359,6 +359,25 @@ def test_prepare_claude_keeps_other_project_settings(claude_json, tmp_path):
     assert json.loads(claude_json.read_text())["projects"][str(tmp_path)]["allowedTools"] == ["x"]
 
 
+def test_prepare_claude_declines_undecided_mcpjson_servers(claude_json, tmp_path):
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"storybook": {}}}))
+    spawn.prepare_claude(str(tmp_path), claude_json)
+    assert json.loads(claude_json.read_text())["projects"][str(tmp_path)]["disabledMcpjsonServers"] == ["storybook"]
+
+
+def test_prepare_claude_keeps_an_enabled_mcpjson_server(claude_json, tmp_path):
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"storybook": {}}}))
+    claude_json.write_text(json.dumps({"projects": {str(tmp_path): {"enabledMcpjsonServers": ["storybook"]}}}))
+    spawn.prepare_claude(str(tmp_path), claude_json)
+    assert "disabledMcpjsonServers" not in json.loads(claude_json.read_text())["projects"][str(tmp_path)]
+
+
+def test_prepare_claude_ignores_an_unreadable_mcpjson(claude_json, tmp_path):
+    (tmp_path / ".mcp.json").write_text("{half")
+    spawn.prepare_claude(str(tmp_path), claude_json)
+    assert "disabledMcpjsonServers" not in json.loads(claude_json.read_text())["projects"][str(tmp_path)]
+
+
 def test_prepare_claude_leaves_a_ready_config_unchanged(claude_json, tmp_path):
     spawn.prepare_claude(str(tmp_path), claude_json)
     assert spawn.prepare_claude(str(tmp_path), claude_json) is False

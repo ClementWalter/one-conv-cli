@@ -6,10 +6,12 @@ through the harness's per-launch flags (Cursor reads them from the allowlist `li
 writes), and its working directory is trusted. Shell and edit approvals follow `mode`: the user's
 own harness settings (`ask`), the harness's reviewed auto mode (`auto`), or no prompts at all (`yolo`).
 
-Claude Code shows a first-run theme picker and a folder-trust question that a detached session
-cannot answer; before starting claude, ~/.claude.json gets onboarding marked done (theme `dark`
-when none is set) and the working directory trusted. Its bypass-permissions warning is left for
-the person to accept once on that machine.
+Claude Code shows a first-run theme picker, a folder-trust question and a "New MCP server found"
+question for each `.mcp.json` server, none of which a detached session can answer; before starting
+claude, ~/.claude.json gets onboarding marked done (theme `dark` when none is set), the working
+directory trusted, and every `.mcp.json` server the folder has no decision for declined, the
+question's own default: nothing is enabled. Its bypass-permissions warning is left for the person
+to accept once on that machine.
 
 Codex asks before running hooks that are new or changed since they were last trusted. Spawn
 answers "Continue without trusting": those hooks stay off for the agent and nothing is trusted.
@@ -117,8 +119,17 @@ def claude_config_path() -> Path:
     return Path(base) / ".claude.json" if base else Path.home() / ".claude.json"
 
 
+def _mcpjson_servers(cwd: str) -> list[str]:
+    try:
+        servers = json.loads((Path(cwd) / ".mcp.json").read_text()).get("mcpServers", {})
+    except (OSError, ValueError, AttributeError):
+        return []
+    return sorted(servers) if isinstance(servers, dict) else []
+
+
 def prepare_claude(cwd: str, path: Path | None = None) -> bool:
-    """Mark Claude Code's onboarding done and `cwd` trusted; True when the file changed."""
+    """Mark Claude Code's onboarding done, `cwd` trusted and its undecided `.mcp.json` servers declined;
+    True when the file changed."""
     path = path or claude_config_path()
     try:
         config = json.loads(path.read_text())
@@ -130,8 +141,13 @@ def prepare_claude(cwd: str, path: Path | None = None) -> bool:
     config["hasCompletedOnboarding"] = True
     config.setdefault("theme", "dark")
     projects = config.setdefault("projects", {})
+    servers = _mcpjson_servers(cwd)
     for folder in {cwd, os.path.realpath(cwd)}:
-        projects.setdefault(folder, {})["hasTrustDialogAccepted"] = True
+        project = projects.setdefault(folder, {})
+        project["hasTrustDialogAccepted"] = True
+        decided = {*project.get("enabledMcpjsonServers", []), *project.get("disabledMcpjsonServers", [])}
+        if undecided := [name for name in servers if name not in decided]:
+            project["disabledMcpjsonServers"] = [*project.get("disabledMcpjsonServers", []), *undecided]
     if json.dumps(config, sort_keys=True) == before:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)

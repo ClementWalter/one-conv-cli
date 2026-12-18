@@ -493,6 +493,7 @@ def start_session(request: dict, node: str, settings: dict, timeout: float = SPA
         state = "is still running" if spawn.tmux_taken(tmux) else "exited"
         raise ProvisionError(f"{harness} {state} on {node} but did not register within {timeout:g}s "
                              f"(attach there with: tmux attach -t {tmux})", spawn.screen(tmux))
+    spawn.send_inbox_brief(command, session, adapter.deliver)
     entry.address = session.address
     spawn.record(entry)
     result = {"address": f"{node}/{session.address}", "local": session.address, "tmux": tmux, **place,

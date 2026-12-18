@@ -527,6 +527,8 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
         name = tmux_session or spawn.tmux_name(harness, cwd, spawn.tmux_taken)
         if not yes:
             click.echo(f"would start in tmux session {name} ({cwd}):\n  {shlex.join(command.argv)}")
+            if command.inbox_brief:
+                click.echo("  then send it the brief through its inbox once it registers")
             click.echo("Re-run with --yes to start it.")
             return
         adapter = router.ADAPTERS[harness]
@@ -545,6 +547,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
             raise click.ClickException(
                 f"{harness} {state} but did not register within {timeout:g}s. Its screen:\n{spawn.screen(name)}\n"
                 f"Attach with: tmux attach -t {name}, or stop it: one-conv live stop {name} --yes")
+        spawn.send_inbox_brief(command, session, adapter.deliver)
         row.address = session.address
         spawn.record(row)
         if as_json:

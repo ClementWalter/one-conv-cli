@@ -295,7 +295,7 @@ one-conv live spawn claude --mode auto --brief-file brief.md --yes
 one-conv live spawn claude --brief-file - --yes -- --model opus < brief.md
 ```
 
-`live spawn` launches the coding tool's interactive TUI in a detached tmux session (`<tool>-<folder>`), headed by the caller's address so the agent reports back via `send_message`. It returns once the session appears in `live ls`; otherwise it prints the screen and exits non-zero. Arguments after `--` go to the coding tool.
+`live spawn` launches the coding tool's interactive TUI in a detached tmux session (`<tool>-<folder>`), headed by the caller's address so the agent reports back via `send_message`. It returns once the session appears in `live ls`; otherwise it prints the screen and exits non-zero. omp gets its brief through its live inbox once it registers, not on its command line, which it can leave unsent in its editor. Arguments after `--` go to the coding tool.
 
 Claude Code subagents cannot lead peers because they share their parent's process and environment. `live whoami`, `live send`, and `live spawn` detect the in-flight Bash call in the subagent transcript and refuse; start a lead with `live spawn claude` instead. Subagents calling MCP tools directly have no shell to match and are not detected.
 

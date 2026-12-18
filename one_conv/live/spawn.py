@@ -1,7 +1,8 @@
 """Start an agent in a detached tmux session, briefed and reachable over one-conv.
 
 The harness runs its own interactive TUI, so it registers like any session the user starts
-and stays attachable. Its first prompt is the brief, the one-conv MCP tools are pre-approved
+and stays attachable. Its first prompt is the brief (omp gets it through its live inbox once it
+registers, since it can leave a command-line prompt unsent), the one-conv MCP tools are pre-approved
 through the harness's per-launch flags (Cursor reads them from the allowlist `live install`
 writes), and its working directory is trusted. Shell and edit approvals follow `mode`: the user's
 own harness settings (`ask`), the harness's reviewed auto mode (`auto`), or no prompts at all (`yolo`).
@@ -67,6 +68,8 @@ def mode_flags(harness: str, mode: str) -> list[str]:
 class Launch:
     argv: list[str]
     env: dict[str, str]
+    # A brief the harness gets through its live inbox once registered, instead of on its command line.
+    inbox_brief: str = ""
 
 
 def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "ask") -> Launch:
@@ -82,7 +85,8 @@ def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "as
     if harness == "cursor":
         return Launch(["agent", *extra, "--trust", brief], {})
     if harness == "omp":
-        return Launch(["omp", *extra, brief], {})
+        # omp can leave a command-line prompt unsent in its editor; its extension inbox always delivers.
+        return Launch(["omp", *extra], {}, brief)
     if harness == "agy":
         argv, env = agy.launch_command([*extra, "--prompt-interactive", brief])
         return Launch(argv, {agy.TOKEN_ENV: env[agy.TOKEN_ENV]})
@@ -95,6 +99,12 @@ def with_reply_path(brief: str, sender: LiveSession | None) -> str:
         return brief
     return (f"You were started by {sender.address} with `one-conv live spawn`. Send your reports and "
             f"questions with the one-conv `send_message` tool to `{sender.address}`.\n\n{brief}")
+
+
+def send_inbox_brief(command: Launch, session: LiveSession, deliver: Callable[[LiveSession, str], str]) -> None:
+    """Hands a registered agent the brief its launch held back for its inbox."""
+    if command.inbox_brief:
+        deliver(session, command.inbox_brief)
 
 
 def tmux_name(harness: str, cwd: str, taken: Callable[[str], bool]) -> str:

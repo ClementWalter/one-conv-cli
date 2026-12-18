@@ -50,7 +50,19 @@ def test_cursor_launch_trusts_the_workspace_without_running_everything():
 
 
 def test_harness_arguments_come_before_the_brief():
-    assert spawn.launch("omp", "brief", "/w", ["--model", "opus"]).argv == ["omp", "--model", "opus", "brief"]
+    assert spawn.launch("cursor", "brief", "/w", ["--model", "opus"]).argv == ["agent", "--model", "opus", "--trust", "brief"]
+
+
+def test_omp_launch_keeps_the_brief_off_its_command_line():
+    assert spawn.launch("omp", "brief", "/w", []).argv == ["omp"]
+
+
+def test_omp_launch_holds_the_brief_for_its_inbox():
+    assert spawn.launch("omp", "brief", "/w", []).inbox_brief == "brief"
+
+
+def test_claude_launch_holds_no_inbox_brief():
+    assert spawn.launch("claude", "brief", "/w", []).inbox_brief == ""
 
 
 @pytest.mark.parametrize(("harness", "mode", "flags"), [
@@ -67,12 +79,12 @@ def test_mode_flags_follow_the_harness_name(harness, mode, flags):
 
 
 def test_ask_mode_adds_no_flags():
-    assert spawn.launch("omp", "brief", "/w", [], "ask").argv == ["omp", "brief"]
+    assert spawn.launch("omp", "brief", "/w", [], "ask").argv == ["omp"]
 
 
 def test_mode_flags_come_before_harness_arguments():
     assert spawn.launch("omp", "brief", "/w", ["--model", "opus"], "yolo").argv == [
-        "omp", "--approval-mode", "yolo", "--model", "opus", "brief"]
+        "omp", "--approval-mode", "yolo", "--model", "opus"]
 
 
 def test_agy_auto_mode_uses_its_mode_flag():
@@ -221,6 +233,25 @@ def test_cli_passes_arguments_after_double_dash_to_the_harness(started, monkeypa
     CliRunner().invoke(build_live_group(["one-conv"]),
                        ["spawn", "omp", "--cwd", str(tmp_path), "--brief", "go", "--yes", "--", "--model", "opus"])
     assert started[0][2].argv[1:3] == ["--model", "opus"]
+
+
+@pytest.fixture
+def omp_inbox(started, monkeypatch, tmp_path):
+    """A spawned omp that registers; returns what reached its inbox."""
+    delivered = []
+    _sessions(monkeypatch, "omp", lambda: [LiveSession("omp", "o9", str(tmp_path))] if started else [])
+    monkeypatch.setattr(router.ADAPTERS["omp"], "deliver", lambda session, text: delivered.append((session.id, text)))
+    CliRunner().invoke(build_live_group(["one-conv"]), ["spawn", "omp", "--cwd", str(tmp_path), "--brief", "review", "--yes"])
+    return delivered
+
+
+def test_cli_sends_omp_its_brief_through_the_inbox(omp_inbox):
+    assert omp_inbox == [("o9", spawn.with_reply_path("review", SENDER))]
+
+
+def test_cli_dry_run_says_omp_gets_its_brief_by_inbox(started, tmp_path):
+    result = CliRunner().invoke(build_live_group(["one-conv"]), ["spawn", "omp", "--cwd", str(tmp_path), "--brief", "b"])
+    assert "brief through its inbox" in result.output
 
 
 def test_cli_shows_the_screen_when_the_agent_does_not_register(started, monkeypatch, tmp_path):

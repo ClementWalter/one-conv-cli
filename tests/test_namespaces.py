@@ -30,6 +30,7 @@ import subprocess
 import sqlite3
 import sys
 
+import click
 from click.testing import CliRunner
 import pytest
 
@@ -537,3 +538,59 @@ def test_full_session_id_wins_over_longer_ids_it_prefixes(app, orphaned_copy):
 def test_session_id_prefix_matching_two_ids_is_ambiguous(app, orphaned_copy):
     with pytest.raises(app.click.ClickException, match="Several conversations match"):
         app._address_handle("claude:ab")
+
+
+# Names agents guess run the real command and stay out of help.
+@pytest.mark.parametrize(("path", "alias"), [(["live"], "list"), (["live"], "read"), (["local"], "ls")])
+def test_guessed_alias_is_absent_from_help(app, path, alias):
+    commands = CliRunner().invoke(app.cli, [*path, "--help"]).output.split("Commands:\n")[1]
+    assert alias not in [line.split()[0] for line in commands.splitlines() if line.strip()]
+
+
+def test_live_list_runs_live_ls(app):
+    live = app.cli.commands["live"]
+    assert live.commands["list"].callback is live.commands["ls"].callback
+
+
+def test_local_ls_lists_local_projects(app, monkeypatch):
+    seen = []
+    monkeypatch.setattr(app, "_load_read_state", lambda: {})
+    monkeypatch.setattr(app, "_iter_all_projects", lambda sources: seen.append(sources) or iter(()))
+    CliRunner().invoke(app.cli, ["local", "ls", "--json"])
+    assert seen == [namespaces.LOCAL_SOURCES]
+
+
+def test_live_read_opens_a_live_address(app, monkeypatch):
+    seen = []
+
+    def stop(address):
+        seen.append(address)
+        raise click.ClickException("stub")
+
+    monkeypatch.setattr(app, "_address_handle", stop)
+    CliRunner().invoke(app.cli, ["live", "read", "studio/claude:4f1a", "--no-mark-read"])
+    assert seen == ["studio/claude:4f1a"]
+
+
+def test_live_read_searches_local_history_only(app, monkeypatch):
+    seen = []
+    monkeypatch.setattr(app, "_iter_all_projects", lambda sources: seen.append(sources) or iter(()))
+    CliRunner().invoke(app.cli, ["live", "read", "PROJECT", "--json"])
+    assert seen == [namespaces.LOCAL_SOURCES]
+
+
+@pytest.mark.parametrize("path", ["local search", "local find", "local pack", "cloud search", "cloud find", "cloud pack",
+                                  "cloud claude search"])
+def test_reader_that_marks_nothing_accepts_no_mark_read(app, path):
+    # Options parse before eager --help runs, so an unknown flag fails here.
+    assert CliRunner().invoke(app.cli, [*path.split(), "QUERY", "--no-mark-read", "--help"]).exit_code == 0
+
+
+def test_no_mark_read_stays_out_of_search_help(app):
+    assert "--no-mark-read" not in CliRunner().invoke(app.cli, ["local", "search", "--help"]).output
+
+
+def test_local_search_runs_with_no_mark_read(app, monkeypatch):
+    monkeypatch.setattr(app, "_sessions_for_scope", lambda *args: [])
+    monkeypatch.setattr(app, "_cursor_composer_ids_matching", lambda text: set())
+    assert CliRunner().invoke(app.cli, ["local", "search", "needle", "--no-mark-read", "--json"]).output == "[]\n"

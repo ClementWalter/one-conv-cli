@@ -12,6 +12,8 @@ CLOUD_PRODUCTS = {"chatgpt": "chatgpt", "claude": "claude-chat",
 CLAUDE_PRODUCTS = ("claude-chat", "cowork-cloud", "claude-code-cloud")
 CLAUDE_NAMES = tuple(name for name, product in CLOUD_PRODUCTS.items() if product in CLAUDE_PRODUCTS)
 READ_COMMANDS = ("chats", "read", "thread", "search", "pack", "find", "unread")
+# Readers that mark nothing read, yet take --no-mark-read as a no-op.
+NEVER_MARK_READ = ("search", "pack", "find")
 HELP_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
 
@@ -122,6 +124,28 @@ def _reader(command, sources, path):
         if len(sources) == 1 or command.name in ("chats", "thread"):
             result.params.append(click.Option(["--refresh"], is_flag=True,
                 help="Refresh accessible supported accounts first (up to 100 conversations each); fail on refresh errors."))
+    if command.name in NEVER_MARK_READ:
+        # Agents pass the flag `thread` and `read` take; these readers never mark anything read.
+        marking = result.callback
+        result.callback = lambda no_mark_read=False, **kwargs: marking(**kwargs)
+        result.params.append(click.Option(["--no-mark-read"], is_flag=True, hidden=True))
+    return result
+
+
+def hidden_alias(command, name, sources=None):
+    """`command` under another name, absent from help; `sources` scopes it like its own namespace."""
+    result = copy(command)
+    result.name = name
+    result.hidden = True
+    if sources is not None:
+        target = command.callback
+
+        @click.pass_context
+        def scoped(context, **kwargs):
+            context.obj = {**(context.obj or {}), "history_sources": sources}
+            return target(**kwargs)
+
+        result.callback = scoped
     return result
 
 
@@ -182,6 +206,7 @@ def install(root, browser_accounts, claude_accounts, login_profiles):
                         context_settings=HELP_SETTINGS)
     for name in (*READ_COMMANDS, "fork", "port", "send", "skill-usage", "feed"):
         local.add_command(_reader(root.commands[name], LOCAL_SOURCES, "one-conv local"))
+    local.add_command(hidden_alias(local.commands["chats"], "ls"))
     root.add_command(local)
 
     cloud_sources = tuple(CLOUD_PRODUCTS.values())

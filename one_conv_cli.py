@@ -2901,7 +2901,8 @@ def _print_handle_list(cwd_label: str, handles: list[SessionHandle], as_json: bo
 # ---------------------------------------------------------------------------
 
 
-from one_conv.namespaces import NamespaceRoot, SourceChoice, install as install_namespaces, selected_sources
+from one_conv.namespaces import (LOCAL_SOURCES, NamespaceRoot, SourceChoice, hidden_alias, install as install_namespaces,
+                                  selected_sources)
 from one_conv.cloud_send import register_accounts as _register_cloud_accounts
 from one_conv import handoff, update_check
 
@@ -4387,8 +4388,12 @@ def _teleport_transcript(address: str) -> dict:
 # Hooks and extensions call back into this checkout through uv, whose script environment
 # survives dependency changes; the running interpreter's cached environment may not.
 _UV = shutil.which("uv")
-cli.add_command(build_live_group([_UV, "run", "--quiet", "--script", str(Path(__file__).resolve())] if _UV
-                                 else [sys.executable, "-O", str(Path(__file__).resolve())], _teleport_transcript))
+_live_group = build_live_group([_UV, "run", "--quiet", "--script", str(Path(__file__).resolve())] if _UV
+                               else [sys.executable, "-O", str(Path(__file__).resolve())], _teleport_transcript)
+# Names agents guess for existing commands.
+_live_group.add_command(hidden_alias(_live_group.commands["ls"], "list"))
+_live_group.add_command(hidden_alias(cli.commands["local"].commands["thread"], "read", LOCAL_SOURCES))
+cli.add_command(_live_group)
 
 
 from one_conv.board_cli import build_board_group  # noqa: E402

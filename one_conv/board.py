@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from .live import hubclient
+from .live import hubclient, router
 from .live.hub_board import FILE_LIMIT, FILES_PER_POST, RESERVED, TEXT_LIMIT, TOPIC
 from .live.model import live_home
 
@@ -243,7 +243,10 @@ def post(prepared: dict, author: str, name: str, reader: str, title: str = "") -
     body = {"id": post_id(author, prepared, title, time.time()), "from": author, "name": name,
             "text": prepared["text"], "tags": prepared["tags"], "files": uploaded,
             **({"title": title} if title else {})}
-    receipt = _call("POST", f"/v1/board/{topic}", body)
+    try:
+        receipt = router.as_published(hub, author, lambda: hub.request("POST", f"/v1/board/{topic}", body))
+    except (hubclient.HubRefused, hubclient.HubUnavailable) as error:
+        raise BoardError(str(error)) from None
     with _positions() as data:
         mine = _mine(data, reader)
         current = int(mine.get(topic, 0))

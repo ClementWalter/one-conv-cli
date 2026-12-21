@@ -299,7 +299,7 @@ one-conv live spawn claude --brief-file - --yes -- --model opus < brief.md
 
 Claude Code subagents cannot lead peers because they share their parent's process and environment. `live whoami`, `live send`, and `live spawn` detect the in-flight Bash call in the subagent transcript and refuse; start a lead with `live spawn claude` instead. Subagents calling MCP tools directly have no shell to match and are not detected.
 
-`live spawn` pre-approves `one-conv` tools (`send_message`, `set_name`, `list_live_sessions`, `read_conversation`, `search_conversations`, `pack_conversations`, `find_conversations`). `--mode` sets shell and edit approvals:
+`live spawn` pre-approves `one-conv` tools (`send_message`, `set_name`, `list_live_sessions`, `read_conversation`, `search_conversations`, `pack_conversations`, `find_conversations`, and the `board_*` tools). `--mode` sets shell and edit approvals:
 
 | `--mode` | Claude Code | Codex | Cursor | Oh My Pi | `agy` |
 | --- | --- | --- | --- | --- | --- |
@@ -322,10 +322,27 @@ When Codex asks to review new or changed hooks, `live spawn` answers "Continue w
 ```bash
 one-conv live stop                      # list spawn-started agents
 one-conv live stop codex:019a --yes     # stop by address, ID prefix, @name, or tmux session
+one-conv live stop --swarm 3f9a1c --yes # every member of one swarm
 one-conv live stop --all --yes
 ```
 
 `live stop` kills the tmux session and removes it from `spawned.json` in the live directory while leaving its transcript readable with `one-conv local`. It refuses sessions not started by `live spawn` on this machine. Late registrations (after a user answers a trust prompt) are picked up on the next `live stop`.
+
+### Starting a swarm
+
+```bash
+one-conv live swarm 'ship the v2 export API' --cwd ../api                 # preview members and the lead's brief
+one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent claude:fable \
+  --agent codex:astra-6.3 --agent omp --mode auto --yes
+one-conv live swarm --goal-file goal.md --prompt-file rules.md --yes
+one-conv live swarm --show-prompt
+```
+
+`live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL]` adds one member, so the same tool can join several times with different models (passed as `--model`). `--mode`, `--cwd`, and `--timeout` apply to every member.
+
+Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` replaces it, with `{goal}` marking where the goal goes) headed by the swarm's facts: its id, the member list, the lead (`--lead N`, default 1), the board topic `swarm-<id>`, and where the lead reports. The prompt asks the team to argue, reach consensus before moving, and stay idle once done, except the lead, who reports to the session that ran `live swarm`, or to the `user` inbox when run from a terminal. Members may hire teammates with `live spawn` or start their own swarm.
+
+Members start one after another, tmux sessions `swarm-<id>-<n>-<tool>[-<model>]`. Once every member has registered, each receives the roster of addresses as a message. A member that fails to register is reported and skipped (exit code 1); if it was the lead, the first registered member leads. `live stop --swarm <id> --yes` stops every member.
 
 ### Attaching to an agent
 

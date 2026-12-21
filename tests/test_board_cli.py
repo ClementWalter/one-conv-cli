@@ -283,3 +283,15 @@ def test_board_search_tool_finds_a_post(relay):
 
 def test_a_board_tool_refusal_tells_the_agent_why(relay):
     assert "A topic is" in call_tool("board_post", {"topic": "Bad Topic", "text": "x"})[1]
+
+
+def test_a_session_started_after_the_last_publication_can_post_at_once(relay, monkeypatch):
+    monkeypatch.setattr(router, "list_all", lambda harness=None: [LiveSession("claude", "fresh")])
+    receipt = board.post(board.plan("swarm-ab12", "hello"), "claude:fresh", "fresh", "claude:fresh")
+    assert receipt["from"] == "claude:fresh"
+
+
+def test_an_unknown_sender_is_still_refused(relay, monkeypatch):
+    monkeypatch.setattr(router, "list_all", lambda harness=None: [])
+    with pytest.raises(board.BoardError, match="this node published"):
+        board.post(board.plan("swarm-ab12", "hello"), "claude:ghost", "ghost", "claude:ghost")

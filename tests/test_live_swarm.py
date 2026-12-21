@@ -128,9 +128,19 @@ def test_swarm_starts_every_member(run_swarm):
     assert [name for name, _ in starts] == ["swarm-ab12-1-cursor-gpt-5", "swarm-ab12-2-cursor"]
 
 
+def test_swarm_members_run_without_prompts_by_default(run_swarm):
+    _, starts, _ = run_swarm("--yes")
+    assert "--yolo" in starts[0][1].argv
+
+
+def test_swarm_mode_can_ask(run_swarm):
+    _, starts, _ = run_swarm("--mode", "ask", "--yes")
+    assert "--yolo" not in starts[0][1].argv
+
+
 def test_swarm_passes_each_model(run_swarm):
     _, starts, _ = run_swarm("--yes")
-    assert starts[0][1].argv[:3] == ["agent", "--model", "gpt-5"]
+    assert starts[0][1].argv[-4:-2] == ["--model", "gpt-5"]
 
 
 def test_swarm_sends_the_roster_to_every_member(run_swarm):

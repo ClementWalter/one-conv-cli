@@ -333,12 +333,12 @@ one-conv live stop --all --yes
 ```bash
 one-conv live swarm 'ship the v2 export API' --cwd ../api                 # preview members and the lead's brief
 one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent claude:fable \
-  --agent codex:astra-6.3 --agent omp --mode auto --yes
+  --agent codex:astra-6.3 --agent omp --yes
 one-conv live swarm --goal-file goal.md --prompt-file rules.md --yes
 one-conv live swarm --show-prompt
 ```
 
-`live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL]` adds one member, so the same tool can join several times with different models (passed as `--model`). `--mode`, `--cwd`, and `--timeout` apply to every member.
+`live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL]` adds one member, so the same tool can join several times with different models (passed as `--model`). `--mode` (default `yolo`, since nobody watches the members' prompts), `--cwd`, and `--timeout` apply to every member.
 
 Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` replaces it, with `{goal}` marking where the goal goes) headed by the swarm's facts: its id, the member list, the lead (`--lead N`, default 1), the board topic `swarm-<id>`, and where the lead reports. The prompt asks the team to argue, reach consensus before moving, and stay idle once done, except the lead, who reports to the session that ran `live swarm`, or to the `user` inbox when run from a terminal. Members may hire teammates with `live spawn` or start their own swarm.
 

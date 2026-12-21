@@ -513,7 +513,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     @live.command("swarm", context_settings=HELP,
                   epilog=examples("one-conv live swarm 'ship the v2 export API' --cwd ../api",
                                   "one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent claude:fable "
-                                  "--agent codex:astra-6.3 --agent omp --mode auto --yes",
+                                  "--agent codex:astra-6.3 --agent omp --yes",
                                   "one-conv live swarm --goal-file goal.md --prompt-file my-swarm-prompt.md --yes",
                                   "one-conv live swarm --show-prompt"))
     @click.argument("goal", nargs=-1)
@@ -527,8 +527,9 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     @click.option("--lead", default=1, show_default=True, help="Member number that leads and reports to you.")
     @click.option("--cwd", default=".", type=click.Path(exists=True, file_okay=False, resolve_path=True),
                   help="Folder every member starts in. Default: the current one.")
-    @click.option("--mode", type=click.Choice(spawn.MODES), default="ask", show_default=True,
-                  help="Shell and edit approvals of every member, as in `live spawn`.")
+    @click.option("--mode", type=click.Choice(spawn.MODES), default="yolo", show_default=True,
+                  help="Shell and edit approvals of every member, as in `live spawn`; a swarm runs unattended, "
+                       "so no prompts by default.")
     @click.option("--timeout", default=120.0, show_default=True, help="Seconds to wait for each member to register.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Start the swarm. Without it, only prints the members and a brief.")

@@ -200,3 +200,11 @@ def test_lead_brief_asks_to_size_the_team():
 
 def test_member_brief_leaves_sizing_to_the_lead():
     assert "size the team to the work" not in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w", lead=1)
+
+
+def test_default_prompt_keeps_the_lead_orchestrating():
+    assert "The lead orchestrates the crowd; it does not do the crowd's work" in swarm.DEFAULT_PROMPT
+
+
+def test_lead_brief_replaces_a_silent_member():
+    assert "replace a silent member" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", lead=1)

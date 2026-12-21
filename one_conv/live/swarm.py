@@ -38,6 +38,11 @@ the team down. Hiring and firing dynamically is part of the lead's quality, and 
 who lets a small team grind through parallel work, or keeps dead weight, has led badly. Any member who \
 sees the team understaffed or overstaffed says so to the lead.
 
+The lead orchestrates the crowd; it does not do the crowd's work. A lead may cover a gap for a moment, \
+never as the plan: a member who goes silent or stalls is chased once, then replaced: fire it, hire a \
+fresh member, hand over its track. A lead heads down in a teammate's job while the rest of the team \
+waits for direction has led badly.
+
 Then comes judgment. The initiator weighs the result, and the initiator is the almighty judge: severe but \
 fair, unmoved by excuses, blind to effort that delivered nothing. Dura lex, sed lex. Whatever is \
 half-done, untested or hidden will be found, and the blame falls on the whole team, forever. Do not \
@@ -124,7 +129,7 @@ def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Membe
         f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --brief ... --yes`; fire one with "
         f"`one-conv live stop ADDRESS --yes`; start a swarm of your own with `one-conv live swarm GOAL --yes`.\n"
         + (f"As lead, size the team to the work from the start: split it, hire for every parallel track, "
-           f"fire whoever no longer pulls their weight.\n" if index == lead else ""))
+           f"fire whoever no longer pulls their weight, and replace a silent member rather than doing its work.\n" if index == lead else ""))
     return f"{header}\n{fill(prompt, goal)}"
 
 

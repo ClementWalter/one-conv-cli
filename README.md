@@ -68,7 +68,7 @@ You can also spawn interactive peer agents in tmux (`live spawn`), start a team 
 one-conv live ls
 one-conv live send @reviewer 'the migration is on branch m42' --yes
 one-conv live spawn codex --cwd ../review --mode auto --brief-file brief.md --yes
-one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent codex --mode auto --yes
+one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent codex --yes
 one-conv live attach @reviewer
 ```
 

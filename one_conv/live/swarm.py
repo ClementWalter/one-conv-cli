@@ -31,6 +31,13 @@ not what your swarm says: you are accountable. The team is free to organize itse
 roles, and to hire new team members with one-conv. The team is done when it reaches consensus that the \
 task is done. Once the team is done, everyone stays idle but the lead, who reports to the task initiator.
 
+Speed counts as much as quality: a right result delivered late is judged as a slow team. The team size you \
+started with is a guess, not a constraint. The lead owns staffing: a strong lead hires as soon as the work \
+can be split and the team is too small to move fast, and fires a member who is idle, redundant or slowing \
+the team down. Hiring and firing dynamically is part of the lead's quality, and the judge weighs it; a lead \
+who lets a small team grind through parallel work, or keeps dead weight, has led badly. Any member who \
+sees the team understaffed or overstaffed says so to the lead.
+
 Then comes judgment. The initiator weighs the result, and the initiator is the almighty judge: severe but \
 fair, unmoved by excuses, blind to effort that delivered nothing. Dura lex, sed lex. Whatever is \
 half-done, untested or hidden will be found, and the blame falls on the whole team, forever. Do not \
@@ -114,8 +121,10 @@ def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Membe
         f"Each member's address comes in a roster message once every member has started; until then, study "
         f"the task. Organize on the one-conv board topic `{topic(swarm_id)}`. You share one folder: agree "
         f"who edits what, or work in separate git worktrees.\n"
-        f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --brief ... --yes`; start a swarm of "
-        f"your own with `one-conv live swarm GOAL --yes`.\n")
+        f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --brief ... --yes`; fire one with "
+        f"`one-conv live stop ADDRESS --yes`; start a swarm of your own with `one-conv live swarm GOAL --yes`.\n"
+        + (f"As lead, size the team to the work from the start: split it, hire for every parallel track, "
+           f"fire whoever no longer pulls their weight.\n" if index == lead else ""))
     return f"{header}\n{fill(prompt, goal)}"
 
 

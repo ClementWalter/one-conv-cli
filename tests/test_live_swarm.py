@@ -180,3 +180,23 @@ def test_stop_swarm_stops_only_its_members(run_swarm, monkeypatch):
     monkeypatch.setattr(spawn, "stop", lambda row: stopped.append(row.tmux) or True)
     CliRunner().invoke(build_live_group(["one-conv"]), ["stop", "--swarm", "ab12", "--yes"])
     assert stopped == ["swarm-ab12-1-cursor-gpt-5", "swarm-ab12-2-cursor"]
+
+
+def test_default_prompt_makes_staffing_the_leads_job():
+    assert "Hiring and firing dynamically is part of the lead's quality" in swarm.DEFAULT_PROMPT
+
+
+def test_default_prompt_weighs_speed():
+    assert "Speed counts as much as quality" in swarm.DEFAULT_PROMPT
+
+
+def test_brief_tells_how_to_fire():
+    assert "`one-conv live stop ADDRESS --yes`" in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w")
+
+
+def test_lead_brief_asks_to_size_the_team():
+    assert "size the team to the work" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", lead=1)
+
+
+def test_member_brief_leaves_sizing_to_the_lead():
+    assert "size the team to the work" not in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w", lead=1)

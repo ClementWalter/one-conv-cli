@@ -62,12 +62,13 @@ sequenceDiagram
     Relay->>Lead: push reply turn via bridge
 ```
 
-You can also spawn interactive peer agents in tmux (`live spawn`), attach your terminal to watch or approve prompts (`live attach`), follow teammates' new turns without waking them (`local feed`), or send a follow-up turn directly into a saved Claude Chat, Cowork, or Claude Code cloud session.
+You can also spawn interactive peer agents in tmux (`live spawn`), start a team of them that argues to consensus on one goal (`live swarm`), attach your terminal to watch or approve prompts (`live attach`), follow teammates' new turns without waking them (`local feed`), or send a follow-up turn directly into a saved Claude Chat, Cowork, or Claude Code cloud session.
 
 ```bash
 one-conv live ls
 one-conv live send @reviewer 'the migration is on branch m42' --yes
 one-conv live spawn codex --cwd ../review --mode auto --brief-file brief.md --yes
+one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent codex --mode auto --yes
 one-conv live attach @reviewer
 ```
 

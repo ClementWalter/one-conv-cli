@@ -36,9 +36,9 @@ from . import agy
 from .model import LiveSession, live_home
 
 SPAWNABLE = ("claude", "codex", "cursor", "omp", "agy")
-# The tools an agent needs to report, ask and follow its peers; the cloud account tools stay gated.
+# The tools an agent needs to report, ask, follow its peers and share notes; the cloud account tools stay gated.
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
-         "pack_conversations", "find_conversations")
+         "pack_conversations", "find_conversations", "board_topics", "board_read", "board_post", "board_search")
 
 # Per harness: text of a start-up prompt that blocks registration, and the keys that pick its safe choice.
 STARTUP_PROMPTS = {"codex": ("Continue without trusting", "3")}

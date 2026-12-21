@@ -478,17 +478,16 @@ def _post_remote(hub, target: str, text: str, sender: str, fyi: bool, reply: str
     return result
 
 
-def _submit_published(hub, message: dict) -> dict | None:
-    """hubclient.submit; a session that started here after the bridge's last publication is published first.
+def as_published(hub, sender: str, call):
+    """`call()`; when the relay refuses `sender` as unpublished and it runs here, publish this node's sessions and retry.
 
     The relay accepts a sender only once this node published it, and the bridge publishes on a
     timer, so a freshly started agent (one `live spawn` or `live teleport` started) would otherwise
-    be refused for its first message.
+    be refused for its first message or board post.
     """
     try:
-        return hubclient.submit(hub, message)
+        return call()
     except hubclient.HubRefused as error:
-        sender = message.get("from", "")
         if error.status != 403 or not any(s.address == sender for s in list_all(sender.partition(":")[0])):
             raise
         from .bridge import publish_sessions
@@ -496,7 +495,11 @@ def _submit_published(hub, message: dict) -> dict | None:
             publish_sessions(hub)
         except (hubclient.HubRefused, hubclient.HubUnavailable):
             raise error from None
-        return hubclient.submit(hub, message)
+        return call()
+
+
+def _submit_published(hub, message: dict) -> dict | None:
+    return as_published(hub, message.get("from", ""), lambda: hubclient.submit(hub, message))
 
 
 def _send_cloud(target: str, text: str, sender: LiveSession | None, origin: str, fyi: bool,

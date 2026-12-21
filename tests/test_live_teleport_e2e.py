@@ -3,9 +3,9 @@
 mac runs a stand-in omp session (a registry file naming a `sleep` process, and an omp transcript
 that ran `wacli send`, a CLI only mac has) working in a clone of a local bare repository with
 uncommitted work and a `.env`. box has another clone under its project root and opted in with
-`live serve --accept-teleport`. tmux on box is a stand-in that records the first prompt, registers
-a new omp session where it was started and, like the briefed agent, sends the brief's confirmation
-back to the origin with `live send`. Every path is under the test's own directory.
+`live serve --accept-teleport`. tmux on box is a stand-in that registers a new omp session where it
+was started, records the brief that reaches that session's inbox and, like the briefed agent, sends
+the brief's confirmation back to the origin with `live send`. Every path is under the test's own directory.
 """
 
 import json
@@ -34,7 +34,7 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAM
 
 FAKE_TMUX = '''#!{python}
 """Stands in for tmux: new-session registers an omp session in its folder that sends the brief's confirmation."""
-import json, os, re, subprocess, sys, uuid
+import json, os, re, subprocess, sys, time, uuid
 from pathlib import Path
 
 state = Path(os.environ["FAKE_TMUX_DIR"])
@@ -50,20 +50,32 @@ if args[0] == "has-session":
     sys.exit(0 if (state / target()).exists() else 1)
 if args[0] in ("capture-pane", "kill-session"):
     sys.exit(0)
+if args[0] == "confirm":
+    # Like omp's extension: take the brief from the session's inbox, then send its confirmation.
+    name, ident = args[1], args[2]
+    inbox = Path(os.environ["ONE_CONV_LIVE_DIR"]) / "inbox" / "omp" / ident
+    deadline = time.monotonic() + 120
+    while not sorted(inbox.glob("*.json")) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    brief = json.loads(sorted(inbox.glob("*.json"))[0].read_text())["text"]
+    (state / f"{{name}}.prompt").write_text(brief)
+    origin = re.search(r'to="([^"]+)"', brief)[1]
+    text = re.search(r"^teleported: now .*$", brief, re.M)[0].replace("<your address>", f"omp:{{ident}}")
+    subprocess.run([sys.executable, os.environ["ONE_CONV_CLI"], "live", "send", origin, text, "--from",
+                    f"omp:{{ident}}", "--no-reply", "--yes"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sys.exit(0)
 if args[0] != "new-session":
     sys.exit(1)
-name, cwd, brief = args[args.index("-s") + 1], args[args.index("-c") + 1], args[-1]
+name, cwd = args[args.index("-s") + 1], args[args.index("-c") + 1]
 ident = "teleported-" + uuid.uuid4().hex[:8]
 sleeper = subprocess.Popen(["sleep", "600"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 (state / name).write_text(str(sleeper.pid))
-(state / f"{{name}}.prompt").write_text(brief)
 registry = Path(os.environ["ONE_CONV_LIVE_DIR"]) / "omp"
 registry.mkdir(parents=True, exist_ok=True)
 (registry / f"{{ident}}.json").write_text(json.dumps({{"sessionId": ident, "pid": sleeper.pid, "cwd": cwd}}))
-origin = re.search(r'to="([^"]+)"', brief)[1]
-text = re.search(r"^teleported: now .*$", brief, re.M)[0].replace("<your address>", f"omp:{{ident}}")
-subprocess.Popen([sys.executable, os.environ["ONE_CONV_CLI"], "live", "send", origin, text, "--from", f"omp:{{ident}}",
-                  "--no-reply", "--yes"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# `live spawn` hands omp its brief through the inbox once the session registers.
+subprocess.Popen([sys.executable, __file__, "confirm", name, ident], start_new_session=True,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 '''
 
 

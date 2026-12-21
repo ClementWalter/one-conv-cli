@@ -31,6 +31,11 @@ not what your swarm says: you are accountable. The team is free to organize itse
 roles, and to hire new team members with one-conv. The team is done when it reaches consensus that the \
 task is done. Once the team is done, everyone stays idle but the lead, who reports to the task initiator.
 
+Then comes judgment. The initiator weighs the result, and the initiator is the almighty judge: severe but \
+fair, unmoved by excuses, blind to effort that delivered nothing. Dura lex, sed lex. Whatever is \
+half-done, untested or hidden will be found, and the blame falls on the whole team, forever. Do not \
+disappoint the judge.
+
 Now, here's the goal of the task: {goal}"""
 
 

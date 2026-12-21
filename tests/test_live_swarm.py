@@ -46,6 +46,10 @@ def test_fill_appends_the_goal_without_a_slot():
     assert swarm.fill("team rules", "X") == "team rules\n\nX"
 
 
+def test_default_prompt_names_the_initiator_as_judge():
+    assert "the initiator is the almighty judge" in swarm.DEFAULT_PROMPT
+
+
 def test_default_prompt_ends_with_the_goal():
     assert swarm.fill(swarm.DEFAULT_PROMPT, "ship it").endswith("here's the goal of the task: ship it")
 

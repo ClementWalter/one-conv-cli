@@ -133,6 +133,54 @@ def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Membe
     return f"{header}\n{fill(prompt, goal)}"
 
 
+# What a brief and a roster say, read back from a member's transcript; `brief` and `roster` write them.
+_BRIEF = re.compile(r"\s*Swarm (?P<id>[0-9a-f]{6}): you are member (?P<index>\d+) of \d+, "
+                    r"started together in (?P<cwd>[^\n]*)\.\n(?P<rest>.*)", re.DOTALL)
+_BRIEF_INITIATOR = re.compile(r"tool to `([^`\n]+)`, the task initiator")
+_ROSTER = re.compile(r"\s*Swarm (?P<id>[0-9a-f]{6}) roster, ")
+_LINE = re.compile(r"^  (?P<index>\d+)\. (?P<label>[^\n:]*?)(?:: (?P<address>\S+))?(?:  \(you\))?(?P<lead>  \(lead\))?$",
+                   re.MULTILINE)
+GOAL_LEAD_IN = DEFAULT_PROMPT.rpartition("\n")[2].partition(GOAL_SLOT)[0]
+
+
+@dataclass(frozen=True)
+class BriefFacts:
+    """What a member's brief says about its swarm."""
+
+    swarm_id: str
+    index: int
+    cwd: str
+    initiator: str
+    lead: int
+    labels: dict[int, str]
+    goal: str
+
+
+def read_brief(text: str) -> BriefFacts | None:
+    """The facts of a `brief`, or None for any other text."""
+    found = _BRIEF.match(text)
+    if not found:
+        return None
+    header, _, prompt = found["rest"].partition("\n\n")
+    lines = list(_LINE.finditer(header))
+    initiator = _BRIEF_INITIATOR.search(header)
+    # A custom prompt has no known lead-in to its goal: the whole prompt then stands for it.
+    goal = prompt.rpartition(GOAL_LEAD_IN)[2].strip()
+    return BriefFacts(found["id"], int(found["index"]), found["cwd"], initiator[1] if initiator else "",
+                      next((int(line["index"]) for line in lines if line["lead"]), 1),
+                      {int(line["index"]): line["label"] for line in lines}, goal)
+
+
+def read_roster(text: str) -> tuple[str, dict[int, str], int] | None:
+    """(swarm id, address of each member number, lead number) of a `roster`, or None for any other text."""
+    found = _ROSTER.match(text)
+    if not found:
+        return None
+    lines = [line for line in _LINE.finditer(text) if line["address"]]
+    return (found["id"], {int(line["index"]): line["address"] for line in lines},
+            next((int(line["index"]) for line in lines if line["lead"]), 1))
+
+
 def roster(swarm_id: str, rows: list[tuple[int, Member, str]], lead: int) -> str:
     """The message naming every registered member's address; `rows` are (index, member, address)."""
     lines = "\n".join(f"  {n}. {member.label}: {address}" + ("  (lead)" if n == lead else "")

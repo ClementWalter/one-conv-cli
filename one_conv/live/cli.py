@@ -39,8 +39,9 @@ def examples(*lines: str) -> str:
     return "\b\nExamples:\n" + "\n".join(f"  {line}" for line in lines)
 
 
-def build_live_group(launcher: list[str], transcript=None) -> click.Group:
-    """The `live` commands; `transcript(address)` reads a local session for `live teleport` (see one_conv_cli)."""
+def build_live_group(launcher: list[str], transcript=None, turns=lambda address: None) -> click.Group:
+    """The `live` commands. `transcript(address)` reads a local session for `live teleport`, `turns(address)`
+    a cursor or agy one for `live swarm-view` (see one_conv_cli)."""
     @click.group("live", context_settings=HELP,
                  epilog="\b\nTargets:\n  claude:<id> codex:<id> omp:<id> cursor:<id> agy:<id>  a session address (or id prefix)\n"
                         "  NODE/claude:<full id>                      a session on another machine (live join, live serve)\n"
@@ -1023,5 +1024,7 @@ def build_live_group(launcher: list[str], transcript=None) -> click.Group:
     add_node_commands(live)
     from .expose_cli import add_expose_command
     add_expose_command(live)
+    from .swarm_web_cli import add_swarm_view_command
+    add_swarm_view_command(live, turns)
 
     return live

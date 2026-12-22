@@ -1,0 +1,192 @@
+"""The local web page of `one-conv live swarm-view`: a read-only server on the loopback interface.
+
+A background thread rebuilds the views while a page is open and rests once the last one closes,
+so a request only ever serves the latest snapshot. The page shows private transcripts, so the
+server refuses any Host that is not the loopback address it listens on: a website that points
+its own name at 127.0.0.1 (DNS rebinding) gets nothing.
+"""
+
+import base64
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+
+from .. import board
+from . import names, router, spawn
+from .swarm_history import History
+from .swarm_view import TOPIC, World, build, newest_first, summary, swarm_ids
+
+logger = logging.getLogger(__name__)
+
+PAGE = Path(__file__).with_name("swarm_web.html")
+REFRESH_SECONDS = 3
+# Listing processes and asking the relay cost more than reading transcripts, and change less.
+SLOW_SECONDS = 6
+# A page polls every few seconds; past this silence nobody is looking.
+IDLE_SECONDS = 20
+NOTES = 500
+SCRIPT = re.compile(rb"<script>(.*?)</script>", re.DOTALL)
+FILE_ROUTE = re.compile(r"/files/(swarm-[0-9a-f]{6})/([0-9a-f]{32})")
+
+
+class Source:
+    """Reads the machine and the relay into a World, keeping what has not changed."""
+
+    def __init__(self, turns: Callable[[str], list | None]):
+        self.world = World(History(turns))
+        self.board_error = ""
+        self._slow_at = float("-inf")
+        self._read_posts: dict[str, tuple] = {}
+
+    def refresh(self) -> World:
+        self.world.history.index()
+        self.world.registry = spawn.load_registry()
+        self.world.names = {address: name for name, address in names.names().items()}
+        if time.monotonic() - self._slow_at >= SLOW_SECONDS:
+            # Each waits on a subprocess or the relay, so they wait together.
+            with ThreadPoolExecutor() as pool:
+                live, remote = pool.submit(router.list_all), pool.submit(router.remote_sessions)
+                relay = [pool.submit(self._refresh_board), pool.submit(self._refresh_notes)]
+            self.world.live = {session.address: session for session in live.result()}
+            self.world.remote = {row["address"]: row for row in remote.result()}
+            for call in relay:
+                call.result()
+            self.world.node = router.node_name() or ""
+            self._slow_at = time.monotonic()
+        return self.world
+
+    def _refresh_board(self) -> None:
+        """The swarms' topics and posts; a relay that does not answer leaves the last copy in place."""
+        try:
+            rows = {row["topic"]: row for row in board.topics(board.USER) if TOPIC.fullmatch(row["topic"])}
+            versions = {topic: (row["posts"], row["last"], row["last_post"]) for topic, row in rows.items()}
+            changed = [topic for topic, version in versions.items() if self._read_posts.get(topic) != version]
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for topic, posts in zip(changed, pool.map(board.read_all, changed), strict=True):
+                    self.world.posts[topic], self._read_posts[topic] = posts, versions[topic]
+            self.world.topics, self.board_error = rows, ""
+        except board.BoardError as error:
+            self.board_error = str(error)
+
+    def _refresh_notes(self) -> None:
+        try:
+            self.world.notes = router.latest_notes(limit=NOTES)["messages"]
+        except router.LiveError as error:
+            logger.warning("cannot read the notes sent to user: %s", error)
+
+
+class Snapshots:
+    """The latest view of every swarm, rebuilt in the background while somebody looks."""
+
+    def __init__(self, source: Source):
+        self.source = source
+        self.views: dict[str, dict] = {}
+        self._ready = threading.Event()
+        self._wake = threading.Event()
+        self._seen = 0.0
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            self._wake.wait()
+            if time.monotonic() - self._seen > IDLE_SECONDS:
+                # What was built may be hours old by the next visit, which waits for a new one.
+                self._ready.clear()
+                self._wake.clear()
+                if time.monotonic() - self._seen <= IDLE_SECONDS:  # A visit landed between the check and the clear.
+                    self._wake.set()
+                continue
+            try:
+                self.rebuild()
+            except Exception:  # One bad read must not freeze the page on its last snapshot.
+                logger.exception("cannot rebuild the swarms; trying again")
+            self._ready.set()
+            time.sleep(REFRESH_SECONDS)
+
+    def rebuild(self) -> None:
+        world = self.source.refresh()
+        self.views = {swarm_id: build(swarm_id, world) for swarm_id in swarm_ids(world)}
+
+    def look(self) -> dict[str, dict]:
+        """The views, waiting for the first ones after a pause."""
+        self._seen = time.monotonic()
+        self._wake.set()
+        self._ready.wait(timeout=60)
+        return self.views
+
+
+def content_policy(page: bytes) -> str:
+    """Runs the page's own script and nothing else, so no text an agent wrote can."""
+    digest = base64.b64encode(hashlib.sha256(SCRIPT.search(page)[1]).digest()).decode()
+    return (f"default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; connect-src 'self'; "
+            "img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+
+
+def make_server(snapshots: Snapshots, port: int) -> ThreadingHTTPServer:
+    """The server, bound to 127.0.0.1:`port` (0 picks a free one) and not yet serving."""
+    page = PAGE.read_bytes()
+    policy = content_policy(page)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            listening = self.server.server_address[1]
+            if self.headers.get("Host") not in (f"127.0.0.1:{listening}", f"localhost:{listening}"):
+                self.answer(403, b"This page answers only on 127.0.0.1.", "text/plain")
+                return
+            path = urlsplit(self.path).path
+            if path == "/":
+                self.answer(200, page, "text/html; charset=utf-8")
+            elif path == "/api/swarms":
+                views = newest_first(snapshots.look().values())
+                self.json({"swarms": [summary(view) for view in views], "board_error": snapshots.source.board_error})
+            elif path.startswith("/api/swarms/"):
+                view = snapshots.look().get(unquote(path.removeprefix("/api/swarms/")))
+                self.json(view) if view else self.answer(404, b"No such swarm.", "text/plain")
+            elif found := FILE_ROUTE.fullmatch(path):
+                self.file(*found.groups())
+            else:
+                self.answer(404, b"Not found.", "text/plain")
+
+        def file(self, topic: str, file_id: str) -> None:
+            try:
+                meta, data = board.get_file(topic, file_id)
+            except board.BoardError as error:
+                self.answer(404, str(error).encode(), "text/plain; charset=utf-8")
+                return
+            # Always a download: a file an agent posted must not run as a page of this origin.
+            self.answer(200, data, "application/octet-stream",
+                        {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(meta['name'], safe='')}"})
+
+        def json(self, body: dict) -> None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
+            tag = f'"{hashlib.sha256(data).hexdigest()[:32]}"'
+            if self.headers.get("If-None-Match") == tag:
+                self.answer(304, b"", "application/json", {"ETag": tag})
+            else:
+                self.answer(200, data, "application/json; charset=utf-8", {"ETag": tag})
+
+        def answer(self, status: int, data: bytes, kind: str, headers: dict | None = None) -> None:
+            self.send_response(status)
+            for key, value in {"Content-Type": kind, "Content-Length": str(len(data)), "Cache-Control": "no-cache",
+                               "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                               "Content-Security-Policy": policy, **(headers or {})}.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format, *args):
+            logger.debug(format, *args)
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)

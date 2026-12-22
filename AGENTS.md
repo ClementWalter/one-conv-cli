@@ -342,7 +342,19 @@ one-conv live swarm --show-prompt
 
 Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` replaces it, with `{goal}` marking where the goal goes) headed by the swarm's facts: its id, the member list, the lead (`--lead N`, default 1), the board topic `swarm-<id>`, and where the lead reports. The prompt asks the team to argue, reach consensus before moving, and stay idle once done, except the lead, who reports to the session that ran `live swarm`, or to the `user` inbox when run from a terminal. It weighs speed as much as quality and makes staffing the lead's job: hire with `live spawn` whenever the work splits and the team is too small to move fast, and fire idle, redundant or silent members with `live stop`, replacing them rather than doing their work: the lead orchestrates and covers a gap only briefly. Any member may also hire teammates or start their own swarm.
 
-Members start one after another, tmux sessions `swarm-<id>-<n>-<tool>[-<model>]`. Once every member has registered, each receives the roster of addresses as a message. A member that fails to register is reported and skipped (exit code 1); if it was the lead, the first registered member leads. `live stop --swarm <id> --yes` stops every member.
+Members start one after another, tmux sessions `swarm-<id>-<n>-<tool>[-<model>]`. Once every member has registered, each receives the roster of addresses as a message. A member that fails to register is reported and skipped (exit code 1); if it was the lead, the first registered member leads. `live stop --swarm <id> --yes` stops every member, hired ones included: an agent that a member starts with `live spawn` joins the member's swarm, and `live spawn --swarm ID` hires into a swarm from outside.
+
+A swarm needs no supervision. `live swarm` starts a watcher in tmux session `watch-<id>`, which looks at every member's screen once a minute and ends with the swarm:
+
+| It sees | It does |
+| --- | --- |
+| A prompt unanswered for 2 checks (15 while a terminal is attached) | Refuses it with Escape, which approves nothing, and tells the lead to reassign the work |
+| A member that ended, or that ignores Escape | Tells the lead to clear and replace it |
+| A lead quiet for 15 minutes while others moved | Wakes it with the list of quiet members |
+| A lead that ended or ignores the wake-up | Makes the first working member the lead and tells the team |
+| No working member left | Tells the initiator, the only message it ever gets from the watcher |
+
+With `--mode ask`, prompts are yours to answer, so the watcher leaves them open.
 
 ### Watching a swarm
 

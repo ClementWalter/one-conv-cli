@@ -344,6 +344,25 @@ Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` r
 
 Members start one after another, tmux sessions `swarm-<id>-<n>-<tool>[-<model>]`. Once every member has registered, each receives the roster of addresses as a message. A member that fails to register is reported and skipped (exit code 1); if it was the lead, the first registered member leads. `live stop --swarm <id> --yes` stops every member.
 
+### Watching a swarm
+
+```bash
+one-conv live swarm-view             # opens http://127.0.0.1:8791/
+one-conv live swarm-view 3f9a1c      # opens on one swarm
+one-conv live swarm-view --no-open --port 9000
+```
+
+`live swarm-view` serves a read-only web page until Ctrl-C and follows running swarms every few seconds. It lists every swarm with a `swarm-<id>` board topic or a member tracked by `live stop`, stopped ones included, and shows four views of each:
+
+- **Org chart.** Initiator, lead, members and hires, each with its status, model, and post and message counts. Selecting someone shows their exchanges with everybody else, their brief, and the `live attach` command.
+- **Board.** The swarm's topic, filtered by tag, author or text, with its files.
+- **Direct messages.** One conversation per pair of agents, notes to `user` and `--fyi` messages included.
+- **Timeline.** Every arrival, post and message in order, one line each.
+
+A status of `waiting on a prompt` means the agent is stopped until somebody answers in its terminal.
+
+Nothing records a swarm as such, so the page reads it back from the members' transcripts: their briefs say who started them, the roster and every address they mention lead to the rest of the team, and each received message sits in its receiver's transcript. Messages received on another machine are therefore missing; run the command there to see them. `--fyi` messages disappear after 7 days. The server binds to 127.0.0.1 and refuses any other `Host`, because the page shows private transcripts.
+
 ### Attaching to an agent
 
 ```bash

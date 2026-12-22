@@ -4385,11 +4385,27 @@ def _teleport_transcript(address: str) -> dict:
             "seed": seed, "summary": " ".join(task.split())[:200]}
 
 
+def _swarm_turns(address: str) -> list[Turn] | None:
+    """A cursor or agy session's turns for `live swarm-view`, found by id without listing every project."""
+    from one_conv.live.model import is_session_id
+    harness, _, session = address.partition(":")
+    if not is_session_id(session):
+        return None
+    if harness == "agy":
+        path = _agy_transcript(AGY_BRAIN_DIR / session)
+        return list(_agy_iter_turns(path)) if path else None
+    if harness != "cursor":
+        return None
+    store = next(CURSOR_CLI_CHATS_DIR.glob(f"*/{session}/store.db"), None)
+    return (_cursor_cli_iter_turns(store) if store else _cursor_iter_turns(session)) or None
+
+
 # Hooks and extensions call back into this checkout through uv, whose script environment
 # survives dependency changes; the running interpreter's cached environment may not.
 _UV = shutil.which("uv")
 _live_group = build_live_group([_UV, "run", "--quiet", "--script", str(Path(__file__).resolve())] if _UV
-                               else [sys.executable, "-O", str(Path(__file__).resolve())], _teleport_transcript)
+                               else [sys.executable, "-O", str(Path(__file__).resolve())], _teleport_transcript,
+                               _swarm_turns)
 # Names agents guess for existing commands.
 _live_group.add_command(hidden_alias(_live_group.commands["ls"], "list"))
 _live_group.add_command(hidden_alias(cli.commands["local"].commands["thread"], "read", LOCAL_SOURCES))

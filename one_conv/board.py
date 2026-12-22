@@ -189,6 +189,16 @@ def read(topic: str, reader: str, tags=(), limit: int = 50, peek: bool = False, 
     return {**page, "reader": reader}
 
 
+def read_all(topic: str) -> list[dict]:
+    """Every live post on the topic, oldest first; moves no reader's position."""
+    posts: list[dict] = []
+    while True:
+        page = _page(topic, posts[-1]["seq"] if posts else 0, [], PAGE)["posts"]
+        posts += page
+        if len(page) < PAGE:
+            return posts
+
+
 def _digest(path: Path) -> str:
     sha = hashlib.sha256()
     with path.open("rb") as handle:

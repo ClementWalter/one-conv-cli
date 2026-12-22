@@ -101,6 +101,15 @@ def with_reply_path(brief: str, sender: LiveSession | None) -> str:
             f"questions with the one-conv `send_message` tool to `{sender.address}`.\n\n{brief}")
 
 
+_STARTED_BY = re.compile(r"\s*You were started by (\S+) with `one-conv live spawn`\.")
+
+
+def started_by(text: str) -> str:
+    """The address `with_reply_path` heads a brief with; empty for any other text."""
+    found = _STARTED_BY.match(text)
+    return found[1] if found else ""
+
+
 def send_inbox_brief(command: Launch, session: LiveSession, deliver: Callable[[LiveSession, str], str]) -> None:
     """Hands a registered agent the brief its launch held back for its inbox."""
     if command.inbox_brief:

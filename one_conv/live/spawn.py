@@ -187,6 +187,24 @@ def start(name: str, cwd: str, command: Launch) -> None:
         raise RuntimeError(f"tmux could not start {shlex.join(command.argv[:1])}: {result.stderr.strip()}")
 
 
+def start_detached(name: str, argv: list[str]) -> None:
+    """Run a helper that is not an agent in tmux session `name`, on this process's PATH and live folder."""
+    # A tmux session gets the tmux server's environment, not this process's.
+    env = [part for key in ("PATH", "ONE_CONV_LIVE_DIR") if key in os.environ for part in ("-e", f"{key}={os.environ[key]}")]
+    result = _tmux("new-session", "-d", "-s", name, *env, "--", *argv)
+    if result.returncode:
+        raise RuntimeError(f"tmux could not start {name}: {result.stderr.strip()}")
+
+
+def attached(name: str) -> bool:
+    """Whether a terminal shows tmux session `name` now."""
+    return _tmux("display-message", "-p", "-t", f"={name}:", "#{session_attached}").stdout.strip() not in ("", "0")
+
+
+def press(name: str, key: str) -> None:
+    _tmux("send-keys", "-t", f"={name}:", key)
+
+
 def screen(name: str, lines: int = 15) -> str:
     output = _tmux("capture-pane", "-p", "-t", f"={name}:").stdout
     return "\n".join([line for line in output.splitlines() if line.strip()][-lines:])
@@ -200,7 +218,7 @@ def prompt_answerer(name: str, harness: str) -> Callable[[], None]:
     def answer() -> None:
         nonlocal answered
         if prompt and not answered and prompt[0] in screen(name, lines=40):
-            _tmux("send-keys", "-t", f"={name}:", prompt[1])
+            press(name, prompt[1])
             answered = True
     return answer
 
@@ -235,6 +253,9 @@ class Spawned:
     started: float = 0.0
     # Session ids of the harness running before the start; None in rows from older spawners.
     before: list[str] | None = None
+    # The swarm it works for, started by it or hired into it; empty outside a swarm.
+    swarm: str = ""
+    lead: bool = False
 
 
 def registry_path() -> Path:

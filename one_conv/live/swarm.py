@@ -11,7 +11,7 @@ import secrets
 import shutil
 from dataclasses import dataclass
 
-from .spawn import SPAWNABLE
+from .spawn import SPAWNABLE, Spawned, load_registry, save_registry
 
 # The command each harness runs as; cursor's agent CLI is `agent`.
 HARNESS_CLI = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "omp", "agy": "agy"}
@@ -30,6 +30,15 @@ job, your tools, do what you want, you don't need to tell the others. The team w
 not what your swarm says: you are accountable. The team is free to organize itself, to give dedicated \
 roles, and to hire new team members with one-conv. The team is done when it reaches consensus that the \
 task is done. Once the team is done, everyone stays idle but the lead, who reports to the task initiator.
+
+Staffing stays inside the team. The initiator wants the goal reached, not the team's troubles: never tell it \
+that a member died, got stuck, hit a limit or was fired, never ask it to unblock one, and never leave work \
+waiting on a person. Unstick the member, or replace it and hand its work over. A prompt nobody in the team \
+may approve is refused, and the work takes another route. Hire only harnesses and models from your lineup, unless the \
+goal names others. The lead writes to the initiator for two things only: the finished result, or a \
+decision about the goal itself that only a person can take, while everything else moves on.
+
+A board post wakes nobody: whatever a teammate must act on also goes to it as a message.
 
 Speed counts as much as quality: a right result delivered late is judged as a slow team. The team size you \
 started with is a guess, not a constraint. The lead owns staffing: a strong lead hires as soon as the work \
@@ -78,9 +87,27 @@ def installed(which=shutil.which) -> list[Member]:
     return [Member(harness) for harness in SPAWNABLE if which(HARNESS_CLI[harness])]
 
 
-def members_of(swarm_id: str, registry: dict) -> list:
-    """The spawned rows (see spawn.Spawned) whose tmux session belongs to the swarm."""
-    return [row for name, row in registry.items() if name.startswith(f"swarm-{swarm_id}-")]
+def members_of(swarm_id: str, registry: dict[str, Spawned]) -> list[Spawned]:
+    """The members the swarm started with, and every agent hired into it since."""
+    return [row for name, row in registry.items() if row.swarm == swarm_id or name.startswith(f"swarm-{swarm_id}-")]
+
+
+def swarm_of(address: str, registry: dict[str, Spawned]) -> str:
+    """The swarm the agent at `address` works for; empty when it is in none."""
+    return next((row.swarm for row in registry.values() if address and row.address == address), "")
+
+
+def lead_of(rows: list[Spawned]) -> Spawned:
+    """The member recorded as lead, else the first one."""
+    return next((row for row in rows if row.lead), rows[0])
+
+
+def make_lead(swarm_id: str, tmux: str) -> None:
+    """Records the member in tmux session `tmux` as the swarm's only lead."""
+    registry = load_registry()
+    for row in members_of(swarm_id, registry):
+        row.lead = row.tmux == tmux
+    save_registry(registry)
 
 
 def new_id() -> str:
@@ -110,7 +137,7 @@ def report_target(initiator: str | None) -> str:
 
 
 def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Member], initiator: str | None,
-          cwd: str, lead: int = 1) -> str:
+          cwd: str, lead: int = 1, mode: str = "yolo") -> str:
     """Member `index`'s first prompt: the swarm's facts, then the filled prompt."""
     lineup = "\n".join(f"  {n}. {member.label}" + ("  (you)" if n == index else "")
                        + ("  (lead)" if n == lead else "") for n, member in enumerate(members, 1))
@@ -126,8 +153,10 @@ def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Membe
         f"Each member's address comes in a roster message once every member has started; until then, study "
         f"the task. Organize on the one-conv board topic `{topic(swarm_id)}`. You share one folder: agree "
         f"who edits what, or work in separate git worktrees.\n"
-        f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --brief ... --yes`; fire one with "
+        f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --mode {mode} --brief ... --yes`; fire one with "
         f"`one-conv live stop ADDRESS --yes`; start a swarm of your own with `one-conv live swarm GOAL --yes`.\n"
+        f"A watcher checks every member each minute: it tells the lead who ended or hangs, wakes a quiet lead, "
+        f"and names a new lead when the lead is lost. Act on its messages (from `swarm-watch`).\n"
         + (f"As lead, size the team to the work from the start: split it, hire for every parallel track, "
            f"fire whoever no longer pulls their weight, and replace a silent member rather than doing its work.\n" if index == lead else ""))
     return f"{header}\n{fill(prompt, goal)}"

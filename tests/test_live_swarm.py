@@ -5,7 +5,7 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import router, spawn, swarm
+from one_conv.live import router, spawn, swarm, swarm_watch
 from one_conv.live.cli import build_live_group
 from one_conv.live.model import LiveSession
 
@@ -95,8 +95,9 @@ def test_roster_lists_addresses():
 
 
 def test_members_of_selects_its_swarm():
-    registry = {"swarm-ab12-1-claude": "a", "swarm-ff00-1-claude": "b", "claude-w": "c"}
-    assert swarm.members_of("ab12", registry) == ["a"]
+    rows = [spawn.Spawned("swarm-ab12-1-claude", "claude", "/w"), spawn.Spawned("swarm-ff00-1-claude", "claude", "/w"),
+            spawn.Spawned("hired", "claude", "/w", swarm="ab12")]
+    assert swarm.members_of("ab12", {row.tmux: row for row in rows}) == [rows[0], rows[2]]
 
 
 @pytest.fixture
@@ -110,6 +111,7 @@ def run_swarm(monkeypatch, tmp_path):
                         lambda: [LiveSession("cursor", f"k{n}", str(tmp_path)) for n in range(len(starts))])
     monkeypatch.setattr(router, "send", lambda target, text, *a, **kw: sends.append((target, text)))
     monkeypatch.setattr(swarm, "new_id", lambda: "ab12")
+    monkeypatch.setattr(spawn, "start_detached", lambda name, argv: starts.append((name, argv)))
 
     def run(*extra):
         args = ["swarm", "build it", "--cwd", str(tmp_path), "--agent", "cursor:gpt-5", "--agent", "cursor", *extra]
@@ -129,7 +131,17 @@ def test_dry_run_shows_the_lead_brief(run_swarm):
 
 def test_swarm_starts_every_member(run_swarm):
     _, starts, _ = run_swarm("--yes")
-    assert [name for name, _ in starts] == ["swarm-ab12-1-cursor-gpt-5", "swarm-ab12-2-cursor"]
+    assert [name for name, _ in starts[:2]] == ["swarm-ab12-1-cursor-gpt-5", "swarm-ab12-2-cursor"]
+
+
+def test_swarm_starts_its_watcher(run_swarm):
+    _, starts, _ = run_swarm("--yes")
+    assert starts[2] == ("watch-ab12", [str(swarm_watch.LAUNCHER), "live", "swarm-watch", "ab12", "--mode", "yolo"])
+
+
+def test_swarm_records_its_lead(run_swarm):
+    run_swarm("--lead", "2", "--yes")
+    assert [row.lead for row in spawn.load_registry().values()] == [False, True]
 
 
 def test_swarm_members_run_without_prompts_by_default(run_swarm):
@@ -208,3 +220,11 @@ def test_default_prompt_keeps_the_lead_orchestrating():
 
 def test_lead_brief_replaces_a_silent_member():
     assert "replace a silent member" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", lead=1)
+
+
+def test_default_prompt_keeps_staffing_from_the_initiator():
+    assert "never tell it that a member died, got stuck" in swarm.DEFAULT_PROMPT
+
+
+def test_brief_hires_in_the_mode_of_the_swarm():
+    assert "--mode auto --brief" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", mode="auto")

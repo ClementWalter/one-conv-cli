@@ -1,0 +1,178 @@
+"""`one-conv live run`, `check` and `checks`: heavy commands in turn, and tested diffs to share."""
+
+import json
+import os
+import shlex
+import subprocess
+import time
+
+import click
+
+from . import check, router, slots
+from .snapshot import SnapshotError
+
+HELP = {"help_option_names": ["-h", "--help"]}
+LOG_LINES = 40
+
+
+def _by() -> str:
+    sender = router.whoami()
+    return sender.address if sender else "user"
+
+
+def _span(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m{seconds % 60:02}s"
+
+
+def _short(command: str) -> str:
+    """One line of a command that can be a whole script."""
+    line = " ".join(command.split())
+    return line if len(line) <= 100 else line[:99] + "…"
+
+
+def _describe(ticket: slots.Ticket) -> str:
+    state = "waiting" if ticket.lane is None else "running"
+    return f"{state} {_span(time.time() - (ticket.started or ticket.queued))}  {ticket.by}  {_short(ticket.label)}"
+
+
+def _announce(ahead: list[slots.Ticket]) -> None:
+    click.echo(f"queued: every slot is taken ({slots.slot_count()} on this machine). Ahead of you:", err=True)
+    for ticket in ahead:
+        click.echo(f"  {_describe(ticket)}", err=True)
+
+
+def _refuse_missing(argv: tuple[str, ...]) -> None:
+    if slots.missing(list(argv)):
+        raise click.UsageError(f"{argv[0]}: command not found.")
+
+
+def _verdict(result: check.Result) -> str:
+    return "passed" if result.passed else f"FAILED (exit {result.code})"
+
+
+def _show(change: check.Change, result: check.Result, repo: check.Repo) -> None:
+    if not result.passed and (output := check.tail(result.log, LOG_LINES)):
+        click.echo(output)
+    if result.reused:
+        click.echo(f"already passed for {result.by} {_span(time.time() - result.finished)} ago on these very files; "
+                   "--again tests anew")
+    click.echo(f"{_verdict(result)} in {_span(result.seconds)}: {result.command}")
+    click.echo(f"log: {result.log}")
+    if result.rewrote:
+        click.echo(f"the command rewrote {len(result.rewrote)} tracked file(s), not part of the change: "
+                   + ", ".join(result.rewrote[:10]))
+    if change.commit == change.base:
+        click.echo(f"change {change.id}: that commit, with nothing on top")
+    else:
+        click.echo(f"change {change.id} on {change.base[:12]}: {check.stat(repo, change)}")
+    # Three dots: also what the author committed but never pushed.
+    click.echo(f"  read it:   git diff HEAD...{change.id}")
+    click.echo(f"  combine:   one-conv live check --with {change.id} --with OTHER --onto BRANCH -- TEST")
+    click.echo(f"  land it:   git merge --squash {change.id}, then commit through your hooks")
+
+
+def add_check_commands(live: click.Group) -> None:
+    @live.command("run", context_settings=HELP,
+                  epilog="\b\nExamples:\n  one-conv live run -- cargo clippy --release --all-targets\n"
+                         "  one-conv live run -- git commit -m 'fix(api): reject empty names'\n"
+                         "  one-conv live run --alone -- cargo bench")
+    @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+    @click.option("--alone", is_flag=True, help="Wait until nothing else runs, then use every core: benchmarks, "
+                                                "tests that need most of the memory.")
+    def run_command(command, alone):
+        """Run a heavy command when it is its turn on this machine.
+
+        Every agent's builds, test suites and commit hooks queue here, first come first
+        served: one slot per 6 cores, or ONE_CONV_SLOTS. Each runs at low priority, with job
+        counts (cargo, nextest, rayon, pytest-xdist, Go, CMake) set to its share of the cores
+        unless you set them. Output and exit code are the command's own. A killed command
+        frees its slot. The wait counts against your shell tool's timeout, so run it in the
+        background when others are ahead.
+        """
+        _refuse_missing(command)
+        if os.environ.get(slots.INSIDE_ENV):
+            # The command around this one already holds a slot.
+            raise SystemExit(subprocess.run(command, check=False).returncode)
+        try:
+            with slots.hold(shlex.join(command), os.getcwd(), _by(), alone, _announce) as slot:
+                code = slot.run(list(command), os.getcwd(), dict(os.environ))
+        except slots.SlotError as error:
+            raise click.ClickException(str(error)) from None
+        raise SystemExit(code)
+
+    @live.command("check", context_settings=HELP,
+                  epilog="\b\nExamples:\n  one-conv live check -- cargo nextest run --release -p api\n"
+                         "  one-conv live check --with 3f9a1c2b4d5e --with 77ab01c2d3e4 --onto main -- make check\n"
+                         "  one-conv live check -m 'trim the adapter' -- sh -c 'make deps && forge test'")
+    @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+    @click.option("--with", "ids", multiple=True, metavar="CHANGE",
+                  help="Test this change (id, commit or branch) instead of your working tree; repeat to combine several.")
+    @click.option("--onto", metavar="REF", help="What the --with changes are merged onto. Default: HEAD.")
+    @click.option("-m", "--message", default="", help="One line that says what the change does.")
+    @click.option("--again", is_flag=True, help="Test even when these very files already passed this command.")
+    @click.option("--alone", is_flag=True, help="Wait until nothing else runs, then use every core.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    def check_command(command, ids, onto, message, again, alone, as_json):
+        """Test your diff in a shared checkout and get an id teammates can read, combine and land.
+
+        Takes your working tree as it is, uncommitted and new files included, without
+        touching it: no commit on your branch, no hook, no stash. The command runs in a
+        checkout this machine keeps warm, in turn with every other heavy command (see
+        `live run`), so nobody rebuilds in their own worktree. Files git ignores are not
+        part of a change: the command must install what it needs.
+
+        --with merges teammates' changes onto a ref without a checkout and tests the result
+        once; it names the files when they conflict. A command that passed on the same files
+        in the last 24 hours is answered from that result. Exits with the command's code.
+        """
+        if onto and not ids:
+            raise click.UsageError("--onto needs --with CHANGE.")
+        _refuse_missing(command)
+        if os.environ.get(slots.INSIDE_ENV):
+            raise click.UsageError("this already runs inside `live run` or `live check`; call the test directly.")
+        argv = list(command)
+        try:
+            repo = check.repo_at(os.getcwd())
+            check.prune()
+            change = check.combine(repo, onto or "HEAD", list(ids), message) if ids else check.from_working_tree(repo, message)
+            for row in change.skipped:
+                click.echo(f"left out {row['path']}: {row['reason']}", err=True)
+            result = None if again else check.passed_before(repo, change, argv)
+            if result is None:
+                by = _by()
+                with slots.hold(f"check {change.id}: {shlex.join(command)}", repo.root, by, alone, _announce) as slot:
+                    # A teammate ahead in the queue may have tested these very files.
+                    result = (None if again else check.passed_before(repo, change, argv)) or check.test(repo, change, argv, slot, by)
+        except (check.CheckError, slots.SlotError, SnapshotError) as error:
+            raise click.ClickException(str(error)) from None
+        except subprocess.TimeoutExpired as error:
+            raise click.ClickException(f"git did not finish within {error.timeout:.0f} s: {shlex.join(error.cmd[3:6])}") from None
+        if as_json:
+            click.echo(json.dumps({**vars(result), "change": change.id, "commit": change.commit, "base": change.base,
+                                   "passed": result.passed, "skipped": change.skipped}))
+        else:
+            _show(change, result, repo)
+        raise SystemExit(result.code)
+
+    @live.command("checks", context_settings=HELP,
+                  epilog="\b\nExamples:\n  one-conv live checks\n  one-conv live checks --limit 50 --json")
+    @click.option("--limit", default=10, show_default=True, type=click.IntRange(min=1), help="Finished checks to show.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    def checks_command(limit, as_json):
+        """Show the heavy commands running and waiting on this machine, and the latest checked changes."""
+        try:
+            queue = slots.tickets()
+        except slots.SlotError as error:
+            raise click.ClickException(str(error)) from None
+        done = check.recent(limit=limit)
+        if as_json:
+            click.echo(json.dumps({"slots": slots.slot_count(), "queue": [vars(ticket) for ticket in queue],
+                                   "checks": [{**vars(result), "change": result.commit[:12]} for result in done]}))
+            return
+        click.echo(f"{sum(ticket.lane is not None for ticket in queue)} of {slots.slot_count()} slots in use")
+        for ticket in queue:
+            click.echo(f"  {_describe(ticket)}")
+        for result in done:
+            click.echo(f"{time.strftime('%m-%d %H:%M', time.localtime(result.finished))}  {result.commit[:12]}  "
+                       f"{_verdict(result)} in {_span(result.seconds)}  {result.by}  {_short(result.command)}")

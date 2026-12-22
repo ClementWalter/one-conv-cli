@@ -105,6 +105,7 @@
     "live install",
     "live spawn",
     "live swarm",
+    "live checks",
     "live stop",
     "live teleport",
     "live box add",

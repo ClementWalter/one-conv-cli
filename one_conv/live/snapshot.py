@@ -15,6 +15,7 @@ import fnmatch
 import os
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -46,9 +47,16 @@ class Snapshot:
         return asdict(self)
 
 
-def _git(root: str, *args: str, env: dict | None = None, data: bytes | None = None) -> bytes:
+def environ() -> dict[str, str]:
+    """This process's environment for git on another checkout: a git hook exports its own repository and index."""
+    inherited = {key: value for key, value in os.environ.items()
+                 if key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR")}
+    return {**inherited, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+
+
+def git(root: str, *args: str, env: dict | None = None, data: bytes | None = None) -> bytes:
     result = subprocess.run(["git", "-C", root, *args], capture_output=True, input=data, timeout=300, check=False,
-                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **(env or {})})
+                            env={**environ(), **(env or {})})
     if result.returncode:
         raise SnapshotError(f"git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout
@@ -65,9 +73,14 @@ def secret_reason(path: str, size: int | None) -> str:
 
 
 def changed_paths(root: str) -> list[str]:
-    """Every path git status reports, untracked files listed one by one; ignored files are not."""
-    out = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
-    return [entry[3:].decode(errors="surrogateescape") for entry in out.split(b"\0") if len(entry) > 3]
+    """Every path git status reports, untracked files listed one by one; ignored files are not.
+
+    An untracked repository, such as a linked worktree kept inside the checkout, is another project's
+    work: git lists it as a folder, and it stays out.
+    """
+    out = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames")
+    return [entry[3:].decode(errors="surrogateescape") for entry in out.split(b"\0")
+            if len(entry) > 3 and not entry.endswith(b"/")]
 
 
 def plan(root: str) -> tuple[list[str], list[dict]]:
@@ -84,31 +97,41 @@ def plan(root: str) -> tuple[list[str], list[dict]]:
     return carried, skipped
 
 
+def write_tree(root: str, carried: list[str]) -> str:
+    """HEAD's tree with the checkout's version of `carried`, written through a temporary index."""
+    with tempfile.TemporaryDirectory(prefix="one-conv-snapshot-") as scratch:
+        index = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        git(root, "read-tree", "HEAD", env=index)
+        # Literal pathspecs from stdin: any file name works, and deleted paths are recorded as removed.
+        git(root, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
+            env={**index, "GIT_LITERAL_PATHSPECS": "1"},
+            data=b"\0".join(path.encode(errors="surrogateescape") for path in carried))
+        return git(root, "write-tree", env=index).decode().strip()
+
+
+def commit_tree(root: str, tree: str, parent: str, message: str, dates: dict | None = None,
+                parents: Iterable[str] = ()) -> str:
+    """A commit of `tree` that no branch points to and no hook sees."""
+    args = ["commit-tree", tree, *(part for commit in (parent, *parents) for part in ("-p", commit))]
+    try:
+        return git(root, *args, env=dates, data=message.encode()).decode().strip()
+    except SnapshotError:
+        return git(root, *args, env={**FALLBACK_IDENTITY, **(dates or {})}, data=message.encode()).decode().strip()
+
+
 def take(root: str, short: str, push=True) -> Snapshot:
     """Push the work only this checkout has to `teleport/<short>`; returns what was carried and left out.
 
     HEAD itself is pushed when nothing is uncommitted, so a commit the target cannot fetch still travels.
     """
-    head = _git(root, "rev-parse", "HEAD").decode().strip()
-    unpushed = int(_git(root, "rev-list", "--count", "HEAD", "--not", "--remotes").decode().strip() or 0)
+    head = git(root, "rev-parse", "HEAD").decode().strip()
+    unpushed = int(git(root, "rev-list", "--count", "HEAD", "--not", "--remotes").decode().strip() or 0)
     carried, skipped = plan(root)
     found = Snapshot(unpushed=unpushed, skipped=skipped, files=len(carried))
     commit = head
     if carried:
-        with tempfile.TemporaryDirectory(prefix="one-conv-teleport-") as scratch:
-            index = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
-            _git(root, "read-tree", "HEAD", env=index)
-            # Literal pathspecs from stdin: any file name works, and deleted paths are recorded as removed.
-            _git(root, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
-                 env={**index, "GIT_LITERAL_PATHSPECS": "1"}, data=b"\0".join(p.encode(errors="surrogateescape")
-                                                                            for p in carried))
-            tree = _git(root, "write-tree", env=index).decode().strip()
-        message = MESSAGE.format(short=short).encode()
-        try:
-            commit = _git(root, "commit-tree", tree, "-p", head, data=message).decode().strip()
-        except SnapshotError:
-            commit = _git(root, "commit-tree", tree, "-p", head, env=FALLBACK_IDENTITY, data=message).decode().strip()
+        commit = commit_tree(root, write_tree(root, carried), head, MESSAGE.format(short=short))
     found.commit, found.branch = commit, f"teleport/{short}"
     if push:
-        _git(root, "push", "--no-verify", "origin", f"{commit}:refs/heads/{found.branch}")
+        git(root, "push", "--no-verify", "origin", f"{commit}:refs/heads/{found.branch}")
     return found

@@ -356,6 +356,30 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 
 With `--mode ask`, prompts are yours to answer, so the watcher leaves them open.
 
+### Building and testing side by side
+
+Agents that each build in their own worktree fight for the same cores: every branch switch is a rebuild, every reviewer runs the author's tests again, and the machine crawls. Two commands replace that. Swarm briefs tell members to use them; any agent, and you, can too.
+
+```bash
+one-conv live run -- cargo clippy --release --all-targets      # run a heavy command when it is its turn
+one-conv live run -- git commit -m 'fix(api): reject empty names'
+one-conv live check -- cargo nextest run --release -p api      # test my diff, get an id to share
+one-conv live check --with 3f9a1c2b4d5e --with 77ab01c2d3e4 --onto main -- make check
+one-conv live checks                                           # who runs, who waits, latest results
+```
+
+**`live run`** is a machine-wide queue, first come first served, with one slot per 6 cores (`ONE_CONV_SLOTS` overrides). A command runs at low priority with `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, `RAYON_NUM_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `GOMAXPROCS`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` set to its share of the cores, unless you set them. `--alone` waits for an empty machine and gives every core. Output and exit code are the command's own. Killing the runner stops the command and frees the slot, even after `kill -9`. Waiting counts against a shell tool's timeout, so agents run it in the background. The queue only holds commands started through it.
+
+**`live check`** shares a tested diff instead of a branch to check out:
+
+1. It takes your working tree as it is, new and uncommitted files included, into a commit under `refs/one-conv/changes/`. Your files, index, branch and stash stay untouched, and no hook runs. Secret-like files and files over 10 MB stay out and are listed.
+2. It runs the command in the queue, in a checkout that belongs to the slot (`~/.cache/one-conv-cli/checkouts`, or `ONE_CONV_CHECKOUTS`). Tracked files are reset before each check. Ignored files stay, so build output is warm from one change to the next. Git-ignored dependencies are not part of a change: the command installs what it needs, as in `sh -c 'npm ci && npm test'`.
+3. It prints the result, the log path and the change id. Every worktree of the clone can read the id: `git diff HEAD...ID`.
+
+`--with ID` (repeatable) merges changes onto `--onto REF` (default `HEAD`) without a checkout, tests the result once, and names the files when they conflict. Custom merge drivers are not used, because they can resolve a real conflict in silence. A command that passed on the same files in the last 24 hours, with the same program and folder, is answered from that result; `--again` tests anew, which you want when the command depends on a network, such as a fork test. Failures always run again.
+
+Nothing lands by itself. Whoever integrates runs `git merge --squash ID` and commits, and the repository's hooks run there. Changes, results and logs are kept 14 days, unused checkouts 7 days. Changes are local to the clone and are never pushed. macOS and Linux only.
+
 ### Watching a swarm
 
 ```bash

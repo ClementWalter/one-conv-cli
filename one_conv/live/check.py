@@ -1,0 +1,276 @@
+"""Tested diffs that agents share by id, so nobody checks out, rebuilds or re-tests a teammate's branch.
+
+A change is a commit made from a working tree without touching it, kept under `refs/one-conv/changes/`
+in the repository's object store, which every worktree of the clone reads. No branch moves and no
+hook runs: the change is a proposal, and whoever lands it commits it through the hooks.
+
+A check runs one command on one tree. It runs in a slot of the machine-wide queue (`slots`), in a
+checkout that belongs to the slot, so build output stays warm from one agent's change to the next.
+The result is recorded by tree and command, and a tree that already passed is not tested again.
+"""
+
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import slots, snapshot
+from .model import live_home
+from .snapshot import SnapshotError, git
+
+REFS = "refs/one-conv/changes/"
+# A pass older than this may rest on tools or network state that has changed since.
+REUSE_SECONDS = 24 * 3600
+KEEP_SECONDS = 14 * 24 * 3600
+# Checkouts hold build output, often gigabytes.
+KEEP_CHECKOUT_SECONDS = 7 * 24 * 3600
+
+
+class CheckError(Exception):
+    """The change could not be made, combined or tested."""
+
+
+@dataclass
+class Change:
+    commit: str
+    tree: str
+    base: str
+    skipped: list[dict] = field(default_factory=list)
+
+    @property
+    def id(self) -> str:
+        return self.commit[:12]
+
+
+@dataclass
+class Result:
+    """What one command said about one tree."""
+
+    commit: str
+    tree: str
+    command: str
+    subdir: str
+    code: int
+    seconds: float
+    finished: float
+    by: str
+    log: str
+    # Tracked files the command rewrote in its checkout, such as a formatter or a generator does.
+    rewrote: list[str] = field(default_factory=list)
+    reused: bool = False
+
+    @property
+    def passed(self) -> bool:
+        return self.code == 0
+
+
+@dataclass(frozen=True)
+class Repo:
+    root: str
+    key: str
+    # The object store every worktree of the clone shares.
+    common: str
+    # The caller's folder inside the checkout, where its command runs.
+    subdir: str
+
+
+def repo_at(cwd: str) -> Repo:
+    try:
+        root = git(cwd, "rev-parse", "--show-toplevel").decode().strip()
+        common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
+    except SnapshotError:
+        raise CheckError(f"{cwd} is not in a git repository.") from None
+    name = Path(common).parent.name if Path(common).name == ".git" else Path(common).name
+    subdir = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root))
+    return Repo(root, f"{name}-{hashlib.sha256(common.encode()).hexdigest()[:8]}", common, "" if subdir == "." else subdir)
+
+
+def _line(root: str, *args: str) -> str:
+    return git(root, *args).decode().strip()
+
+
+def _commit_of(root: str, ref: str) -> str:
+    try:
+        return _line(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    except SnapshotError:
+        raise CheckError(f"no commit {ref!r} in this repository.") from None
+
+
+def _tree_of(root: str, commit: str) -> str:
+    return _line(root, "rev-parse", f"{commit}^{{tree}}")
+
+
+def _keep(repo: Repo, commit: str) -> None:
+    """A ref keeps the change from git's garbage collection until `prune` drops it."""
+    git(repo.common, "update-ref", REFS + commit[:12], commit)
+    with _db() as db:
+        db.execute("INSERT OR REPLACE INTO changes VALUES (?, ?, ?)", (commit, repo.common, time.time()))
+
+
+def _commit(root: str, tree: str, base: str, message: str) -> str:
+    # The base's date makes one tree on one base the same id for everybody.
+    stamp = _line(root, "show", "-s", "--format=%cI", base)
+    return snapshot.commit_tree(root, tree, base, message, {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
+
+
+def from_working_tree(repo: Repo, message: str = "") -> Change:
+    """The checkout as it is now, uncommitted and untracked files included; HEAD itself when it is clean."""
+    head = _commit_of(repo.root, "HEAD")
+    carried, skipped = snapshot.plan(repo.root)
+    tree = snapshot.write_tree(repo.root, carried) if carried else _tree_of(repo.root, head)
+    if tree == _tree_of(repo.root, head):
+        commit = head
+    else:
+        commit = _commit(repo.root, tree, head, message or f"change to {len(carried)} file(s)")
+    _keep(repo, commit)
+    return Change(commit, tree, head, skipped)
+
+
+def combine(repo: Repo, onto: str, ids: list[str], message: str = "") -> Change:
+    """Everything `ids` have that `onto` lacks, merged on top of `onto` without a checkout."""
+    base = tip = _commit_of(repo.root, onto)
+    for name in ids:
+        commit = _commit_of(repo.root, name)
+        # Git's own merge alone: a custom driver can resolve a real conflict in silence.
+        merged = subprocess.run(["git", "-C", repo.root, "-c", f"core.attributesFile={os.devnull}", "merge-tree",
+                                 "--write-tree", "--name-only", "--no-messages", tip, commit],
+                                capture_output=True, text=True, check=False, env=snapshot.environ())
+        lines = merged.stdout.splitlines()
+        if merged.returncode == 1:
+            raise CheckError(f"{name} conflicts with {onto}" + (" and the changes before it" if name != ids[0] else "")
+                             + f" in {', '.join(lines[1:])}.")
+        if merged.returncode:
+            raise CheckError(f"git could not merge {name}: {merged.stderr.strip()}")
+        # Both parents, so the next merge knows what this one already brought in.
+        tip = snapshot.commit_tree(repo.root, lines[0], tip, f"with {name}", parents=[commit])
+    tree = _tree_of(repo.root, tip)
+    commit = _commit(repo.root, tree, base, message or f"combine {', '.join(ids)}") if tree != _tree_of(repo.root, base) else base
+    _keep(repo, commit)
+    return Change(commit, tree, base)
+
+
+@contextmanager
+def _db() -> Iterator[sqlite3.Connection]:
+    folder = live_home()
+    folder.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(folder / "checks.sqlite3", timeout=30)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE IF NOT EXISTS changes (id TEXT PRIMARY KEY, store TEXT, created REAL)")
+        db.execute("CREATE TABLE IF NOT EXISTS checks (repo TEXT, tool TEXT, tree TEXT, command TEXT, subdir TEXT, code INTEGER, "
+                   "finished REAL, result TEXT)")
+        yield db
+
+
+def _result(row: sqlite3.Row) -> Result:
+    return Result(**json.loads(row["result"]))
+
+
+def _tool(argv: list[str]) -> str:
+    """The program the command runs, so another version on another PATH is another check."""
+    return os.path.realpath(shutil.which(argv[0]) or argv[0])
+
+
+def passed_before(repo: Repo, change: Change, argv: list[str]) -> Result | None:
+    """The latest pass of this very command on this very tree, while it is fresh."""
+    with _db() as db:
+        row = db.execute("SELECT result FROM checks WHERE repo = ? AND tool = ? AND tree = ? AND command = ? AND subdir = ? "
+                         "AND code = 0 AND finished > ? ORDER BY finished DESC LIMIT 1",
+                         (repo.key, _tool(argv), change.tree, shlex.join(argv), repo.subdir,
+                          time.time() - REUSE_SECONDS)).fetchone()
+    if row is None:
+        return None
+    found = _result(row)
+    found.reused = True
+    return found
+
+
+def recent(repo_key: str | None = None, limit: int = 20) -> list[Result]:
+    """Recorded checks, newest first."""
+    with _db() as db:
+        rows = db.execute("SELECT result FROM checks WHERE ? IS NULL OR repo = ? ORDER BY finished DESC LIMIT ?",
+                          (repo_key, repo_key, limit)).fetchall()
+    return [_result(row) for row in rows]
+
+
+def checkouts() -> Path:
+    return Path(os.environ.get("ONE_CONV_CHECKOUTS", str(Path.home() / ".cache/one-conv-cli/checkouts")))
+
+
+def prepare(repo: Repo, commit: str, lane: int) -> Path:
+    """Slot `lane`'s checkout at `commit`; ignored files, such as build output and dependencies, stay from last time."""
+    path = checkouts() / repo.key / f"slot-{lane}"
+    no_hooks = ("-c", f"core.hooksPath={os.devnull}")
+    if (path / ".git").exists():
+        # Leftovers of the last command would leak into this result.
+        git(str(path), "reset", "--hard", "--quiet")
+        git(str(path), "clean", "-ffdq")
+        git(str(path), *no_hooks, "checkout", "--quiet", "--detach", "--force", commit)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        git(repo.root, "worktree", "prune")
+        git(repo.root, *no_hooks, "worktree", "add", "--quiet", "--detach", "--force", str(path), commit)
+    if (path / ".gitmodules").exists():
+        git(str(path), *no_hooks, "submodule", "update", "--init", "--recursive", "--force", "--quiet")
+    os.utime(path)
+    return path
+
+
+def test(repo: Repo, change: Change, argv: list[str], slot: slots.Slot, by: str) -> Result:
+    """Runs `argv` on the change in the slot's checkout and records what it said."""
+    path = prepare(repo, change.commit, slot.lane)
+    folder = path / repo.subdir
+    if not folder.is_dir():
+        raise CheckError(f"the change has no folder {repo.subdir}.")
+    logs = live_home() / "checks"
+    logs.mkdir(parents=True, exist_ok=True)
+    handle, log = tempfile.mkstemp(prefix=f"{change.id}-", suffix=".log", dir=logs)
+    began = time.monotonic()
+    with os.fdopen(handle, "wb") as output:
+        code = slot.run(argv, str(folder), snapshot.environ(), output)
+    result = Result(change.commit, change.tree, shlex.join(argv), repo.subdir, code, time.monotonic() - began, time.time(),
+                    by, log, git(str(path), "diff", "--name-only").decode().splitlines())
+    with _db() as db:
+        db.execute("INSERT INTO checks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (repo.key, _tool(argv), result.tree, result.command, result.subdir, code, result.finished,
+                    json.dumps(vars(result))))
+    return result
+
+
+def prune(now: float | None = None) -> None:
+    """Forgets old changes, results and logs, and deletes checkouts nobody used lately."""
+    now = now or time.time()
+    with _db() as db:
+        for row in db.execute("SELECT id, store FROM changes WHERE created < ?", (now - KEEP_SECONDS,)).fetchall():
+            if Path(row["store"]).is_dir():
+                try:
+                    git(row["store"], "update-ref", "-d", REFS + row["id"][:12])
+                except SnapshotError:
+                    pass
+            db.execute("DELETE FROM changes WHERE id = ?", (row["id"],))
+        for row in db.execute("SELECT result FROM checks WHERE finished < ?", (now - KEEP_SECONDS,)).fetchall():
+            Path(_result(row).log).unlink(missing_ok=True)
+        db.execute("DELETE FROM checks WHERE finished < ?", (now - KEEP_SECONDS,))
+    for path in checkouts().glob("*/slot-*"):
+        if path.stat().st_mtime < now - KEEP_CHECKOUT_SECONDS:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def stat(repo: Repo, change: Change) -> str:
+    """`3 files changed, 20 insertions(+), 4 deletions(-)`."""
+    return _line(repo.root, "diff", "--shortstat", change.base, change.commit)
+
+
+def tail(path: str, lines: int) -> str:
+    try:
+        return "\n".join(Path(path).read_text(errors="replace").splitlines()[-lines:])
+    except OSError:
+        return ""

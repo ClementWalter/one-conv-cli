@@ -250,6 +250,48 @@ def test_publishing_lists_this_machines_sessions_on_the_hub(hub, box):
     assert "box/omp:worker-1" in box.directory
 
 
+@pytest.fixture
+def slow_listing(hub, delivered):
+    """A bridge whose first listing succeeded and whose next one hangs until the test ends."""
+    release, calls = threading.Event(), []
+
+    def list_all(harness=None):
+        calls.append(harness)
+        if len(calls) > 1:
+            release.wait(30)
+        return [SESSION]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(router, "list_all", list_all)
+        listing = bridge.Listing(seconds=0)
+        listing.start()
+        deadline = time.monotonic() + 10
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(.01)
+        client = hubclient.HubClient(hub.url, hub.box_token, "box")
+        yield bridge.Bridge(client, "box", bridge.Ingress(bridge.bridge_dir() / "ingress.db"), listing=listing)
+        listing.stop()
+        release.set()
+        listing.thread.join(timeout=10)
+
+
+def test_a_hanging_listing_does_not_stop_the_lease_from_being_renewed(slow_listing):
+    slow_listing.step(wait=0)
+    assert "box/omp:worker-1" in slow_listing.directory
+
+
+def test_a_listing_too_old_to_vouch_for_does_not_renew_the_lease(slow_listing, monkeypatch):
+    monkeypatch.setattr(bridge, "LISTING_MAX_AGE", -1)
+    slow_listing.step(wait=0)
+    assert slow_listing.directory == {}
+
+
+def test_a_listing_that_began_earlier_does_not_replace_a_newer_one(delivered):
+    listing = bridge.Listing()
+    listing.latest = (time.monotonic() + 60, ["newer"])
+    listing.refresh()
+    assert listing.latest[1] == ["newer"]
+
+
 def queued(text="queued while offline"):
     message = {"id": uuid.uuid4().hex, "to": "mac/claude:aaa", "from": "omp:worker-1", "text": text}
     hubclient.queue(message)

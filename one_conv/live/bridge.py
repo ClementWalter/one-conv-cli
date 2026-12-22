@@ -53,6 +53,9 @@ except ImportError:  # Windows: no flock, so a second bridge is not detected.
 logger = logging.getLogger(__name__)
 
 PUBLISH_SECONDS = 15.0
+# Listing sessions runs ps, lsof and per-tool RPCs: under a second on an idle machine, minutes on a
+# saturated one, past the relay's 60 s lease. A listing older than this no longer renews the lease.
+LISTING_MAX_AGE = 600.0
 # Harness histories a node syncs to its hub's archive, so any session can read them by live address.
 ARCHIVE_SOURCES = ("claude", "codex", "omp", "cursor", "cursor-cli", "agy")
 # Cursor IDE chats are rows of one multi-gigabyte database: checking each costs a third of a
@@ -298,12 +301,11 @@ def _deliver_guest(item: dict, session, queued: bool = False) -> tuple[str, str]
     return ("unconfirmed" if detail.startswith(UNKNOWN_RESULTS) else "accepted"), detail
 
 
-def publish_sessions(client: hubclient.HubClient) -> tuple[int, list[str]]:
-    """Replace this node's entries in the relay directory with the sessions running here; (count, notes).
+def session_rows() -> list[dict]:
+    """The sessions running here, as the relay directory's rows.
 
-    The bridge does this on a timer; `live send` does it too when the relay does not know a
-    session that just started here yet. A named Claude Code session that is not running is
-    published too, as not running, so its @name keeps reaching it through the relay.
+    A named Claude Code session that is not running is listed too, as not running, so its
+    @name keeps reaching it through the relay.
     """
     sessions = router.list_all()
     running = {s.address for s in sessions}
@@ -312,8 +314,17 @@ def publish_sessions(client: hubclient.HubClient) -> tuple[int, list[str]]:
         stopped = claude.stored_session(ident) if harness == "claude" else None
         if stopped is not None:
             sessions.append(stopped)
-    rows = [{"address": s.address, "name": names.name_for(s.address), "title": s.title, "cwd": s.cwd,
+    return [{"address": s.address, "name": names.name_for(s.address), "title": s.title, "cwd": s.cwd,
              "status": s.status, "product": s.product} for s in sessions]
+
+
+def publish_sessions(client: hubclient.HubClient, rows: list[dict] | None = None) -> tuple[int, list[str]]:
+    """Replace this node's entries in the relay directory with ROWS, by default a fresh listing; (count, notes).
+
+    The bridge does this on a timer; `live send` does it too when the relay does not know a
+    session that just started here yet.
+    """
+    rows = session_rows() if rows is None else rows
     try:
         return client.request("PUT", "/v1/sessions", {"sessions": rows})["published"], []
     except hubclient.HubRefused as error:
@@ -322,6 +333,44 @@ def publish_sessions(client: hubclient.HubClient) -> tuple[int, list[str]]:
         # A name taken on another node must not keep every session here unreachable.
         count = client.request("PUT", "/v1/sessions", {"sessions": [{**r, "name": None} for r in rows]})["published"]
         return count, [f"names not published: {error}"]
+
+
+class Listing:
+    """Lists this machine's sessions in a thread, so a slow listing never stalls deliveries or the lease."""
+
+    def __init__(self, seconds: float = PUBLISH_SECONDS):
+        self.seconds = seconds
+        self.latest: tuple[float, list[dict]] | None = None
+        self.lock, self.stopped = threading.Lock(), threading.Event()
+        self.thread = threading.Thread(target=self._run, name="session-listing", daemon=True)
+
+    def _run(self) -> None:
+        while not self.stopped.is_set():
+            try:
+                self.refresh()
+            except Exception as error:  # noqa: BLE001 - one failed listing must not end listing for good
+                logger.warning("cannot list this machine's sessions: %s", error)
+            self.stopped.wait(self.seconds)
+
+    def refresh(self) -> list[dict]:
+        """List the sessions now; a listing that began before the one held never replaces it."""
+        started = time.monotonic()
+        rows = session_rows()
+        with self.lock:
+            if self.latest is None or started >= self.latest[0]:
+                self.latest = (started, rows)
+        return rows
+
+    def rows(self) -> list[dict] | None:
+        """The last listing, or None before the first one and once it is too old to vouch for."""
+        latest = self.latest
+        return latest[1] if latest and time.monotonic() - latest[0] <= LISTING_MAX_AGE else None
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stopped.set()
 
 
 class Requests:
@@ -364,8 +413,10 @@ class Requests:
 
 class Bridge:
     def __init__(self, client: hubclient.HubClient, node: str, ingress: Ingress, stream: InboxStream | None = None,
-                 requests: Requests | None = None):
+                 requests: Requests | None = None, listing: Listing | None = None):
         self.client, self.node, self.ingress = client, node, ingress
+        # Without a listing thread, each publication lists the sessions itself.
+        self.listing = listing
         # Without a stream, deliveries come from long-polling /v1/inbox.
         self.stream = stream
         self.requests = requests or Requests(node)
@@ -373,9 +424,17 @@ class Bridge:
         self.published_at = 0.0
         self.notes: list[str] = []
 
-    def publish(self) -> int:
-        """Replace this node's entries in the relay directory, renewing its lease."""
-        count, self.notes = publish_sessions(self.client)
+    def renew(self) -> None:
+        """Publish the listing thread's last rows, renewing the lease; nothing while it has none to vouch for."""
+        rows = self.listing.rows() if self.listing else None
+        if rows is not None or self.listing is None:
+            self.publish(rows)
+
+    def publish(self, rows: list[dict] | None = None) -> int:
+        """Replace this node's entries in the relay directory with ROWS, by default a fresh listing."""
+        if rows is None and self.listing is not None:
+            rows = self.listing.refresh()
+        count, self.notes = publish_sessions(self.client, rows)
         self.directory = {row["address"]: row for row in self.client.request("GET", "/v1/sessions")["sessions"]}
         self.published_at = time.monotonic()
         return count
@@ -489,7 +548,7 @@ class Bridge:
     def step(self, wait: float | None = None) -> None:
         wait = POLL_SECONDS if wait is None else wait
         if time.monotonic() - self.published_at >= PUBLISH_SECONDS:
-            self.publish()
+            self.renew()
         self.drain_outbox()
         self.ack_finished_held()
         self.ack_finished_requests()
@@ -636,6 +695,8 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
     keeper = box.Keeper()
     holding = HeldDelivery()
     holding.start()
+    listing = Listing()
+    listing.start()
     _report(hub=hub, node=node, started=time.time(), last_error=None)
     try:
         while not (stop_requested or stopping()):
@@ -656,7 +717,7 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
                     logger.info("receiving deliveries over the relay's stream")
                 except StreamUnsupported as unsupported:
                     logger.info("%s; long-polling /v1/inbox", unsupported)
-                bridge = Bridge(client, node, ingress, stream)
+                bridge = Bridge(client, node, ingress, stream, listing=listing)
                 _report(url=url, connected=time.time(), last_error=None, transport="stream" if stream else "long-poll")
                 while not (stop_requested or stopping()):
                     if forward and not forward.alive():
@@ -691,6 +752,7 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
         return 0
     finally:
         holding.stop()
+        listing.stop()
         archive.stop()
         _report(stopped=time.time())
         lock.close()

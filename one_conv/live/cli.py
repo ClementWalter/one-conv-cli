@@ -1042,6 +1042,8 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
     add_node_commands(live)
     from .expose_cli import add_expose_command
     add_expose_command(live)
+    from .check_cli import add_check_commands
+    add_check_commands(live)
     from .swarm_web_cli import add_swarm_view_command
     add_swarm_view_command(live, turns)
 

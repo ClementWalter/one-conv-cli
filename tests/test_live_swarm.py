@@ -86,6 +86,14 @@ def test_brief_names_the_board_topic():
     assert "`swarm-ab12`" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w")
 
 
+def test_brief_queues_builds_machine_wide():
+    assert "`one-conv live run -- COMMAND`" in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w")
+
+
+def test_brief_shares_code_as_tested_diffs():
+    assert "`one-conv live check -- TEST`" in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w")
+
+
 def test_tmux_name_has_no_dots():
     assert swarm.tmux_name("ab12", 3, swarm.Member("codex", "astra-6.3")) == "swarm-ab12-3-codex-astra-6-3"
 

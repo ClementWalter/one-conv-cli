@@ -1,0 +1,16 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Stands in for Claude Code where no login exists: see one_conv/live/stub.py."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from one_conv.live import stub  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(stub.main(sys.argv[1:]))

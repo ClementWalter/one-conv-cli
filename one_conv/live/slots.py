@@ -1,10 +1,13 @@
 """A machine-wide queue for heavy commands, so agents that build at the same time do not starve each other.
 
-At most `slot_count()` commands run at once, first come first served, each on its share of the cores
-and at a lower priority than the user's own apps. A command waits as a ticket: a file in the queue
-folder that its process keeps locked. The kernel drops the lock with the process, so a killed agent
-never leaves a slot taken; whoever looks at the queue next removes the ticket and stops the command
-it left running.
+The oldest waiting command starts as soon as the machine has room: enough idle CPU, enough free
+memory, and a few seconds since the last start, so that command shows its real load first. How many
+run at once is never fixed, and the kernel shares the cores among them. One command always runs,
+however busy the rest of the machine is, so the queue keeps moving.
+
+A command waits as a ticket: a file in the queue folder that its process keeps locked. The kernel
+drops the lock with the process, so a killed agent never blocks the queue; whoever looks at it next
+removes the ticket and stops the command it left running.
 """
 
 import json
@@ -18,6 +21,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from . import machine
 from .model import live_home
 
 try:
@@ -25,17 +29,13 @@ try:
 except ImportError:  # Windows has no flock; the commands refuse to run there.
     fcntl = None
 
-CORES_PER_SLOT = 6
 POLL_SECONDS = 0.5
 # A command told to stop gets this long before it is killed.
 GRACE_SECONDS = 10.0
 NICENESS = 10
-SLOTS_ENV = "ONE_CONV_SLOTS"
-# Set for a command that already holds a slot: a nested `live run` would wait for itself.
+# Set for a command that already left the queue: a nested `live run` would wait for itself.
 INSIDE_ENV = "ONE_CONV_INSIDE_SLOT"
-# Tools that otherwise start one job per core, whatever else runs.
-JOB_ENVS = ("CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL",
-            "GOMAXPROCS", "PYTEST_XDIST_AUTO_NUM_WORKERS")
+MEASURING = "measuring the load"
 
 
 class SlotError(Exception):
@@ -44,39 +44,54 @@ class SlotError(Exception):
 
 @dataclass
 class Ticket:
-    """One command in the queue; `lane` numbers its slot once it runs and stays None while it waits."""
+    """One command in the queue; `started` stays 0 while it waits."""
 
     label: str
     cwd: str
     by: str
     queued: float
     alone: bool = False
-    lane: int | None = None
     started: float = 0.0
     child: int = 0
     child_born: str = ""
 
+    @property
+    def running(self) -> bool:
+        return self.started > 0
 
-def cores() -> int:
-    return os.cpu_count() or 1
+
+@dataclass(frozen=True)
+class Limits:
+    """What the machine must have free before one more command starts, and how long the last one gets to show its load."""
+
+    every: float
+    cpu: float
+    memory: float
 
 
-def slot_count() -> int:
-    """How many heavy commands may run at once."""
-    try:
-        return max(1, int(os.environ[SLOTS_ENV]))
-    except (KeyError, ValueError):
-        return max(1, cores() // CORES_PER_SLOT)
+def limits() -> Limits:
+    def setting(name: str, default: float) -> float:
+        try:
+            return max(0.0, float(os.environ[name]))
+        except (KeyError, ValueError):
+            return default
+    return Limits(setting("ONE_CONV_QUEUE_EVERY", 10), setting("ONE_CONV_QUEUE_MIN_CPU", 25),
+                  setting("ONE_CONV_QUEUE_MIN_MEMORY", 20))
+
+
+def shortage(idle: float | None, memory: float | None, need: Limits) -> str:
+    """What the machine lacks for one more command, or "" when it has room; an unknown reading never counts as room."""
+    if idle is None or memory is None:
+        return MEASURING
+    if idle < need.cpu:
+        return f"CPU {idle:.0f}% idle, needs {need.cpu:.0f}%"
+    if memory < need.memory:
+        return f"memory {memory:.0f}% free, needs {need.memory:.0f}%"
+    return ""
 
 
 def queue_dir() -> Path:
     return live_home() / "slots"
-
-
-def share(environ: dict, alone: bool = False) -> dict[str, str]:
-    """`environ` with every job count the caller left open set to one slot's share of the cores."""
-    jobs = str(cores() if alone else max(1, cores() // slot_count()))
-    return {**dict.fromkeys(JOB_ENVS, jobs), **environ, INSIDE_ENV: "1"}
 
 
 def _born(pid: int) -> str:
@@ -118,7 +133,9 @@ def _read(folder: Path) -> dict[Path, Ticket]:
     found = {}
     for path in sorted(folder.glob("*.ticket")):
         try:
-            ticket = Ticket(**json.loads(path.read_text()))
+            row = json.loads(path.read_text())
+            # Another version's process may have written it, with fields this one does not know.
+            ticket = Ticket(**{name: row[name] for name in Ticket.__dataclass_fields__ if name in row})
         except (ValueError, TypeError):
             ticket = None
         if not _abandoned(path):
@@ -138,27 +155,26 @@ def tickets() -> list[Ticket]:
         return list(_read(folder).values())
 
 
-def _free_lane(mine: Path, rows: dict[Path, Ticket], count: int) -> int | None:
-    """The slot `mine` may take now, or None while it has to wait."""
-    running = [row for row in rows.values() if row.lane is not None]
-    first = next(path for path, row in rows.items() if row.lane is None)
-    if first != mine or any(row.alone for row in running) or len(running) >= count:
-        return None
-    if rows[mine].alone and running:
-        return None
-    return min(set(range(count)) - {row.lane for row in running}, default=None)
+def blocker(mine: Path, rows: dict[Path, Ticket], now: float, need: Limits, lack: str) -> str:
+    """Why `mine` may not start now, or "" when it may; `lack` is what the machine is short of."""
+    if next(path for path, row in rows.items() if not row.running) != mine:
+        return "others are ahead"
+    running = [row for row in rows.values() if row.running]
+    if not running:
+        return ""
+    if rows[mine].alone or any(row.alone for row in running):
+        return "one of them needs the machine alone"
+    if now - max(row.started for row in running) < need.every:
+        return "the last command is still ramping up"
+    return lack
 
 
 class Slot:
-    """A slot this process holds."""
+    """This process's place among the running commands."""
 
     def __init__(self, path: Path, ticket: Ticket):
         self.path = path
         self.ticket = ticket
-
-    @property
-    def lane(self) -> int:
-        return self.ticket.lane or 0
 
     def save(self) -> None:
         # In place: the lock belongs to this very file.
@@ -167,7 +183,7 @@ class Slot:
             handle.truncate()
 
     def run(self, argv: list[str], cwd: str, environ: dict, output=None) -> int:
-        """Runs `argv` in this slot and returns its exit code; signals this process gets go to the command."""
+        """Runs `argv` and returns its exit code; signals this process gets go to the command."""
         child: subprocess.Popen | None = None
         received = 0
         stopped_at = 0.0
@@ -181,7 +197,7 @@ class Slot:
         previous = {number: signal.signal(number, forward) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
             # Its own process group, so stopping it also stops the compilers and tests it started.
-            child = subprocess.Popen(["nice", "-n", str(NICENESS), *argv], cwd=cwd, env=share(environ, self.ticket.alone),
+            child = subprocess.Popen(["nice", "-n", str(NICENESS), *argv], cwd=cwd, env={**environ, INSIDE_ENV: "1"},
                                      stdout=output, stderr=subprocess.STDOUT if output else None, start_new_session=True)
             if received:
                 _signal_group(child.pid, received)
@@ -207,8 +223,8 @@ class Slot:
 
 @contextmanager
 def hold(label: str, cwd: str, by: str, alone: bool = False,
-         waiting: Callable[[list[Ticket]], None] = lambda ahead: None) -> Iterator[Slot]:
-    """A slot, once it is this caller's turn; `waiting` hears once which commands are ahead."""
+         waiting: Callable[[list[Ticket], str], None] = lambda ahead, why: None) -> Iterator[Slot]:
+    """A slot, once the machine has room for this caller; `waiting` hears once which commands are ahead and why it waits."""
     ticket = Ticket(label, cwd, by, time.time(), alone)
     with _guard() as folder:
         # Zero-padded, so the names sort by age.
@@ -217,19 +233,21 @@ def hold(label: str, cwd: str, by: str, alone: bool = False,
         fcntl.flock(handle, fcntl.LOCK_EX)
         handle.write(json.dumps(asdict(ticket)))
         handle.flush()
-    slot, told = Slot(path, ticket), False
+    slot, told, meter, need = Slot(path, ticket), False, machine.Meter(), limits()
     try:
         while True:
+            lack = shortage(meter.idle(), machine.memory_free_percent(), need)
             with _guard() as folder:
                 rows = _read(folder)
-                lane = _free_lane(path, rows, slot_count())
-                if lane is not None:
-                    ticket.lane, ticket.started = lane, time.time()
+                why = blocker(path, rows, time.time(), need, lack)
+                if not why:
+                    ticket.started = time.time()
                     slot.save()
                     break
                 ahead = [row for other, row in rows.items() if other < path]
-            if not told:
-                waiting(ahead)
+            # Most commands start right after the first measure; only a real wait is worth a word.
+            if not told and why != MEASURING:
+                waiting(ahead, why)
                 told = True
             time.sleep(POLL_SECONDS)
         yield slot

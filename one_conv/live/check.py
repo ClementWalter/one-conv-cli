@@ -4,12 +4,13 @@ A change is a commit made from a working tree without touching it, kept under `r
 in the repository's object store, which every worktree of the clone reads. No branch moves and no
 hook runs: the change is a proposal, and whoever lands it commits it through the hooks.
 
-A check runs one command on one tree. It runs in a slot of the machine-wide queue (`slots`), in a
-checkout that belongs to the slot, so build output stays warm from one agent's change to the next.
+A check runs one command on one tree. It waits in the machine-wide queue (`slots`), then takes a
+checkout no other check uses, so build output stays warm from one agent's change to the next.
 The result is recorded by tree and command, and a tree that already passed is not tested again.
 """
 
 import hashlib
+import itertools
 import json
 import os
 import shlex
@@ -26,6 +27,11 @@ from pathlib import Path
 from . import slots, snapshot
 from .model import live_home
 from .snapshot import SnapshotError, git
+
+try:
+    import fcntl
+except ImportError:  # Windows has no flock; the queue refuses to run there first.
+    fcntl = None
 
 REFS = "refs/one-conv/changes/"
 # A pass older than this may rest on tools or network state that has changed since.
@@ -205,9 +211,24 @@ def checkouts() -> Path:
     return Path(os.environ.get("ONE_CONV_CHECKOUTS", str(Path.home() / ".cache/one-conv-cli/checkouts")))
 
 
-def prepare(repo: Repo, commit: str, lane: int) -> Path:
-    """Slot `lane`'s checkout at `commit`; ignored files, such as build output and dependencies, stay from last time."""
-    path = checkouts() / repo.key / f"slot-{lane}"
+@contextmanager
+def _claim(repo: Repo) -> Iterator[int]:
+    """The number of the first checkout no other check uses, for as long as the block runs; the kernel frees a killed one's."""
+    folder = checkouts() / repo.key
+    folder.mkdir(parents=True, exist_ok=True)
+    for number in itertools.count():
+        with (folder / f"tree-{number}.lock").open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            yield number
+            return
+
+
+def prepare(repo: Repo, commit: str, number: int) -> Path:
+    """Checkout `number` at `commit`; ignored files, such as build output and dependencies, stay from last time."""
+    path = checkouts() / repo.key / f"tree-{number}"
     _prepare(repo.root, path, commit, Path(repo.common))
     os.utime(path)
     return path
@@ -243,8 +264,12 @@ def _prepare(root: str, path: Path, commit: str, common: Path, module: str = "")
 
 
 def test(repo: Repo, change: Change, argv: list[str], slot: slots.Slot, by: str) -> Result:
-    """Runs `argv` on the change in the slot's checkout and records what it said."""
-    path = prepare(repo, change.commit, slot.lane)
+    """Runs `argv` on the change in a warm checkout and records what it said."""
+    with _claim(repo) as number:
+        return _test(repo, change, argv, slot, by, prepare(repo, change.commit, number))
+
+
+def _test(repo: Repo, change: Change, argv: list[str], slot: slots.Slot, by: str, path: Path) -> Result:
     folder = path / repo.subdir
     if not folder.is_dir():
         raise CheckError(f"the change has no folder {repo.subdir}.")
@@ -277,8 +302,8 @@ def prune(now: float | None = None) -> None:
         for row in db.execute("SELECT result FROM checks WHERE finished < ?", (now - KEEP_SECONDS,)).fetchall():
             Path(_result(row).log).unlink(missing_ok=True)
         db.execute("DELETE FROM checks WHERE finished < ?", (now - KEEP_SECONDS,))
-    for path in checkouts().glob("*/slot-*"):
-        if path.stat().st_mtime < now - KEEP_CHECKOUT_SECONDS:
+    for path in checkouts().glob("*/*"):
+        if path.is_dir() and path.stat().st_mtime < now - KEEP_CHECKOUT_SECONDS:
             shutil.rmtree(path, ignore_errors=True)
 
 

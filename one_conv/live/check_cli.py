@@ -8,11 +8,12 @@ import time
 
 import click
 
-from . import check, router, slots
+from . import check, machine, router, slots
 from .snapshot import SnapshotError
 
 HELP = {"help_option_names": ["-h", "--help"]}
 LOG_LINES = 40
+LOAD_SECONDS = 1.0
 
 
 def _by() -> str:
@@ -32,14 +33,22 @@ def _short(command: str) -> str:
 
 
 def _describe(ticket: slots.Ticket) -> str:
-    state = "waiting" if ticket.lane is None else "running"
+    state = "running" if ticket.running else "waiting"
     return f"{state} {_span(time.time() - (ticket.started or ticket.queued))}  {ticket.by}  {_short(ticket.label)}"
 
 
-def _announce(ahead: list[slots.Ticket]) -> None:
-    click.echo(f"queued: every slot is taken ({slots.slot_count()} on this machine). Ahead of you:", err=True)
+def _announce(ahead: list[slots.Ticket], why: str) -> None:
+    click.echo(f"queued: {why}. Before you:", err=True)
     for ticket in ahead:
         click.echo(f"  {_describe(ticket)}", err=True)
+
+
+def _load() -> tuple[float | None, float | None]:
+    """Idle CPU over the next second and free memory, in percent."""
+    before = machine.cpu_ticks()
+    time.sleep(LOAD_SECONDS)
+    after = machine.cpu_ticks()
+    return machine.idle_percent(before, after) if before and after else None, machine.memory_free_percent()
 
 
 def _refuse_missing(argv: tuple[str, ...]) -> None:
@@ -78,21 +87,24 @@ def add_check_commands(live: click.Group) -> None:
                          "  one-conv live run -- git commit -m 'fix(api): reject empty names'\n"
                          "  one-conv live run --alone -- cargo bench")
     @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
-    @click.option("--alone", is_flag=True, help="Wait until nothing else runs, then use every core: benchmarks, "
+    @click.option("--alone", is_flag=True, help="Wait until no queued command runs, and hold the others back: benchmarks, "
                                                 "tests that need most of the memory.")
     def run_command(command, alone):
-        """Run a heavy command when it is its turn on this machine.
+        """Hand a command to this machine's shared queue, which starts it when there is room.
 
-        Every agent's builds, test suites and commit hooks queue here, first come first
-        served: one slot per 6 cores, or ONE_CONV_SLOTS. Each runs at low priority, with job
-        counts (cargo, nextest, rayon, pytest-xdist, Go, CMake) set to its share of the cores
-        unless you set them. Output and exit code are the command's own. A killed command
-        frees its slot. The wait counts against your shell tool's timeout, so run it in the
-        background when others are ahead.
+        You choose: run a command directly when it is light or you need it now, and queue
+        what is heavy or can wait. The oldest waiting command starts once the machine has
+        25% idle CPU and 20% free memory, 10 seconds after the last start, so that one shows
+        its load first. As many run at once as fit, at low priority, and the system shares
+        the cores. At least one always runs. Change the limits with ONE_CONV_QUEUE_MIN_CPU,
+        ONE_CONV_QUEUE_MIN_MEMORY and ONE_CONV_QUEUE_EVERY.
+
+        Output and exit code are the command's own. Killing this process stops the command.
+        The wait counts against your shell tool's timeout, so run it in the background.
         """
         _refuse_missing(command)
         if os.environ.get(slots.INSIDE_ENV):
-            # The command around this one already holds a slot.
+            # The command around this one already left the queue.
             raise SystemExit(subprocess.run(command, check=False).returncode)
         try:
             with slots.hold(shlex.join(command), os.getcwd(), _by(), alone, _announce) as slot:
@@ -111,14 +123,14 @@ def add_check_commands(live: click.Group) -> None:
     @click.option("--onto", metavar="REF", help="What the --with changes are merged onto. Default: HEAD.")
     @click.option("-m", "--message", default="", help="One line that says what the change does.")
     @click.option("--again", is_flag=True, help="Test even when these very files already passed this command.")
-    @click.option("--alone", is_flag=True, help="Wait until nothing else runs, then use every core.")
+    @click.option("--alone", is_flag=True, help="Wait until no queued command runs, and hold the others back.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     def check_command(command, ids, onto, message, again, alone, as_json):
         """Test your diff in a shared checkout and get an id teammates can read, combine and land.
 
         Takes your working tree as it is, uncommitted and new files included, without
         touching it: no commit on your branch, no hook, no stash. The command runs in a
-        checkout this machine keeps warm, in turn with every other heavy command (see
+        checkout this machine keeps warm, once the shared queue has room for it (see
         `live run`), so nobody rebuilds in their own worktree. Files git ignores are not
         part of a change: the command must install what it needs.
 
@@ -165,12 +177,17 @@ def add_check_commands(live: click.Group) -> None:
             queue = slots.tickets()
         except slots.SlotError as error:
             raise click.ClickException(str(error)) from None
-        done = check.recent(limit=limit)
+        done, need = check.recent(limit=limit), slots.limits()
+        idle, memory = _load()
         if as_json:
-            click.echo(json.dumps({"slots": slots.slot_count(), "queue": [vars(ticket) for ticket in queue],
+            click.echo(json.dumps({"cpu_idle": idle, "memory_free": memory, "limits": vars(need),
+                                   "queue": [{**vars(ticket), "running": ticket.running} for ticket in queue],
                                    "checks": [{**vars(result), "change": result.commit[:12]} for result in done]}))
             return
-        click.echo(f"{sum(ticket.lane is not None for ticket in queue)} of {slots.slot_count()} slots in use")
+        busy = sum(ticket.running for ticket in queue)
+        lack = slots.shortage(idle, memory, need)
+        click.echo(f"{busy} running, {len(queue) - busy} waiting; "
+                   + (f"no room for more: {lack}" if lack else f"room for more: CPU {idle:.0f}% idle, memory {memory:.0f}% free"))
         for ticket in queue:
             click.echo(f"  {_describe(ticket)}")
         for result in done:

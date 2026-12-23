@@ -13,12 +13,16 @@ ACCEPT_KEY = "accept_boxes"
 BROKER = {"box-probe", "box-list", "box-create", "box-status", "box-start", "box-stop", "box-delete",
           "box-repair", "box-upgrade"}
 AGENT = {"agent-start", "agent-stop", "agent-screen", "agent-press", "agents"}
-CODE = {"code-has", "code-put", "code-finish", "code-cancel"}
+CODE = {"code-has", "code-put", "code-finish", "code-cancel", "code-fetch"}
 KINDS = BROKER | AGENT | CODE | {"box-check"}
 
 
 class Unreachable(RuntimeError):
     """No definitive answer. A session on the other machine may still be running."""
+
+
+class Gone(Unreachable):
+    """The relay confirms this node no longer has a token."""
 
 
 class Refused(RuntimeError):
@@ -50,12 +54,21 @@ def call(node: str, kind: str, timeout: float = 60, **fields) -> dict:
         raise Refused(f"invalid node or request kind: {node!r}, {kind!r}")
     hub = _relay()
     request = {**fields, "kind": kind, "ttl": min(timeout, provision.REQUEST_TTL)}
+    if hub.node == node:
+        from . import bridge
+        return _dispatch(request, f"{node}/unknown", node, bridge.settings())
     try:
         ident = teleport.post_request(hub, node, "unknown", request)
         outcome, result = teleport.wait_answer(hub, node, ident, timeout)
-    except teleport.NoAnswer as error:
-        raise Unreachable(str(error)) from None
     except (teleport.TeleportError, hubclient.HubRefused) as error:
+        try:
+            missing = all(row["node"] != node for row in nodes.listed(hub))
+        except (hubclient.HubUnavailable, hubclient.HubRefused):
+            raise Unreachable(str(error)) from None
+        if missing:
+            raise Gone(f"{node} is no longer on the relay") from None
+        if isinstance(error, teleport.NoAnswer):
+            raise Unreachable(str(error)) from None
         raise Refused(str(error)) from None
     if outcome == "unconfirmed":
         raise Unreachable(f"{node} could not confirm {kind}")
@@ -87,8 +100,16 @@ def broker(node: str = "") -> str:
     raise Refused(f"no online broker{target}: run `one-conv live serve --accept-boxes` on a machine logged into Coder")
 
 
+def send_checkout(node: str, cwd: str, name: str = "") -> str:
+    """A remote working tree at the caller's commit, including nested submodules."""
+    from . import code
+    if node == _relay().node:
+        return str(code._root(cwd))
+    return code.send(node, cwd, checkout=True, name=name)["dir"]
+
+
 def _dispatch(request: dict, sender: str, node: str, settings: dict) -> dict:
-    from . import box, box_create, spawn
+    from . import box, box_create
 
     kind = request["kind"]
     if kind == "box-probe":
@@ -96,15 +117,16 @@ def _dispatch(request: dict, sender: str, node: str, settings: dict) -> dict:
     if kind in BROKER:
         return box_create.handle_remote(request, sender)
     if kind in AGENT:
-        return spawn.handle_remote(request, sender)
+        from . import spawn_remote
+        return spawn_remote.handle(request, sender)
     if kind == "box-check":
         from . import box_check
         try:
             return box_check.on_box(request, node, settings)
         except box_check.CheckError as error:
             raise Refused(str(error)) from None
-    from . import transfer
-    return transfer.handle(request, sender)
+    from . import code
+    return code.handle(request, sender)
 
 
 def handle(item: dict, request: dict, node: str, settings: dict, now=time.time) -> tuple[str, dict]:

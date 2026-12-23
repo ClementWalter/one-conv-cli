@@ -119,13 +119,14 @@ class HubClient:
             raise HubUnavailable(f"hub at {self.url} is unreachable: {error}") from None
 
     def upload(self, media_type: str, data: bytes, path: str = "/v1/attachments", headers: dict | None = None,
-               timeout: float | None = None) -> dict:
+               timeout: float | None = None, *, authenticated: bool = True) -> dict:
         """Store raw bytes on the relay (an image by default, or a board file at `path`); returns the relay's JSON."""
         if self.listener_pid is not None and not tunnel.listening(self.listener_pid, urlsplit(self.url).port or 0):
             raise HubUnavailable("the bridge's ssh forward is not running")
+        # A public exposure must never receive this node's token.
+        authorization = {"Authorization": f"Bearer {self.token}"} if authenticated else {}
         request = urllib.request.Request(self.url + path, data=data, method="POST",
-                                         headers={"Authorization": f"Bearer {self.token}", "Content-Type": media_type,
-                                                  **(headers or {})})
+                                         headers={**authorization, "Content-Type": media_type, **(headers or {})})
         try:
             with self._opener.open(request, timeout=timeout or self.timeout) as response:
                 return json.loads(response.read() or b"{}")

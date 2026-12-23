@@ -894,6 +894,8 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
     add_box_commands(live)
     from .check_cli import add_check_commands
     add_check_commands(live)
+    from .code_cli import add_code_commands
+    add_code_commands(live)
     from .swarm_web_cli import add_swarm_view_command
     add_swarm_view_command(live, turns)
 

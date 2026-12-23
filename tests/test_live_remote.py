@@ -87,7 +87,7 @@ def test_a_stopped_bridge_cannot_prove_an_agent_ended(hub, monkeypatch):
 
 
 def test_a_lost_reply_is_not_a_refusal(monkeypatch):
-    monkeypatch.setattr(remote, "_relay", lambda: None)
+    monkeypatch.setattr(remote, "_relay", lambda: hubclient.HubClient("http://127.0.0.1", "", "source"))
     monkeypatch.setattr(teleport, "post_request", lambda *args: "delivery")
     monkeypatch.setattr(teleport, "wait_answer", lambda *args: ("unconfirmed", {}))
     with pytest.raises(remote.Unreachable):
@@ -98,3 +98,14 @@ def test_a_result_awaiting_ack_is_still_in_flight():
     requests = bridge.Requests("box", lambda delivery: ("accepted", {}))
     requests._work({"delivery": "done"})
     assert requests.is_running("done")
+
+
+def test_a_revoked_node_is_distinct_from_a_network_cut(hub, monkeypatch):
+    monkeypatch.setattr(remote, "_relay", lambda: hub.mac)
+    with pytest.raises(remote.Gone):
+        remote.call("revoked", "agent-screen")
+
+
+def test_self_requests_need_no_relay_opt_in(hub, monkeypatch):
+    monkeypatch.setattr(remote, "_relay", lambda: hub.mac)
+    assert remote.call("mac", "box-probe") == {"boxes": []}

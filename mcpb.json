@@ -106,6 +106,8 @@
     "live spawn",
     "live swarm",
     "live checks",
+    "live code send",
+    "live code fetch",
     "live stop",
     "live teleport",
     "live box add",

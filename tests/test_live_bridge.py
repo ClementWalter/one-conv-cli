@@ -1020,6 +1020,13 @@ def test_live_status_shows_a_message_held_on_the_receiving_machine(sending, sent
     assert live_status(sent_to_mac) == "held until mac/claude:aaa is idle\n"
 
 
+def test_live_status_shows_a_message_waiting_for_a_paused_agent_elsewhere(sending, sent_to_mac, monkeypatch):
+    delivery = sending.mac.request("GET", "/v1/inbox?wait=0")["messages"][0]["delivery"]
+    sending.mac.request("POST", "/v1/acks", {"delivery": delivery, "outcome": "held"})
+    monkeypatch.setattr(router, "remote_sessions", lambda: [{"address": "mac/claude:aaa", "status": "paused"}])
+    assert live_status(sent_to_mac) == "held until mac/claude:aaa is resumed\n"
+
+
 @pytest.fixture
 def busy(delivered, monkeypatch):
     """SESSION mid-turn; set `state["status"] = "idle"` to end its turn."""

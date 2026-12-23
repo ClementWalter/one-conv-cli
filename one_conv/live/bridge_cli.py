@@ -29,7 +29,10 @@ def _status_lines(state: dict) -> list[str]:
     if state.get("last_error"):
         lines.append(f"  last error: {state['last_error']}")
     lines.append(f"  queued for the relay: {state['outbox']}")
-    lines.append(f"  starts at login: {'yes' if service.installed() else 'no (one-conv live serve --install --yes)'}")
+    if "ONE_CONV_LIVE_DIR" in os.environ:
+        lines.append("  starts at login: no (ONE_CONV_LIVE_DIR is set)")
+    else:
+        lines.append(f"  starts at login: {'yes' if service.installed() else 'no (one-conv live serve --install --yes)'}")
     accepts = bridge.settings().get(provision.ACCEPT_KEY) is True
     lines.append(f"  accepts teleports: {'yes' if accepts else 'no (one-conv live serve --accept-teleport)'}")
     boxes = bridge.settings().get(remote.ACCEPT_KEY) is True
@@ -92,6 +95,9 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
         Worker, `scripts/live-hub.py token add NODE` for the self-hosted Python relay.
         """
         if install_it or uninstall_it:
+            if "ONE_CONV_LIVE_DIR" in os.environ:
+                raise click.UsageError("ONE_CONV_LIVE_DIR is set. Only the default live folder can change the login "
+                                       "service. Run `one-conv live serve` here instead.")
             if not yes:
                 click.echo(f"would {'install' if install_it else 'remove'} the login service {service.path()}"
                            + (" and stop a bridge running outside it" if install_it and not service.installed()
@@ -198,14 +204,22 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
         Redeems the one-time code for this node's token, saves the relay, node and token like
         `live serve --token-stdin` (mode 600), applies the `live install` steps, installs the
         bridge as a login service (`live serve --install`) and starts it.
+
+        Pass - for INVITE to read one line from stdin and keep the code off the command line.
+        With ONE_CONV_LIVE_DIR set, save the connection only and run `live serve` separately.
         """
+        if invitation == "-":
+            invitation = sys.stdin.readline()
         try:
             hub, node, code = invite.parse_invite(invitation)
         except invite.InviteError as error:
             raise click.UsageError(str(error)) from None
         hub = _check_hub(hub)
         saved = bridge.settings()
-        missing = [step for step in installer.plan(launcher) if step.available() and not step.done()]
+        # Harness settings and the login service are shared by all live folders.
+        isolated = "ONE_CONV_LIVE_DIR" in os.environ
+        missing = [] if isolated else [step for step in installer.plan(launcher) if step.available() and not step.done()]
+        manual = "ONE_CONV_LIVE_DIR is set. Skipping installation. Run `one-conv live serve` in this environment."
         if not yes:
             click.echo("DRY-RUN (nothing changed). Re-run with --yes to join.")
             click.echo(f"  redeem   the one-time invite for node {node} at {hub}")
@@ -216,11 +230,12 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
                 click.echo("  accept   sessions teleported here from other nodes (live teleport)")
             for step in missing:
                 click.echo(f"  install  [{step.harness}] {step.summary}")
-            click.echo(f"  install  the login service {service.path()} and start the bridge")
+            click.echo(manual if isolated else f"  install  the login service {service.path()} and start the bridge")
             return
         try:
             # Checked first: the code is spent once redeemed.
-            service.require_supported()
+            if not isolated:
+                service.require_supported()
             with invite.reach(hub, hub_port) as url:
                 joined = invite.redeem(url, code)
         except (invite.InviteError, tunnel.TunnelError, RuntimeError, ValueError) as error:
@@ -228,6 +243,9 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
         bridge.save_settings(hub, joined["node"], hub_port, joined["token"],
                              **({provision.ACCEPT_KEY: True} if accept_teleport else {}))
         click.echo(f"  saved    node {joined['node']} via {hub} in {bridge.bridge_dir() / 'serve.json'}")
+        if isolated:
+            click.echo(manual)
+            return
         for step in missing:
             step.apply()
             click.echo(f"  applied  [{step.harness}] {step.summary}")

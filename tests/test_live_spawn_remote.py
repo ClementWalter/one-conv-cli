@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from one_conv.live import box_create, nodes, remote, router, spawn, spawn_remote
+from one_conv.live import box_create, nodes, remote, router, spawn, spawn_remote, swarm_control
 from one_conv.live.model import LiveSession
 
 
@@ -247,8 +247,8 @@ def test_stop_of_a_swarm_ends_its_members_here_only(members):
     assert sorted(members.killed) == ["claude-hired", "swarm-ab12cd-2-claude"]
 
 
-def test_stop_of_a_swarm_names_the_machines_it_hired_onto(members):
-    assert spawn_remote.handle({"kind": "agent-stop", "swarm": "ab12cd"}, "mac/user")["elsewhere"] == ["box-2"]
+def test_stop_of_a_swarm_names_the_machines_it_hired_onto_and_started_from(members):
+    assert spawn_remote.handle({"kind": "agent-stop", "swarm": "ab12cd"}, "mac/user")["elsewhere"] == ["box-2", "mac"]
 
 
 @pytest.mark.parametrize("kind", ["agent-screen", "agent-press"])
@@ -608,55 +608,56 @@ def test_stop_keeps_the_pointer_of_an_agent_that_may_still_run(pointers, error):
 
 
 def test_stop_swarm_asks_each_machine_once(pointers):
-    spawn_remote.stop_swarm("ab12cd", {"box-1", "box-2"})
+    swarm_control.act(swarm_control.STOP, "ab12cd")
     assert sorted(node for node, _, _ in pointers.asked) == ["box-1", "box-2"]
 
 
 def test_stop_swarm_follows_the_machines_a_member_hired_onto(pointers):
     pointers.answers[("box-1", "agent-stop")] = {"stopped": [], "elsewhere": ["box-3", "mac"]}
-    spawn_remote.stop_swarm("ab12cd", {"box-1"})
-    assert [node for node, _, _ in pointers.asked] == ["box-1", "box-3"]
+    swarm_control.act(swarm_control.STOP, "ab12cd")
+    assert sorted(node for node, _, _ in pointers.asked) == ["box-1", "box-2", "box-3"]
 
 
 def test_stop_swarm_returns_what_each_machine_stopped(pointers):
     pointers.answers[("box-2", "agent-stop")] = {"stopped": [{"tmux": "swarm-ab12cd-4-claude", "address": "box-2/claude:m4",
                                                               "was_running": True}]}
-    assert spawn_remote.stop_swarm("ab12cd", {"box-2"})[0] == [{"tmux": "box-2:swarm-ab12cd-4-claude", "node": "box-2",
-                                                                 "address": "box-2/claude:m4", "was_running": True}]
+    stopped = swarm_control.act(swarm_control.STOP, "ab12cd").agents
+    assert [item for item in stopped if item["node"] == "box-2"] == [{"tmux": "box-2:swarm-ab12cd-4-claude", "node": "box-2",
+                                                                      "address": "box-2/claude:m4", "was_running": True}]
 
 
 def test_stop_swarm_forgets_an_agent_the_machine_stopped_that_this_one_did_not_know(pointers):
     spawn.record(spawn.Spawned("box-2:claude-hired", "claude", "/w", "", started=7.0, swarm=""))
     pointers.answers[("box-2", "agent-stop")] = {"stopped": [{"tmux": "claude-hired", "started": 7.0, "was_running": True}]}
-    spawn_remote.stop_swarm("ab12cd", {"box-2"})
+    swarm_control.act(swarm_control.STOP, "ab12cd")
     assert "box-2:claude-hired" not in spawn.load_registry()
 
 
 def test_stop_swarm_forgets_the_pointers_of_a_machine_that_stopped(pointers):
-    spawn_remote.stop_swarm("ab12cd", {"box-1"})
-    assert sorted(spawn.load_registry()) == ["box-2:swarm-ab12cd-4-claude", "swarm-ab12cd-1-claude"]
+    swarm_control.act(swarm_control.STOP, "ab12cd")
+    assert not [name for name in spawn.load_registry() if name.startswith("box-1:")]
 
 
 def test_stop_swarm_keeps_the_pointer_of_an_agent_started_while_it_asked(pointers):
     pointers.answers[("box-1", "agent-stop")] = lambda fields: spawn.record(spawn.Spawned(
         "box-1:claude-late", "claude", "/w", "", started=9.0, swarm="ab12cd")) or {"stopped": []}
-    spawn_remote.stop_swarm("ab12cd", {"box-1"})
+    swarm_control.act(swarm_control.STOP, "ab12cd")
     assert "box-1:claude-late" in spawn.load_registry()
 
 
 def test_stop_swarm_names_the_machines_it_did_not_ask(pointers, monkeypatch):
     monkeypatch.setattr(spawn_remote, "MAX_NODES", 1)
-    assert "more than 1 machines" in list(spawn_remote.stop_swarm("ab12cd", {"box-1", "box-2"})[1].values())[0]
+    assert "more than 1 machines" in list(swarm_control.act(swarm_control.STOP, "ab12cd").failed.values())[0]
 
 
 def test_stop_swarm_names_a_machine_that_did_not_answer(pointers):
     pointers.answers[("box-1", "agent-stop")] = remote.Unreachable("box-1 did not answer within 20s")
-    assert spawn_remote.stop_swarm("ab12cd", {"box-1", "box-2"})[1] == {"box-1": "box-1 did not answer within 20s"}
+    assert swarm_control.act(swarm_control.STOP, "ab12cd").failed == {("box-1", "ab12cd"): "box-1 did not answer within 20s"}
 
 
 def test_stop_swarm_keeps_the_pointers_of_a_machine_that_did_not_answer(pointers):
     pointers.answers[("box-1", "agent-stop")] = remote.Unreachable("no answer")
-    spawn_remote.stop_swarm("ab12cd", {"box-1"})
+    swarm_control.act(swarm_control.STOP, "ab12cd")
     assert "box-1:swarm-ab12cd-2-claude" in spawn.load_registry()
 
 
@@ -766,7 +767,7 @@ def stopped_while_asked(pointers):
     """box-1 lists what ran there before a `stop --swarm` from here that ends while its listing is on its way."""
     def answer(rows):
         def listing(fields):
-            spawn_remote.stop_swarm("ab12cd", {"box-1"})
+            swarm_control.act(swarm_control.STOP, "ab12cd")
             return {"node": "box-1", "rows": rows}
         pointers.answers.update({("box-1", "agents"): listing, ("box-2", "agents"): BOX2})
     return answer
@@ -775,7 +776,7 @@ def stopped_while_asked(pointers):
 def test_survey_does_not_bring_back_a_member_stopped_from_here_while_its_machine_was_asked(stopped_while_asked):
     stopped_while_asked(BOX1["rows"])
     spawn_remote.survey("ab12cd")
-    assert sorted(spawn.load_registry()) == ["box-2:swarm-ab12cd-4-claude", "swarm-ab12cd-1-claude"]
+    assert not [name for name in spawn.load_registry() if name.startswith("box-1:")]
 
 
 def test_survey_records_no_hired_agent_from_a_listing_older_than_a_stop(stopped_while_asked):

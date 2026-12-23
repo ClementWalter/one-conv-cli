@@ -271,6 +271,10 @@ def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=
                 held.hold(str(item.get("id")), target, sender_route, wrapped, delivery=item["delivery"],
                           until=held.IDLE if item.get("when") == "idle" else held.RUNNING, running=False)
                 return "queued", held.queued_label(target)
+            if session.status == held.PAUSED:
+                held.hold(str(item.get("id")), target, sender_route, wrapped, delivery=item["delivery"],
+                          until=held.IDLE if item.get("when") == "idle" else held.RUNNING, label=held.paused_label(target))
+                return "held", held.paused_label(target)
             if item.get("when") == "idle" and held.is_busy(session):
                 held.hold(str(item.get("id")), target, sender_route, wrapped, delivery=item["delivery"])
                 return "held", held.held_label(target)

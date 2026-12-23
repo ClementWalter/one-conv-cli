@@ -108,6 +108,8 @@
     "live checks",
     "live code send",
     "live code fetch",
+    "live pause",
+    "live resume",
     "live stop",
     "live teleport",
     "live box create",

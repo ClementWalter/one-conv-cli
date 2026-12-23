@@ -325,7 +325,7 @@ When Codex asks to review new or changed hooks, `live spawn` answers "Continue w
 ```bash
 one-conv live stop                      # list spawn-started agents
 one-conv live stop codex:019a --yes     # stop by address, ID prefix, @name, or tmux session
-one-conv live stop --swarm 3f9a1c --yes # every member of one swarm
+one-conv live stop --swarm 3f9a1c --yes # every member of one swarm, for good (to set it aside: live pause)
 one-conv live stop --all --yes
 ```
 
@@ -362,6 +362,29 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 | No working member left | Tells the initiator, the only message it ever gets from the watcher |
 
 With `--mode ask`, prompts are yours to answer, so the watcher leaves them open.
+
+### Pausing or stopping a swarm
+
+```bash
+one-conv live pause 3f9a1c --yes          # set it aside
+one-conv live resume 3f9a1c --yes         # take it up where it stopped
+one-conv live stop --swarm 3f9a1c --yes   # end every session for good
+```
+
+Each command acts on the whole swarm, from any machine on the relay: members and hires wherever they run, and the sub-swarms they started. The page of `live swarm-view` has a button for each. A machine that does not answer is named, and the command exits with code 1: run it again later. A member cannot pause its own swarm.
+
+| | While paused | After `live resume` |
+| --- | --- | --- |
+| Agents | Frozen where they are, in the middle of a turn: no tokens, no CPU, and their terminal does not react | Go on from there; those that were at work are told how long the pause was |
+| Codex agents | Their turn is also interrupted with Escape, because it may run in a daemon that other sessions share | Told to carry on |
+| Commands they run | Frozen: no CPU, but they keep their memory | Go on from where they were |
+| Messages | Held; `live status ID` says `held until ... is resumed` | Delivered by the bridge |
+| Shared queue | Frozen commands give up their turn | They wait for their turn again |
+| Rented box | Stays on, so it is still billed | |
+
+`--fyi` messages are not held, because they wake nobody. Nobody can be hired into a paused swarm. Held messages expire after 7 days. Every machine needs a version of `one-conv` that knows these commands, and its bridge restarted since.
+
+Agents started before that version cannot be frozen themselves: tmux would wake them. Their turn is interrupted with Escape and only their commands are frozen. After the resume, a Claude Code agent among them waits for a word typed in its terminal (`live attach`), since it takes the interruption for yours.
 
 ### Building and testing side by side
 
@@ -403,7 +426,7 @@ one-conv live swarm-view 3f9a1c      # opens on one swarm
 one-conv live swarm-view --no-open --port 9000
 ```
 
-`live swarm-view` serves a read-only web page until Ctrl-C and follows running swarms every few seconds. A swarm belongs to no machine: the page lists every swarm on the relay, whichever machines its members run on, stopped ones included, and is the same wherever you run the command. It shows five views of each:
+`live swarm-view` serves a web page until Ctrl-C and follows running swarms every few seconds. A swarm belongs to no machine: the page lists every swarm on the relay, whichever machines its members run on, stopped ones included, and is the same wherever you run the command. Its buttons [pause, resume or stop](#pausing-or-stopping-a-swarm) a swarm; nothing else can be changed from it. It shows five views of each:
 
 - **Summary.** What the swarm reported to its initiator, the pull requests it mentions, the board posts tagged `milestone`, `decision`, `done`, `result` or `verdict`, and the tokens used in total, by model and by agent, sub-swarms included.
 - **Org chart.** Initiator, lead, members and hires, each with its status, model, and post and message counts. Selecting someone shows their exchanges with everybody else, their brief, and the `live attach` command.
@@ -417,7 +440,7 @@ Nothing records a swarm as such, so the page reads it back from the members' tra
 
 Token counts come from what each tool records. "New input" includes what is written to the cache; "read again from cache" is the context sent again with every call, by far the largest number and the cheapest per token. Claude Code subagents are included. Codex's automatic approval reviews are not, and Cursor and `agy` record no usable count.
 
-The server binds to 127.0.0.1 and refuses any other `Host`, because the page shows private transcripts.
+The server binds to 127.0.0.1 and refuses any other `Host`, because the page shows private transcripts. It takes orders from its own page only, not from another website.
 
 ### Attaching to an agent
 

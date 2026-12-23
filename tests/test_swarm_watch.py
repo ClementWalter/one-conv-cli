@@ -23,6 +23,10 @@ class StubTerminal:
 
     def __init__(self):
         self.screens, self.pressed, self.attachments, self.cut, self.active, self.troubles = {}, [], set(), set(), [], {}
+        self.paused = False
+
+    def keep_paused(self, swarm_id):
+        return self.paused
 
     def survey(self, swarm_id, active):
         self.active.append(active)
@@ -548,3 +552,14 @@ def test_a_login_that_stopped_working_here_names_no_box(team):
     team.terminal.troubles["m2"] = "claude has no login on this machine: log it in with `claude auth login`"
     team.check()
     assert "box check" not in team.told("claude:lead")[0]
+
+
+def test_a_paused_swarm_is_watched_on(team):
+    team.terminal.paused = True
+    assert team.check() is True
+
+
+def test_nobody_is_woken_or_replaced_in_a_paused_swarm(team):
+    team.terminal.paused, team.terminal.screens = True, {"lead": IDLE}
+    team.check(40)
+    assert team.sent == []

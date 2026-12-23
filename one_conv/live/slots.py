@@ -119,6 +119,24 @@ def _guard() -> Iterator[Path]:
         yield folder
 
 
+@contextmanager
+def quiet() -> Iterator[None]:
+    """No queued command holds the queue's lock meanwhile, so one stopped now cannot keep the others out."""
+    if fcntl is None:
+        yield
+        return
+    with _guard():
+        yield
+
+
+def frozen(paths: list[Path]) -> set[Path]:
+    """The tickets whose process is stopped, as those of a paused agent are."""
+    pids = {path: path.stem.rpartition("-")[2] for path in paths}
+    listed = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(pids.values())], capture_output=True, text=True, check=False)
+    stopped = {pid for pid, state in (line.split() for line in listed.stdout.splitlines()) if state.startswith("T")}
+    return {path for path, pid in pids.items() if pid in stopped}
+
+
 def _abandoned(path: Path) -> bool:
     with path.open() as handle:
         try:
@@ -156,7 +174,10 @@ def tickets() -> list[Ticket]:
 
 
 def blocker(mine: Path, rows: dict[Path, Ticket], now: float, need: Limits, lack: str) -> str:
-    """Why `mine` may not start now, or "" when it may; `lack` is what the machine is short of."""
+    """Why `mine` may not start now, or "" when it may; `lack` is what the machine is short of.
+
+    `rows` leaves out frozen commands, which use nothing and cannot take their turn.
+    """
     if next(path for path, row in rows.items() if not row.running) != mine:
         return "others are ahead"
     running = [row for row in rows.values() if row.running]
@@ -239,6 +260,8 @@ def hold(label: str, cwd: str, by: str, alone: bool = False,
             lack = shortage(meter.idle(), machine.memory_free_percent(), need)
             with _guard() as folder:
                 rows = _read(folder)
+                for stopped in frozen([*rows]):
+                    del rows[stopped]
                 why = blocker(path, rows, time.time(), need, lack)
                 if not why:
                     ticket.started = time.time()

@@ -32,6 +32,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -260,6 +261,10 @@ def in_this_live_folder(env: dict[str, str]) -> tuple[dict[str, str], list[str]]
     return env, ["env", "-u", LIVE_DIR]
 
 
+# tmux wakes its own child as soon as somebody stops it. One process in between lets `live pause` freeze an agent.
+HOLDER = ["/bin/sh", "-c", '"$@"; exit $?', "one-conv-agent"]
+
+
 def start(name: str, cwd: str, command: Launch) -> None:
     if Path(command.argv[0]).name == "claude":
         if refusal := unaccepted_mode("claude", flags_of(command.argv)):
@@ -269,8 +274,9 @@ def start(name: str, cwd: str, command: Launch) -> None:
     env_flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
     # tmux looks a command up on its server's PATH, which can be older than this process's: name the file itself.
     program = shutil.which(command.argv[0], path=command.env.get("PATH")) or command.argv[0]
-    # Several arguments after the options make tmux exec the command without a shell, so the brief needs no quoting.
-    result = _tmux("new-session", "-d", "-s", name, "-c", cwd, *env_flags, "--", *unset, program, *command.argv[1:])
+    # Several arguments make tmux exec them as they are, and HOLDER's shell only passes its own on: the brief needs no quoting.
+    result = _tmux("new-session", "-d", "-s", name, "-c", cwd, *env_flags, "--", *unset, *HOLDER, program,
+                   *command.argv[1:])
     if result.returncode and "duplicate session" in result.stderr:
         raise NameTaken(f"tmux session {name} exists already: pick another name")
     if result.returncode:
@@ -305,6 +311,44 @@ def start_detached(name: str, argv: list[str]) -> None:
 def attached(name: str) -> bool:
     """Whether a terminal shows tmux session `name` now."""
     return _tmux("display-message", "-p", "-t", f"={name}:", "#{session_attached}").stdout.strip() not in ("", "0")
+
+
+def pane_pid(name: str) -> int:
+    """The process tmux session `name` runs; 0 without one."""
+    shown = _tmux("display-message", "-p", "-t", f"={name}:", "#{pane_pid}").stdout.strip()
+    return int(shown) if shown.isdigit() else 0
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    # Without one, it is a command an agent runs; the agent's own helpers share its terminal.
+    has_terminal: bool
+    is_frozen: bool
+
+
+def below(name: str) -> list[Process]:
+    """Every process under the one tmux session `name` runs, parents first."""
+    top = pane_pid(name)
+    listed = subprocess.run(["ps", "-axo", "pid=,ppid=,tty=,stat="], capture_output=True, text=True, check=False).stdout
+    children: dict[int, list[Process]] = {}
+    for line in listed.splitlines():
+        pid, parent, tty, state = line.split(None, 3)
+        children.setdefault(int(parent), []).append(Process(int(pid), not tty.startswith("?"), state.startswith("T")))
+    found, pending = [], [top] if top else []
+    while pending:
+        rows = children.get(pending.pop(0), [])
+        found += rows
+        pending += [row.pid for row in rows]
+    return found
+
+
+def signal_all(processes: list[Process], number: int) -> None:
+    for process in processes:
+        try:
+            os.kill(process.pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def press(name: str, key: str) -> None:
@@ -383,6 +427,11 @@ class Spawned:
     # The swarm it works for, started by it or hired into it; empty outside a swarm.
     swarm: str = ""
     lead: bool = False
+    # When it was paused, 0 while it is not; and whether it was at work then.
+    paused: float = 0.0
+    interrupted: bool = False
+    # Whether its process is a child of the pane's, so that it can be frozen (see HOLDER).
+    held: bool = False
 
 
 def registry_path() -> Path:
@@ -484,6 +533,9 @@ def stop(row: Spawned) -> bool:
             return False
         running = tmux_taken(row.tmux)
         if running:
+            if current.paused:
+                # A frozen process would not hear that its terminal closed.
+                signal_all(below(row.tmux), signal.SIGCONT)
             result = _tmux("kill-session", "-t", f"={row.tmux}")
             if result.returncode:
                 raise RuntimeError(f"tmux could not stop {row.tmux}: {result.stderr.strip()}")
@@ -604,12 +656,14 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
     before = {session.id for session in adapter.list_sessions()}
     # Started and recorded under one lock: a `live stop` of an older agent of that name never meets this session.
     with changing() as registry:
+        if swarm_id and any(row.paused for row in registry.values() if row.swarm == swarm_id):
+            raise RuntimeError(f"swarm {swarm_id} is paused: `one-conv live resume {swarm_id} --yes` comes first")
         if exact_name:
             start(name, cwd, command)
         else:
             name = start_free(name, cwd, command)
         # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
-        row = registry[name] = Spawned(name, harness, cwd, "", by, started or time.time(), sorted(before), swarm_id)
+        row = registry[name] = Spawned(name, harness, cwd, "", by, started or time.time(), sorted(before), swarm_id, held=True)
 
     def claim(session: LiveSession) -> bool:
         """Take the session for this agent, unless an agent started at the same time owns it."""

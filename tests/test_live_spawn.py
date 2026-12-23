@@ -232,12 +232,12 @@ def test_no_keys_without_a_known_prompt(monkeypatch, keys, harness, shown):
     assert keys == []
 
 
-def test_tmux_start_runs_the_command_without_a_shell(monkeypatch):
+def test_tmux_start_gives_no_shell_the_brief_to_read(monkeypatch):
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
     monkeypatch.setattr(spawn.shutil, "which", lambda name, path=None: None)
     spawn.start("s", "/w", spawn.Launch(["codex", "a b; rm -rf ~"], {}))
-    assert calls[0][-3:] == ["--", "codex", "a b; rm -rf ~"]
+    assert calls[0][-6:] == [*spawn.HOLDER, "codex", "a b; rm -rf ~"]
 
 
 def test_cli_without_yes_only_prints_the_command(started, tmp_path):
@@ -648,7 +648,7 @@ def test_start_runs_the_harness_this_process_finds_not_the_one_tmux_would(monkey
     sent = []
     monkeypatch.setattr(spawn, "_tmux", lambda *args: sent.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
     spawn.start("codex-docs", "/w", spawn.Launch(["codex", "brief"], {}))
-    assert sent[0][sent[0].index("--") + 1:] == (str(program), "brief")
+    assert sent[0][sent[0].index("--") + 1:] == (*spawn.HOLDER, str(program), "brief")
 
 
 def test_start_prepares_claude_whatever_folder_its_command_is_in(monkeypatch, tmp_path):

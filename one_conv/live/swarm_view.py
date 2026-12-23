@@ -161,14 +161,17 @@ def _mail(team: _Team, world: World) -> list[Message]:
     return sorted(found.values(), key=lambda message: message.at)
 
 
+RUNNING = ("busy", "waiting", "idle", "paused")
+
+
 def _status(address: str, last: float, world: World) -> str:
-    """busy, waiting (on a question or an approval), idle, ended, or unknown when its machine does not answer."""
+    """busy, waiting (on a question or an approval), idle, paused, ended, or unknown when its machine does not answer."""
     if session := world.live.get(address):
-        if session.status in ("busy", "waiting", "idle"):
+        if session.status in RUNNING:
             return session.status
         return "busy" if time.time() - last < ACTIVE_SECONDS else "idle"
     if row := world.remote.get(address):
-        return row.get("status") if row.get("status") in ("busy", "waiting") else "idle"
+        return row.get("status") if row.get("status") in RUNNING else "idle"
     node = address.rpartition("/")[0]
     # Only a machine that still publishes its sessions tells that this one is over.
     return "ended" if not node or any(other.startswith(f"{node}/") for other in world.remote) else "unknown"
@@ -281,7 +284,8 @@ def summary(view: dict) -> dict:
     return {**{key: view[key] for key in ("id", "title", "started", "last")}, "members": len(team),
             "busy": sum(person["status"] == "busy" for person in team),
             "waiting": sum(person["status"] == "waiting" for person in team),
-            "running": sum(person["status"] in ("busy", "waiting", "idle") for person in team),
+            "paused": sum(person["status"] == "paused" for person in team),
+            "running": sum(person["status"] in RUNNING for person in team),
             "posts": len(view["posts"]), "messages": len(view["messages"])}
 
 

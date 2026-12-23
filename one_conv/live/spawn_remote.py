@@ -130,7 +130,7 @@ def active_ago(now: float | None = None) -> float | None:
         return None
 
 
-def _mark_active() -> None:
+def mark_active() -> None:
     path = _active_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch()
@@ -223,12 +223,12 @@ def _members(swarm_id: str, registry: dict[str, spawn.Spawned]) -> list[spawn.Sp
 
 
 def _stop(request: dict, sender: str) -> dict:
-    swarm_id, registry = str(request.get("swarm") or ""), spawn.load_registry()
+    if request.get("swarm"):
+        return _on_swarm(request, sender)
+    registry = spawn.load_registry()
     spawn.claim_addresses(registry, router.list_all)
     node, stopped, address = own_node(), [], str(request.get("address") or "")
-    if swarm_id:
-        rows = _members(swarm_id, registry)
-    elif address:
+    if address:
         # Whoever did not start the agent knows its address only.
         rows = [row for row in registry.values() if row.address and qualify(row.address, node) == qualify(address, node)]
     else:
@@ -237,8 +237,14 @@ def _stop(request: dict, sender: str) -> dict:
         if not split(row.tmux)[0]:
             stopped.append({"tmux": row.tmux, "started": row.started, "address": qualify(row.address, node),
                             "was_running": spawn.stop(row)})
-    # Members this machine hired onto others: whoever asked stops them there.
-    return {"node": node, "stopped": stopped, "elsewhere": sorted({split(row.tmux)[0] for row in rows} - {""})}
+    return {"node": node, "stopped": stopped}
+
+
+def _on_swarm(request: dict, sender: str) -> dict:
+    from . import swarm_control
+    if not re.fullmatch(r"[0-9a-f]{6}", str(request.get("swarm") or "")):
+        raise ValueError(f"no swarm id: {request.get('swarm')!r}")
+    return swarm_control.handle(request, sender)
 
 
 def _describe(row: spawn.Spawned, node: str, lines: int) -> dict:
@@ -256,7 +262,7 @@ def _list(request: dict, sender: str) -> dict:
     swarm_id = str(request.get("swarm") or "")
     lines = max(0, min(int(request.get("lines") or 0), LISTED_LINES))
     if request.get("active"):
-        _mark_active()
+        mark_active()
     registry = spawn.load_registry()
     spawn.claim_addresses(registry, router.list_all)
     node = own_node()
@@ -294,7 +300,7 @@ def _check(request: dict, sender: str) -> dict:
 
 
 HANDLERS = {"agent-start": _start, "agent-stop": _stop, "agents": _list, "agent-screen": _screen, "agent-press": _press,
-            "agent-check": _check}
+            "agent-check": _check, "agent-pause": _on_swarm, "agent-resume": _on_swarm}
 
 
 def handle(request: dict, sender: str) -> dict:
@@ -308,7 +314,7 @@ def handle(request: dict, sender: str) -> dict:
 # --- on the machine that asks ---------------------------------------------------------------------
 
 
-def _pointers(node: str, swarm_id: str = "") -> dict[str, float]:
+def pointers(node: str, swarm_id: str = "") -> dict[str, float]:
     """Name -> start time of this machine's pointer rows for `node`, of one swarm or of all."""
     return {name: row.started for name, row in spawn.load_registry().items()
             if split(name)[0] == node and (not swarm_id or row.swarm == swarm_id)}
@@ -495,34 +501,6 @@ def stop(row: spawn.Spawned) -> bool:
     return any(item.get("was_running") for item in answer.get("stopped", []))
 
 
-def stop_swarm(swarm_id: str, nodes: set[str]) -> tuple[list[dict], dict[str, str]]:
-    """Stop the swarm's members on `nodes` and on every machine those hired onto.
-
-    Returns the stopped agents and, for each machine that did not do it, why; its pointer rows stay.
-    """
-    pending, seen, stopped, failed = set(nodes) - {own_node(), ""}, set(), [], {}
-    while pending:
-        node = pending.pop()
-        if len(seen) >= MAX_NODES:
-            failed[node] = f"not asked: the swarm spreads over more than {MAX_NODES} machines"
-            continue
-        seen.add(node)
-        # Taken before asking: an agent started there meanwhile keeps its pointer for the next stop.
-        known = _pointers(node, swarm_id)
-        try:
-            answer = remote.call(node, "agent-stop", timeout=ASK_SECONDS, swarm=swarm_id)
-        except remote.Gone:
-            answer = {}
-        except (remote.Unreachable, remote.Refused) as error:
-            failed[node] = str(error)
-            continue
-        ended = [item for item in answer.get("stopped", []) if isinstance(item, dict) and item.get("tmux")]
-        stopped += [{**item, "node": node, "tmux": f"{node}:{item['tmux']}"} for item in ended]
-        forget({**known, **{f"{node}:{item['tmux']}": item.get("started") for item in ended}})
-        pending |= set(answer.get("elsewhere", [])) - seen - {own_node()}
-    return stopped, failed
-
-
 def _reconcile(node: str, known: dict[str, float], listed: list[dict]) -> None:
     """Make this machine's pointer rows for `node` match what `node` said runs there.
 
@@ -573,7 +551,7 @@ def survey(swarm_id: str, lines: int = 0, active: bool = False,
     while pending and len(asked) < MAX_NODES:
         node = pending.pop()
         asked.add(node)
-        known = _pointers(node, swarm_id)
+        known = pointers(node, swarm_id)
         try:
             answer = remote.call(node, "agents", timeout=timeout, swarm=swarm_id, lines=lines, active=active)
         except remote.Gone:

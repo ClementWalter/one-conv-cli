@@ -29,7 +29,7 @@ from click.testing import CliRunner
 
 import one_conv_cli
 from one_conv import archive, board
-from one_conv.live import router, spawn, swarm, swarm_archive, swarm_history, swarm_usage, swarm_view, swarm_web, swarm_web_cli
+from one_conv.live import router, spawn, swarm, swarm_archive, swarm_control, swarm_history, swarm_usage, swarm_view, swarm_web, swarm_web_cli
 from one_conv.live.model import LiveSession, envelope
 
 SWARM = "ab12cd"
@@ -706,6 +706,46 @@ def test_unknown_swarm_is_not_found(server):
 @pytest.mark.parametrize("path", ["/", "/api/swarms", f"/files/{TOPIC}/{'0' * 32}"])
 def test_foreign_host_is_refused(server, path):
     assert get(server + path, Host="evil.example").status == 403
+
+
+@pytest.fixture
+def acted(server, monkeypatch):
+    """Sends a POST to the server and keeps what it asked of swarm_control."""
+    asked = []
+    monkeypatch.setattr(swarm_control, "act", lambda kind, swarm_id: asked.append((kind, swarm_id)) or swarm_control.Outcome(
+        [{"was_running": True}, {"was_running": False}], {("box-1", swarm_id): "no answer"}))
+
+    def post(path, **headers):
+        request = urllib.request.Request(server + path, method="POST", headers={"Origin": server, **headers})
+        try:
+            return urllib.request.urlopen(request, timeout=30)
+        except urllib.error.HTTPError as error:
+            return error
+    post.asked = asked
+    return post
+
+
+@pytest.mark.parametrize(("action", "kind"), [("pause", "agent-pause"), ("resume", "agent-resume"), ("stop", "agent-stop")])
+def test_page_acts_on_a_whole_swarm(acted, action, kind):
+    acted(f"/api/swarms/{SWARM}/{action}")
+    assert acted.asked == [(kind, SWARM)]
+
+
+def test_page_is_told_what_was_done_and_what_was_not(acted):
+    assert json.load(acted(f"/api/swarms/{SWARM}/pause")) == {"agents": 1, "failed": ["box-1: no answer"]}
+
+
+@pytest.mark.parametrize("headers", [{"Origin": "https://evil.example"}, {"Origin": "null"}, {"Host": "evil.example"}],
+                         ids=["other-site", "sandboxed", "rebound-name"])
+def test_another_website_cannot_act_on_a_swarm(acted, headers):
+    acted(f"/api/swarms/{SWARM}/stop", **headers)
+    assert acted.asked == []
+
+
+def test_a_request_without_an_origin_is_refused(server):
+    request = urllib.request.Request(f"{server}/api/swarms/{SWARM}/stop", method="POST")
+    with pytest.raises(urllib.error.HTTPError, match="403"):
+        urllib.request.urlopen(request, timeout=30)
 
 
 def test_page_runs_only_its_own_script(server):

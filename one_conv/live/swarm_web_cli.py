@@ -40,8 +40,8 @@ def add_swarm_view_command(live: click.Group, turns: Callable[[str], list | None
 
         Lists every swarm on the relay, stopped ones included, whichever machines its members
         run on, and follows them while they work. Members on other machines are read from
-        the relay's archive, up to a minute or two late. The page is
-        read-only, answers on 127.0.0.1 alone, and lives until Ctrl-C.
+        the relay's archive, up to a minute or two late. Its buttons pause, resume and
+        stop a swarm on every machine. It answers on 127.0.0.1 alone and lives until Ctrl-C.
         """
         snapshots = swarm_web.Snapshots(swarm_web.Source(turns))
         server = bind(snapshots, port)

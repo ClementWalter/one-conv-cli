@@ -6,6 +6,7 @@ bridge (`one-conv live serve`) hands it to the session's adapter once the sessio
 is no longer busy. A message to a Claude Code session whose transcript exists but that no
 process runs (a background job between turns, a closed terminal) is queued here too, and
 handed over as soon as the session runs again, busy or not, unless it was sent when=idle.
+A message to a member of a paused swarm waits here until the swarm is resumed.
 Messages for one session leave oldest first.
 
 Each held message is delivered at most once: its row is marked `delivering` before the
@@ -34,6 +35,8 @@ IDLE, RUNNING = "idle", "running"
 # Statuses of a session in the middle of a turn: Claude Code and Codex report "waiting" while
 # a turn is blocked on an approval or a question, which is still the same run.
 BUSY = frozenset({"busy", "waiting"})
+# The status `router.list_all` gives a member of a paused swarm.
+PAUSED = "paused"
 # A session that restarts or resumes is listed again within this; one gone longer has ended.
 GONE_SECONDS = 15 * 60
 MAX_HOLD_SECONDS = 7 * 24 * 3600
@@ -47,6 +50,10 @@ def is_busy(session) -> bool:
 
 def held_label(target: str) -> str:
     return f"held until {target} is idle"
+
+
+def paused_label(target: str) -> str:
+    return f"held until {target} is resumed"
 
 
 def queued_label(target: str) -> str:
@@ -84,14 +91,14 @@ def bridge_running() -> bool:
 
 
 def hold(message_id: str, target: str, sender: str, text: str, delivery: str | None = None,
-         until: str = IDLE, running: bool = True) -> bool:
+         until: str = IDLE, running: bool = True, label: str = "") -> bool:
     """Store one wrapped message for `target`; False when its key is already held (a retry).
 
     `until` is IDLE to wait for the end of a turn, RUNNING to go as soon as the session runs;
     `running` says whether it runs now, which picks the label `live status` shows.
     """
     now = time.time()
-    label = held_label(target) if running else queued_label(target)
+    label = label or (held_label(target) if running else queued_label(target))
     with closing(_db()) as db, db:
         return bool(db.execute(
             "INSERT OR IGNORE INTO held (key, id, target, sender, text, held, seen, status, detail, delivery, until)"
@@ -161,6 +168,10 @@ def deliver_due(list_all, adapters, now: float | None = None, stopped=_stopped_c
                 elif now - row["seen"] >= GONE_SECONDS:
                     outcome = ("expired", f"{target} ended before it was idle" if row["until"] == IDLE
                                else f"{target} no longer exists on this machine")
+            elif session.status == PAUSED:
+                with db:
+                    db.execute("UPDATE held SET seen = ? WHERE key = ?", (now, row["key"]))
+                _relabel(db, row, paused_label(target))
             elif session.delivery == "none" or (row["until"] == IDLE and is_busy(session)):
                 # A session still starting has no inbox to write to yet.
                 with db:

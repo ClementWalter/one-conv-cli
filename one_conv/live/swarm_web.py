@@ -1,9 +1,10 @@
-"""The local web page of `one-conv live swarm-view`: a read-only server on the loopback interface.
+"""The local web page of `one-conv live swarm-view`: a server on the loopback interface.
 
 A background thread rebuilds the views while a page is open and rests once the last one closes,
 so a request only ever serves the latest snapshot. The page shows private transcripts, so the
 server refuses any Host that is not the loopback address it listens on: a website that points
-its own name at 127.0.0.1 (DNS rebinding) gets nothing.
+its own name at 127.0.0.1 (DNS rebinding) gets nothing. It changes only one thing, and only when
+its own page asks: it pauses, resumes or stops a swarm.
 """
 
 import base64
@@ -20,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 from .. import board
-from . import names, router, spawn
+from . import names, router, spawn, swarm_control
 from .swarm_archive import Archive
 from .swarm_history import History
 from .swarm_view import TOPIC, World, build, nest, newest_first, summary, swarm_ids
@@ -35,6 +36,7 @@ SLOW_SECONDS = 6
 IDLE_SECONDS = 20
 NOTES = 500
 SCRIPT = re.compile(rb"<script>(.*?)</script>", re.DOTALL)
+ACTION_ROUTE = re.compile(r"/api/swarms/([0-9a-f]{6})/(pause|resume|stop)")
 FILE_ROUTE = re.compile(r"/files/(swarm-[0-9a-f]{6})/([0-9a-f]{32})")
 
 
@@ -66,6 +68,10 @@ class Source:
             self.world.remote = {self.world.local(row["address"]): row for row in remote.result()}
             self._slow_at = time.monotonic()
         return self.world
+
+    def look_again(self) -> None:
+        """List the sessions at the next refresh, because their status just changed."""
+        self._slow_at = float("-inf")
 
     def _refresh_board(self) -> None:
         """The swarms' topics and posts; a relay that does not answer leaves the last copy in place."""
@@ -146,10 +152,39 @@ def make_server(snapshots: Snapshots, port: int) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def do_GET(self):
+        def is_ours(self) -> bool:
+            """Whether the request names this server's own address; answers it when not."""
             listening = self.server.server_address[1]
-            if self.headers.get("Host") not in (f"127.0.0.1:{listening}", f"localhost:{listening}"):
-                self.answer(403, b"This page answers only on 127.0.0.1.", "text/plain")
+            if self.headers.get("Host") in (f"127.0.0.1:{listening}", f"localhost:{listening}"):
+                return True
+            self.answer(403, b"This page answers only on 127.0.0.1.", "text/plain")
+            return False
+
+        def do_POST(self):
+            # Nothing reads a body, and what is left of one would be taken for the next request.
+            self.close_connection = True
+            if not self.is_ours():
+                return
+            # A browser names the page that asks, so another website cannot act on a swarm.
+            if self.headers.get("Origin") != f"http://{self.headers['Host']}":
+                self.answer(403, b"Only this server's own page may do that.", "text/plain")
+                return
+            if not (found := ACTION_ROUTE.fullmatch(urlsplit(self.path).path)):
+                self.answer(404, b"Not found.", "text/plain")
+                return
+            swarm_id, action = found.groups()
+            try:
+                done = swarm_control.act(swarm_control.KINDS[action], swarm_id)
+            except (RuntimeError, OSError, ValueError) as error:
+                logger.exception("cannot %s swarm %s", action, swarm_id)
+                self.answer(500, str(error).encode(), "text/plain; charset=utf-8")
+                return
+            snapshots.source.look_again()
+            self.json({"agents": sum(bool(item.get("was_running")) for item in done.agents),
+                       "failed": [f"{node}: {why}" for (node, _), why in done.failed.items()]})
+
+        def do_GET(self):
+            if not self.is_ours():
                 return
             path = urlsplit(self.path).path
             if path == "/":

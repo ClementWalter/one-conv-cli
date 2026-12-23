@@ -10,10 +10,11 @@ import time
 import uuid
 from collections import deque
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 
-from . import agy, claude, codex, cursor, held, hubclient, names, omp, share
+from . import agy, claude, codex, cursor, held, hubclient, names, omp, share, spawn
 from .model import GUEST_ADDRESS, LiveSession, envelope, is_session_id, live_home, parse_address
 
 try:
@@ -54,6 +55,13 @@ class LiveError(Exception):
 
 
 def list_all(harness: str | None = None) -> list[LiveSession]:
+    """The sessions running here; one that is paused says so instead of what its harness reports."""
+    paused = {row.address for row in spawn.load_registry().values() if row.paused}
+    return [replace(session, status=held.PAUSED) if session.address in paused else session for session in running(harness)]
+
+
+def running(harness: str | None = None) -> list[LiveSession]:
+    """The sessions running here, with the status each harness reports."""
     sessions = []
     for name, adapter in ADAPTERS.items():
         if harness and harness != name:
@@ -542,10 +550,11 @@ def _send_one(target: str, text: str, sender: LiveSession | None, origin: str, f
     """Deliver to a session on this machine, or hold it for the bridge while the session is busy or not running."""
     session = resolve(target, exclude=sender)
     queued = not fyi and session.harness == "claude" and session.status == claude.NOT_RUNNING
-    holding = when == "idle" and not fyi and held.is_busy(session)
+    paused = session.status == held.PAUSED and not fyi
+    holding = paused or (when == "idle" and not fyi and held.is_busy(session))
     if holding and not held.bridge_running():
-        raise LiveError(f"{session.address} is busy and only this machine's bridge delivers held messages: "
-                        "start it with `one-conv live serve`, or send with when=now.")
+        raise LiveError(f"{session.address} is {'paused' if paused else 'busy'} and only this machine's bridge delivers held messages: "
+                        "start it with `one-conv live serve`" + ("." if paused else ", or send with when=now."))
     if sender is not None and session.address == sender.address:
         raise LiveError(f"{session.address} is the sending session itself.")
     sender_label = sender.address if sender else origin
@@ -560,8 +569,9 @@ def _send_one(target: str, text: str, sender: LiveSession | None, origin: str, f
                       until=held.IDLE if when == "idle" else held.RUNNING, running=False)
             status, delivery = held.queued_label(session.address), "queued"
         elif holding:
-            held.hold(message_id, session.address, sender_label, wrapped)
-            status, delivery = held.held_label(session.address), "held"
+            held.hold(message_id, session.address, sender_label, wrapped, until=held.IDLE if when == "idle" else held.RUNNING,
+                      label=held.paused_label(session.address) if paused else "")
+            status, delivery = held.paused_label(session.address) if paused else held.held_label(session.address), "held"
         else:
             status, delivery = ADAPTERS[session.harness].deliver(session, wrapped), session.delivery
     receipt = {"to": session.address, "title": session.title, "cwd": session.cwd,

@@ -12,6 +12,8 @@ Members on other machines are seen through their machine's bridge. A machine tha
 says nothing about its members: they are away, not lost, and the lead is told so. They are lost
 only once their machine says they ended, or the relay no longer knows the machine. While members
 still move, each machine is told that the swarm works, so that it stays on for those who wait.
+
+Of a paused swarm nothing is judged: the watcher only keeps it paused.
 """
 
 import logging
@@ -19,7 +21,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import router, spawn, spawn_remote, swarm
+from . import router, spawn, spawn_remote, swarm, swarm_control
 from .service import LAUNCHER
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,13 @@ class Terminal:
         """Every member and what it shows; None for a member whose machine did not answer."""
         return spawn_remote.survey(swarm_id, active=active)
 
+    def keep_paused(self, swarm_id: str) -> bool:
+        """Pause a paused swarm again, since a timer may have woken a member; False when it is not paused."""
+        if not swarm_control.is_paused(swarm_id):
+            return False
+        swarm_control.act(swarm_control.PAUSE, swarm_id, again=True)
+        return True
+
     def refuse(self, row: spawn.Spawned) -> bool:
         """Press Escape in the member's session; False when its machine did not take it."""
         return spawn_remote.press(row)
@@ -109,6 +118,8 @@ class Watch:
 
     def check(self) -> bool:
         """Looks once at every member and acts; False once there is nobody left to watch."""
+        if self.terminal.keep_paused(self.swarm_id):
+            return True
         rows, looks = self.terminal.survey(self.swarm_id, self.since_move < ACTIVE_CHECKS)
         if not rows:
             return False

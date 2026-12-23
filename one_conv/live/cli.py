@@ -11,7 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import click
 
-from . import agy, box, cursor, held, hubclient, names, nodes, remote, router, share, spawn, spawn_remote, swarm, swarm_watch
+from . import (agy, box, cursor, held, hubclient, names, nodes, remote, router, share, spawn, spawn_remote, swarm, swarm_control,
+               swarm_watch)
 from . import attach as attacher
 from .. import cloud_send
 from . import install as installer
@@ -862,13 +863,70 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         click.echo(f"started {row.address} on {node} in {there}, tmux session {name} "
                    f"(stop: one-conv live stop {row.address} --yes)")
 
+    def on_swarm(action: str, swarm_id: str, as_json: bool, yes: bool) -> None:
+        """Preview or carry out `action` on a whole swarm, and say what each machine did."""
+        done, word = {"pause": ("paused", "pause"), "resume": ("resumed", "resume"), "stop": ("stopped", "stop")}[action]
+        here, far, swarms = swarm_control.reach(swarm_id)
+        if not here and not far:
+            raise click.ClickException(f"No machine on the relay is known to run swarm {swarm_id}. "
+                                       "Run `one-conv live stop` to list the agents started here.")
+        if not yes:
+            for row in here:
+                click.echo(f"would {word} {row.address or '(never registered)'} (tmux session {row.tmux})")
+            if far:
+                click.echo(f"would ask {', '.join(sorted(far))} to {word} the members of swarm {swarm_id} there")
+            if swarms[1:]:
+                click.echo(f"sub-swarms included: {', '.join(swarms[1:])}")
+            click.echo(f"Re-run with --yes to {word} them.")
+            return
+        result = swarm_control.act(swarm_control.KINDS[action], swarm_id)
+        if not result.agents and not result.failed:
+            raise click.ClickException(f"No machine that answered runs a member of swarm {swarm_id}.")
+        if as_json:
+            click.echo(json.dumps(result.agents))
+        else:
+            for item in result.agents:
+                node, session = spawn_remote.split(item["tmux"])
+                click.echo(f"{done if item.get('was_running') else 'already ended'} {item.get('address') or session} "
+                           f"(tmux session {session}" + (f" on {node})" if node else ")"))
+        for (node, name), why in result.failed.items():
+            click.echo(f"not {done}: swarm {name} on {node}: {why}", err=True)
+        if result.failed:
+            raise SystemExit(1)
+
+    @live.command("pause", context_settings=HELP, epilog=examples("one-conv live pause 3f9a1c", "one-conv live pause 3f9a1c --yes"))
+    @click.argument("swarm_id")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    @click.option("--yes", is_flag=True, help="Pause it. Without it, only lists who would be paused.")
+    def pause_command(swarm_id, as_json, yes):
+        """Set a swarm aside: every member stops working, on every machine, until `live resume`.
+
+        Members and the commands they run are frozen where they are, and messages to them are
+        held. A paused swarm uses no tokens and no CPU. A Codex turn is interrupted instead, and
+        told to carry on by the resume. Sub-swarms its members started are paused too.
+        Frozen processes keep their memory, and a rented box stays on.
+        """
+        caller = router.whoami()
+        if caller and any(row.address == caller.address for row in swarm_control.reach(swarm_id)[0]):
+            raise click.ClickException("You are a member of that swarm: a paused agent cannot finish pausing the others. "
+                                       "Ask the person or the initiator to do it.")
+        on_swarm("pause", swarm_id, as_json, yes)
+
+    @live.command("resume", context_settings=HELP, epilog=examples("one-conv live resume 3f9a1c --yes"))
+    @click.argument("swarm_id")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    @click.option("--yes", is_flag=True, help="Resume it. Without it, only lists who would be resumed.")
+    def resume_command(swarm_id, as_json, yes):
+        """Take up a paused swarm: its members and their commands go on, and held messages arrive."""
+        on_swarm("resume", swarm_id, as_json, yes)
+
     @live.command("stop", context_settings=HELP,
                   epilog=examples("one-conv live stop", "one-conv live stop codex:019a0c5e --yes",
                                   "one-conv live stop @reviewer --yes", "one-conv live stop codex-review --yes",
                                   "one-conv live stop --swarm 3f9a1c --yes", "one-conv live stop --all --yes"))
     @click.argument("targets", nargs=-1)
     @click.option("--all", "stop_all", is_flag=True, help="Every agent `live spawn` started from this machine.")
-    @click.option("--swarm", "swarm_id", help="Every member of this swarm, hired ones included, on every machine.")
+    @click.option("--swarm", "swarm_id", help="Every member of this swarm, hired ones and sub-swarms included, on every machine.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Stop them. Without it, only lists what would stop.")
     def stop_command(targets, stop_all, swarm_id, as_json, yes):
@@ -881,6 +939,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         An agent started on another machine (`live spawn --on`) is stopped there, by that
         machine's bridge; `--swarm` stops the swarm's members on every machine it reached.
         A machine that does not answer keeps its agents recorded: run the command again.
+        To set a swarm aside and take it up later, use `live pause` instead.
         """
         registry = spawn.load_registry()
         spawn.claim_addresses(registry, router.list_all)
@@ -898,18 +957,13 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                 click.echo(f"  {row['tmux']:<28} {row['address'] or '(never registered)':<52} {state}  {row['cwd']}")
             return
         chosen: dict[str, spawn.Spawned] = dict(registry) if stop_all else {}
-        # Machines asked to stop the swarm's members there, and agents of other machines this one holds no row for.
-        far, asked = set(), []
+        # Agents of other machines this one holds no row for.
+        asked = []
         if swarm_id:
-            members = swarm.members_of(swarm_id, registry)
-            # The machine a swarm started from knows every machine it reached.
-            far = ({spawn_remote.split(row.tmux)[0] for row in members}
-                   | {row.by.partition("/")[0] for row in members if "/" in row.by}) - {"", own}
-            if not members:
-                raise click.ClickException(f"No member of swarm {swarm_id} was started on this machine. "
-                                           "Run `one-conv live stop` to list the agents it can stop.")
-            chosen.update({row.tmux: row for row in members if not spawn_remote.split(row.tmux)[0]})
-            chosen = {name: row for name, row in chosen.items() if not (spawn_remote.split(name)[0] and row.swarm == swarm_id)}
+            if targets or stop_all:
+                raise click.UsageError("--swarm stops the whole swarm: give no target and no --all with it.")
+            on_swarm("stop", swarm_id, as_json, yes)
+            return
         for target in targets:
             target = spawn_remote.local_address(target)
             try:
@@ -934,8 +988,6 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                            + (f" on {node})" if node else ")"))
             for address in asked:
                 click.echo(f"would ask {address.partition('/')[0]} to stop {address}")
-            if far:
-                click.echo(f"would ask {', '.join(sorted(far))} to stop the members of swarm {swarm_id} there")
             click.echo("Re-run with --yes to stop them.")
             return
         results, unstopped = [], {}
@@ -963,15 +1015,6 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             results.append({"address": address, "was_running": True})
             if not as_json:
                 click.echo(f"stopped {address}")
-        if far:
-            stopped, failed = spawn_remote.stop_swarm(swarm_id, far)
-            unstopped.update({f"swarm {swarm_id} on {node}": why for node, why in failed.items()})
-            results += stopped
-            if not as_json:
-                for item in stopped:
-                    click.echo(f"{'stopped' if item.get('was_running') else 'already ended'} "
-                               f"{item.get('address') or item['tmux']} (tmux session {spawn_remote.split(item['tmux'])[1]} "
-                               f"on {item['node']})")
         if as_json:
             click.echo(json.dumps(results))
         for what, why in unstopped.items():

@@ -781,6 +781,37 @@ def test_serve_refuses_a_token_issued_to_another_node(hub, delivered):
     assert bridge.serve(hub.url, "laptop", hub.box_token, stopping=lambda: False) == 1
 
 
+@pytest.mark.parametrize("cut", ["held", "publication", "accepted"])
+def test_bridge_finishes_a_held_request_across_a_reconnect(hub, delivered, monkeypatch, cut):
+    message = post(hub, to="box", mode="request")
+    request = hubclient.HubClient.request
+    held_seen = disconnected = completed = False
+
+    def interrupt(client, method, path, body=None):
+        nonlocal held_seen, disconnected, completed
+        ack = body.get("outcome") if path == "/v1/acks" else None
+        publication = held_seen and method == "PUT" and path == "/v1/sessions"
+        if not disconnected and ((cut == "publication" and publication) or cut == ack == "accepted"):
+            disconnected = True
+            raise hubclient.HubUnavailable("lost connection before sending")
+        result = request(client, method, path, body)
+        if ack == "held":
+            held_seen = True
+            if cut == "held" and not disconnected:
+                disconnected = True
+                raise hubclient.HubUnavailable("lost connection after sending")
+        if ack == "accepted":
+            completed = True
+        return result
+
+    monkeypatch.setattr(bridge.provision, "handle", lambda *_: ("accepted", {"address": "box/omp:worker-1"}))
+    monkeypatch.setattr(hubclient.HubClient, "request", interrupt)
+    monkeypatch.setattr(bridge, "POLL_SECONDS", 0.1)
+    deadline = time.monotonic() + 12
+    bridge.serve(hub.url, "box", hub.box_token, stopping=lambda: completed or time.monotonic() > deadline)
+    assert (disconnected, outcome(hub, message)) == (True, "accepted")
+
+
 def test_a_second_bridge_on_the_same_machine_is_refused(hub, delivered):
     held = Path(bridge.bridge_dir() / "serve.lock")
     held.parent.mkdir(parents=True, exist_ok=True)

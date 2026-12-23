@@ -505,8 +505,12 @@ class Bridge:
         """Answer each request whose thread ended; one the relay did not take is answered on the next step."""
         rows = self.requests.take()
         if any(outcome == "accepted" and result.get("address") for _, outcome, result in rows):
-            # A session started for a teleport is published before its origin learns its address.
-            self.publish()
+            # The origin needs a routable address even if the first publication failed.
+            try:
+                self.publish()
+            except (hubclient.HubUnavailable, hubclient.HubRefused):
+                self.requests.put_back(rows)
+                raise
         for index, (delivery, outcome, result) in enumerate(rows):
             self.ingress.finish(delivery, outcome, json.dumps(result))
             try:
@@ -706,6 +710,8 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
     stopping = stopping or (lambda: False)
     forward = tunnel.Tunnel(tunnel.destination(hub), hub_port) if hub.startswith("ssh://") else None
     ingress, backoff = Ingress(bridge_dir() / "ingress.db"), 1.0
+    # The relay never redelivers held requests. Their workers must outlive a connection.
+    requests = Requests(node)
     stream = None
     archive = archive or ArchiveLanes()
     from . import box
@@ -734,7 +740,7 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
                     logger.info("receiving deliveries over the relay's stream")
                 except StreamUnsupported as unsupported:
                     logger.info("%s; long-polling /v1/inbox", unsupported)
-                bridge = Bridge(client, node, ingress, stream, listing=listing)
+                bridge = Bridge(client, node, ingress, stream, requests=requests, listing=listing)
                 _report(url=url, connected=time.time(), last_error=None, transport="stream" if stream else "long-poll")
                 while not (stop_requested or stopping()):
                     if forward and not forward.alive():

@@ -527,7 +527,7 @@ Default project roots are `~/Documents`, `~/code`, `~/src`, `~/projects`, `~/dev
 one-conv live spawn claude --on review-1 --create --cwd ../api --brief-file brief.md --yes
 ```
 
-That rents `review-1`, installs what agents need, joins it to the relay, sends it the commit checked out in `../api`, checks the box, and starts the agent there. Allow several minutes for a new box: the agent starts only once the check has passed. On a box that already runs, the agent starts in seconds.
+That rents `review-1`, installs what agents need, joins it to the relay, sends it the commit checked out in `../api`, checks the box, and starts the agent there. Allow about 15 minutes for a new box: the agent starts only once the check has passed, and the check restarts the VM once. On a box that already runs, the agent starts in seconds.
 
 The renting machine needs a logged-in `coder` CLI and a bridge, or another relay node that rents for it (see [Renting from a machine without a Coder login](#renting-from-a-machine-without-a-coder-login)). Set the [agent logins](#agent-logins-on-a-box) once before the first box.
 

@@ -13,7 +13,7 @@ from .model import parse_address
 ACCEPT_KEY = "accept_boxes"
 BROKER = {"box-probe", "box-list", "box-create", "box-status", "box-start", "box-stop", "box-delete",
           "box-repair", "box-upgrade"}
-AGENT = {"agent-start", "agent-stop", "agent-screen", "agent-press", "agents"}
+AGENT = {"agent-start", "agent-stop", "agent-screen", "agent-press", "agent-check", "agents"}
 CODE = {"code-has", "code-put", "code-finish", "code-cancel", "code-fetch"}
 KINDS = BROKER | AGENT | CODE | {"box-check"}
 

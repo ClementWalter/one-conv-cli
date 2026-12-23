@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -886,9 +887,58 @@ def test_create_exits_with_the_worst_check(created, first, second, expected):
     assert live("create", "a", "b", "--yes").exit_code == expected
 
 
+@pytest.fixture
+def checking(monkeypatch, tmp_path):
+    """Make `body` the program a check runs."""
+    def program(body):
+        launcher = tmp_path / "one-conv"
+        launcher.write_text(f"#!{sys.executable}\nimport sys, time\n{body}\n")
+        launcher.chmod(0o755)
+        monkeypatch.setattr(box_create.service, "LAUNCHER", launcher)
+    return program
+
+
+def test_a_check_is_followed_while_it_runs(checking, tmp_path):
+    """The program goes on only once its first line was heard."""
+    heard = tmp_path / "heard"
+    checking(f"""from pathlib import Path
+print("ok bridge", file=sys.stderr, flush=True)
+end = time.time() + 20
+while not Path({str(heard)!r}).exists() and time.time() < end: time.sleep(0.01)
+print("ready" if Path({str(heard)!r}).exists() else "nobody listened")""")
+    assert box_create.prove("review-1", ".", say=lambda line: heard.write_text(line)) == (0, "ready")
+
+
+def test_progress_names_its_box(checking):
+    checking('print("ok bridge", file=sys.stderr)')
+    said = []
+    box_create.prove("review-1", ".", say=said.append)
+    assert said == ["review-1: ok bridge"]
+
+
+def test_a_check_without_a_report_gives_its_last_words(checking):
+    checking('print("no relay", file=sys.stderr); sys.exit(1)')
+    assert box_create.prove("review-1", ".") == (1, "no relay")
+
+
+def test_a_check_that_never_ends_is_a_failure(checking, monkeypatch):
+    checking("time.sleep(60)")
+    monkeypatch.setattr(box_create, "CHECK_SECONDS", 0.5)
+    assert box_create.prove("review-1", ".")[0] == -9
+
+
+def test_a_check_out_of_time_ends_with_all_it_started(checking, monkeypatch):
+    """The launcher only starts the program that checks, which holds the same pipes."""
+    checking("import subprocess; subprocess.run([sys.executable, '-c', 'import time; time.sleep(8)'])")
+    monkeypatch.setattr(box_create, "CHECK_SECONDS", 1)
+    started = time.monotonic()
+    box_create.prove("review-1", ".")
+    assert time.monotonic() - started < 5
+
+
 def test_boxes_of_one_call_are_each_others_peers(monkeypatch, tmp_path):
     peers = {}
-    monkeypatch.setattr(box_create, "prove", lambda node, cwd, others, harnesses: peers.setdefault(node, others) and done() or done())
+    monkeypatch.setattr(box_create, "prove", lambda node, cwd, others, harnesses, say: (peers.setdefault(node, others), (0, ""))[1])
     box_create.finish(["a", "b"], str(tmp_path))
     assert peers == {"a": ["b"], "b": ["a"]}
 
@@ -979,6 +1029,8 @@ def test_only_a_coder_box_needs_proof_that_nobody_works_there(monkeypatch, provi
     def who(argv, **kw):
         if seen == "timeout":
             raise subprocess.TimeoutExpired(argv, 1)
+        if provider == "coder" and seen in ("idle", "login"):
+            return done("1 0 ? systemd" if seen == "idle" else "10 1 pts/0 zsh")
         return WHO.get(seen, done())
     monkeypatch.setattr(remote, "call", call)
     monkeypatch.setattr(box, "address", lambda *args: "192.0.2.1")

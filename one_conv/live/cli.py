@@ -625,18 +625,31 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                 spawn.launch(member.harness, "brief", cwd, member.harness_args(), mode)
             except ValueError as error:
                 raise click.UsageError(f"member {index} ({member.label}): {error}") from None
+
+        def refuse_unaccepted(ask):
+            """Stop before any member starts when one of them would wait for a person on its machine."""
+            for index, member, _ in plans:
+                args = member.harness_args()
+                refusal = (spawn_remote.unaccepted_mode(member.node, member.harness, args, mode, create, ask) if member.node
+                           else spawn.unaccepted_mode(member.harness, [*spawn.mode_flags(member.harness, mode), *args]))
+                if refusal:
+                    raise click.ClickException(f"member {index} ({member.label}): {refusal} No member was started.")
+        # A preview asks no machine: it knows this one and the ones it would rent.
+        refuse_unaccepted(ask=yes)
         if not yes:
             click.echo(f"would start swarm {swarm_id} in {cwd}, reporting to {swarm.report_target(initiator)}:")
+            # A model and a machine make a label longer than the column: the tmux names stay aligned.
+            width = max(20, *(len(member.label) for _, member, _ in plans))
             for index, member, name in plans:
                 lead_mark = "  (lead)" if index == lead else ""
                 if member.node:
-                    click.echo(f"  {index}. {member.label:<20} tmux {name}{lead_mark}\n"
+                    click.echo(f"  {index}. {member.label:<{width}} tmux {name}{lead_mark}\n"
                                f"     on {member.node}, in a checkout of commit {commit[:12]}")
                     continue
                 brief = brief_of(index, cwd)
                 command = spawn.launch(member.harness, brief, cwd, member.harness_args(), mode)
                 argv = ["BRIEF" if part == brief else part for part in command.argv]
-                click.echo(f"  {index}. {member.label:<20} tmux {name}{lead_mark}\n     {shlex.join(argv)}"
+                click.echo(f"  {index}. {member.label:<{width}} tmux {name}{lead_mark}\n     {shlex.join(argv)}"
                            + ("  (BRIEF through its inbox)" if command.inbox_brief else ""))
             for node in away:
                 click.echo(f"  {_machine_plan(node, create)}")
@@ -651,6 +664,9 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             click.echo(_left_behind(dirty), err=True)
         harnesses = {member.node: member.harness for _, member, _ in reversed(plans) if member.node}
         folders = spawn_remote.prepare(away, cwd, create, harnesses, lambda line: click.echo(line, err=True)) if away else {}
+        if away:
+            # A machine that was off answers now that it is on.
+            refuse_unaccepted(ask=True)
 
         def start_one(index, member, name):
             """(index, member, address, recorded name), or the failure of one member."""
@@ -782,6 +798,8 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             command = spawn.launch(harness, text, cwd, list(harness_args), mode)
         except ValueError as error:
             raise click.UsageError(str(error)) from None
+        if refusal := spawn.unaccepted_mode(harness, spawn.flags_of(command.argv)):
+            raise click.ClickException(refusal)
         name = tmux_session or spawn.tmux_name(harness, cwd, spawn.tmux_taken)
         if not yes:
             click.echo(f"would start in tmux session {name} ({cwd}):\n  {shlex.join(command.argv)}")
@@ -818,6 +836,9 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         except ValueError as error:
             raise click.UsageError(str(error)) from None
         name = tmux_session or spawn_remote.session_name(harness, cwd)
+        # Asked before a machine is rented or sent anything; a preview asks no machine.
+        if refusal := spawn_remote.unaccepted_mode(node, harness, harness_args, mode, create, ask=yes):
+            raise click.ClickException(refusal)
         if not yes:
             click.echo(f"would start {harness} on {node} in tmux session {name}, in a checkout of commit {commit[:12]} "
                        f"of {cwd}\n  {_machine_plan(node, create)}")

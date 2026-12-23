@@ -169,6 +169,27 @@ def test_a_working_box_is_ready(world):
     assert box_check.verdict(list(rows(world).values())) == "ready"
 
 
+def test_the_claude_mode_note_names_the_alternative(world):
+    world.facts["claude_yolo"] = False
+    assert rows(world)["claude yolo mode"].detail == "not accepted by the user on this machine; --mode auto works"
+
+
+def test_an_accepted_claude_mode_is_reported(world):
+    world.facts["claude_yolo"] = True
+    assert rows(world)["claude yolo mode"].detail == "accepted by the user on this machine"
+
+
+def test_a_codex_only_check_omits_the_claude_mode_note(world):
+    world.facts["claude_yolo"] = False
+    assert "claude yolo mode" not in rows(world, harnesses=("codex",))
+
+
+@pytest.mark.parametrize("peer, expected", [("other", 0), ("", 3)])
+def test_the_claude_mode_note_does_not_change_the_exit_code(world, peer, expected):
+    world.facts["claude_yolo"] = False
+    assert box_check.EXIT[box_check.verdict(list(rows(world, peer=peer).values()))] == expected
+
+
 def test_a_first_box_is_unproven(world):
     assert box_check.verdict(list(rows(world, peer="").values())) == "unproven"
 
@@ -740,6 +761,30 @@ def test_only_a_test_session_can_be_stopped():
         box_probe.stop_probe("claude:x", "claude-app")
 
 
+@pytest.mark.parametrize("processes", ["12 1 pts/1 zsh", "4242 1 ? tmux: server\n12 4242 pts/1 bash"])
+def test_a_terminal_outside_the_default_tmux_server_blocks_restart(monkeypatch, processes):
+    monkeypatch.setattr(box_probe, "tmux_sessions", lambda: {})
+    monkeypatch.setattr(router, "list_all", lambda: [])
+    monkeypatch.setattr(box_probe, "run", lambda argv: (0, processes))
+    assert box_probe.activity()["others"] == ["terminal pts/1"]
+
+
+def test_an_unreadable_terminal_list_blocks_the_check(monkeypatch):
+    monkeypatch.setattr(box_probe, "tmux_sessions", lambda: {})
+    monkeypatch.setattr(box_probe, "run", lambda argv: (0, ""))
+    with pytest.raises(box_probe.CheckError, match="terminal process list"):
+        box_probe.activity()
+
+
+def test_a_probe_pane_is_not_a_second_login(monkeypatch):
+    monkeypatch.setattr(box_probe, "tmux_sessions", lambda: {"check-stub-1": "3537:$1:1"})
+    probe = {"tmux": "check-stub-1", "id": "3537:$1:1"}
+    monkeypatch.setattr(box_probe, "proofs", lambda: {"probes": {"claude:test": probe}})
+    monkeypatch.setattr(router, "list_all", lambda: [])
+    monkeypatch.setattr(box_probe, "run", lambda argv: (0, "3537 1 ? tmux: server\n9 3537 pts/1 bash"))
+    assert box_probe.activity() == {"sessions": [], "others": [], "probes": ["claude:test"]}
+
+
 def test_an_unregistered_tmux_session_with_a_probe_name_blocks_reboot(monkeypatch):
     monkeypatch.setattr(box_probe, "tmux_sessions", lambda: {"check-stub-1": "42:$1:1"})
     monkeypatch.setattr(router, "list_all", lambda: [])
@@ -874,6 +919,25 @@ def test_a_second_check_waits_for_the_first_probe_to_finish(world):
     world.activities = [{"sessions": [], "others": [], "probes": ["claude:test"]}]
     rows(world)
     assert world.steps().count("activity") == 2
+
+
+def test_reboot_rechecks_other_activity_after_the_last_probe_leaves(world):
+    world.activities = [{"sessions": ["claude:ending"], "others": [], "probes": ["claude:test"]}]
+    assert rows(world)[box_check.REBOOT_ROW].state == OK
+
+
+def test_a_real_login_still_blocks_reboot_after_another_check(world):
+    world.activities = [{"sessions": [], "others": ["login me"], "probes": ["claude:test"]}]
+    world.facts["others"] = ["login me"]
+    rows(world)
+    assert "box-stop" not in world.steps()
+
+
+def test_reboot_gives_up_on_an_overlapping_check_at_the_deadline(world):
+    world.activities = [{"sessions": [], "others": [], "probes": ["claude:test"]}]
+    clock = iter([0, box_check.RETURN_SECONDS])
+    checker = box_check.Checker("cloud", world, world, clock=lambda: next(clock))
+    assert checker.reboot(world.facts)[0].state == FAILED
 
 
 def test_row_details_are_redacted():

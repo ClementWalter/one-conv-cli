@@ -342,6 +342,18 @@ def test_a_sender_that_never_ran_here_is_refused_when_missing(sending):
         router.send("mac/claude:aaa", "invalid sender", LiveSession("omp", "absent"))
 
 
+@pytest.mark.parametrize("status, sender", [(400, SESSION), (403, SESSION), (409, SESSION), (None, LiveSession("omp", "absent"))])
+def test_immediate_refusals_leave_no_reason_file(sending, monkeypatch, status, sender):
+    if status:
+        answering(monkeypatch, refuse(status))
+    try:
+        router.send("mac/claude:aaa", "refused", sender)
+    except router.LiveError:
+        assert list(hubclient.outbox().glob("*.reason")) == []
+    else:
+        pytest.fail("the relay did not refuse the message")
+
+
 @pytest.fixture
 def last_report(sending, restarting, monkeypatch):
     with monkeypatch.context() as patch:

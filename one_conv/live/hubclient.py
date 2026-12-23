@@ -229,6 +229,13 @@ def _receipt_for(receipt, message_id: str) -> bool:
                for row in receipt["recipients"])
 
 
+def discard(path: Path) -> None:
+    """A final refusal already shown to the sender needs no queued record or diagnostics."""
+    path.unlink(missing_ok=True)
+    path.with_suffix(".reason").unlink(missing_ok=True)
+    path.with_suffix(".sender").unlink(missing_ok=True)
+
+
 def submit(hub: HubClient, message: dict) -> dict | None:
     """Post a message so that a crash or an ambiguous answer can neither lose it nor double it.
 
@@ -241,10 +248,11 @@ def submit(hub: HubClient, message: dict) -> dict | None:
     state, detail = _outcome(hub, message, path)
     if state == "retry":
         return None  # The hub may or may not have stored it; only a retry under this id can tell.
-    if not unpublished(detail):
-        path.unlink(missing_ok=True)
     if state == "refused":
+        if not unpublished(detail):
+            discard(path)
         raise detail
+    path.unlink(missing_ok=True)
     return detail
 
 

@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from one_conv.live import remote, router, spawn, spawn_remote
+from one_conv.live import box_create, nodes, remote, router, spawn, spawn_remote
 from one_conv.live.model import LiveSession
 
 
@@ -135,6 +135,72 @@ def test_an_agent_without_a_login_is_refused_with_its_machine(monkeypatch, box):
 def test_an_unknown_request_is_an_error(box):
     with pytest.raises(ValueError):
         spawn_remote.handle({"kind": "agent-shell"}, "mac/user")
+
+
+@pytest.fixture
+def accepted(tmp_path):
+    """The user accepted Claude Code's warning about running without permission prompts on this machine."""
+    settings = tmp_path / "claude-config" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"skipDangerousModePermissionPrompt": True}))
+
+
+def test_claude_in_yolo_mode_is_refused_on_a_machine_whose_user_never_accepted_it(box):
+    with pytest.raises(remote.Refused, match="never allowed to run with --dangerously-skip-permissions on box-1"):
+        _start(box, harness="claude", mode="yolo")
+
+
+def test_a_start_refused_for_its_mode_starts_nothing(box):
+    with pytest.raises(remote.Refused):
+        _start(box, harness="claude", mode="yolo")
+    assert box.started == []
+
+
+def test_claude_in_yolo_mode_starts_on_a_machine_whose_user_accepted_it(monkeypatch, box, accepted):
+    _registers(monkeypatch, box, "claude")
+    assert _start(box, harness="claude", mode="yolo")["address"] == "box-1/claude:k9"
+
+
+def test_claude_in_auto_mode_starts_on_a_machine_that_never_accepted_yolo_mode(monkeypatch, box):
+    _registers(monkeypatch, box, "claude")
+    assert _start(box, harness="claude", mode="auto")["state"] == "registered"
+
+
+def _check(**fields):
+    return spawn_remote.handle({"kind": "agent-check", "harness": "claude", "mode": "yolo", **fields}, "mac/claude:c1")
+
+
+def test_a_machine_says_before_any_start_that_its_user_never_accepted_yolo_mode(box):
+    assert _check()["refusal"].startswith("Claude Code was never allowed to run with --dangerously-skip-permissions on box-1")
+
+
+def test_a_machine_whose_user_accepted_yolo_mode_has_no_refusal(box, accepted):
+    assert _check()["refusal"] == ""
+
+
+@pytest.mark.parametrize("fields", [{"mode": "auto"}, {"mode": "ask"}, {"harness": "codex"}], ids=["auto", "ask", "codex"])
+def test_a_start_without_a_first_time_warning_has_no_refusal(box, fields):
+    assert _check(**fields)["refusal"] == ""
+
+
+def test_a_flag_among_the_arguments_counts_like_the_mode(box):
+    assert _check(mode="ask", args=["--dangerously-skip-permissions"])["refusal"] != ""
+
+
+def test_a_check_starts_nothing(box):
+    _check()
+    assert box.started == []
+
+
+@pytest.mark.parametrize("fields", [{"harness": "vim"}, {"harness": "omp", "mode": "auto"}], ids=["unknown-harness", "mode-it-lacks"])
+def test_a_check_of_a_start_that_cannot_work_is_refused(box, fields):
+    with pytest.raises(remote.Refused):
+        _check(**fields)
+
+
+def test_a_check_that_cannot_be_read_is_an_error(box):
+    with pytest.raises(ValueError):
+        _check(args="--model x")
 
 
 @pytest.fixture
@@ -325,6 +391,77 @@ def mac(monkeypatch):
     monkeypatch.setattr(remote, "call", relay.call)
     monkeypatch.setattr(spawn, "tmux_taken", lambda name: False)
     return relay
+
+
+@pytest.fixture
+def listed(mac, monkeypatch):
+    """The relay lists box-1 as on and box-2 as off; `mac` has no box of its own."""
+    monkeypatch.setattr(box_create, "relay", lambda: None)
+    monkeypatch.setattr(nodes, "listed", lambda hub: [{"node": "box-1", "online": True}, {"node": "box-2", "online": False}])
+    return mac
+
+
+def test_a_machine_that_is_on_says_itself_whether_its_user_accepted_the_mode(listed):
+    listed.answers[("box-1", "agent-check")] = {"refusal": "never allowed on box-1"}
+    assert spawn_remote.unaccepted_mode("box-1", "claude", [], "yolo") == "never allowed on box-1"
+
+
+def test_a_machine_is_asked_with_the_harness_arguments_and_mode_of_the_start(listed):
+    spawn_remote.unaccepted_mode("box-1", "claude", ["--model", "opus"], "yolo")
+    assert listed.asked == [("box-1", "agent-check", {"harness": "claude", "args": ["--model", "opus"], "mode": "yolo"})]
+
+
+def test_a_machine_whose_user_accepted_the_mode_is_no_refusal(listed):
+    listed.answers[("box-1", "agent-check")] = {"refusal": ""}
+    assert spawn_remote.unaccepted_mode("box-1", "claude", [], "yolo") == ""
+
+
+def test_a_machine_that_is_off_is_not_asked(listed):
+    spawn_remote.unaccepted_mode("box-2", "claude", [], "yolo")
+    assert listed.asked == []
+
+
+def test_a_preview_asks_no_machine(listed):
+    spawn_remote.unaccepted_mode("box-1", "claude", [], "yolo", ask=False)
+    assert listed.asked == []
+
+
+def test_a_machine_to_rent_has_accepted_nothing(listed):
+    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True).startswith(
+        "box-9 would be a new machine, where Claude Code was never allowed to run with --dangerously-skip-permissions")
+
+
+def test_a_machine_to_rent_is_refused_in_a_preview_too(listed):
+    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True, ask=False) != ""
+
+
+def test_an_unknown_machine_nobody_would_rent_is_left_to_the_plan(listed):
+    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo") == ""
+
+
+def test_a_box_of_this_machine_that_left_the_relay_is_not_a_new_machine(listed, monkeypatch):
+    from one_conv.live import box as boxes
+    monkeypatch.setattr(boxes, "load", lambda: {"box-9": object()})
+    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True) == ""
+
+
+@pytest.mark.parametrize(("harness", "mode"), [("codex", "yolo"), ("claude", "auto"), ("claude", "ask"), ("omp", "auto")],
+                         ids=["codex-yolo", "claude-auto", "claude-ask", "mode-it-lacks"])
+def test_a_start_without_a_first_time_warning_asks_nobody(listed, harness, mode):
+    spawn_remote.unaccepted_mode("box-1", harness, [], mode)
+    assert listed.asked == []
+
+
+@pytest.mark.parametrize("answer", [remote.Refused("unknown agent request 'agent-check'"), remote.Unreachable("no answer"),
+                                    {"refusal": 7}, {}], ids=["older-one-conv", "silent", "not-text", "empty"])
+def test_a_machine_that_cannot_say_is_left_to_refuse_at_the_start(listed, answer):
+    listed.answers[("box-1", "agent-check")] = answer
+    assert spawn_remote.unaccepted_mode("box-1", "claude", [], "yolo") == ""
+
+
+def test_a_relay_that_does_not_answer_is_no_refusal(listed, monkeypatch):
+    monkeypatch.setattr(nodes, "listed", lambda hub: (_ for _ in ()).throw(OSError("down")))
+    assert spawn_remote.unaccepted_mode("box-1", "claude", [], "yolo") == ""
 
 
 def _ask_start(swarm_id=""):
@@ -907,3 +1044,8 @@ def test_names_a_keeper_sends_that_are_no_variable_names_are_left_out(kept_elsew
 def test_no_more_names_are_sent_than_a_machine_takes(kept_elsewhere, monkeypatch):
     monkeypatch.setattr(spawn_remote, "_given", {"box-1": [f"N{n}" for n in range(40)]})
     assert len(spawn_remote.needed("box-1")) == spawn_remote.MAX_NEEDS
+
+
+def test_a_login_variable_is_never_the_name_left_out(kept_elsewhere, monkeypatch):
+    monkeypatch.setattr(spawn_remote, "_given", {"box-1": [f"A{n}" for n in range(16)] + ["CODEX_ACCESS_TOKEN"]})
+    assert "CODEX_ACCESS_TOKEN" in spawn_remote.needed("box-1")

@@ -256,21 +256,56 @@ def address(box: Box, run=subprocess.run) -> str:
     return ips[0] if ips else ""
 
 
+TERMINAL_PS = ["ps", "-eo", "pid=,ppid=,tty=,comm="]
+
+
+def coder_terminals(output: str, tmux_servers: set[int] | None = None) -> list[str]:
+    """Coder opens terminals without recording them in utmp. Count each outer terminal once."""
+    processes = {}
+    try:
+        for line in output.splitlines():
+            pid, parent, tty, command = line.split(None, 3)
+            processes[int(pid)] = (int(parent), tty, command)
+    except ValueError:
+        raise BoxError("cannot read the terminal process list") from None
+    if not processes:
+        raise BoxError("empty terminal process list")
+
+    def in_pane(pid: int) -> bool:
+        # The keeper ignores all panes. Reboot checks only the default server separately.
+        seen = set()
+        while pid in processes and pid not in seen:
+            seen.add(pid)
+            parent, _, command = processes[pid]
+            if command == "tmux: server" and (tmux_servers is None or pid in tmux_servers):
+                return True
+            pid = parent
+        return False
+
+    # A background job can keep its pane's tty after its parent exits.
+    terminals = {pid: tty for pid, (_, tty, _) in processes.items() if tty.startswith("pts/")}
+    panes = {tty for pid, tty in terminals.items() if in_pane(pid)}
+    return sorted(set(terminals.values()) - panes)
+
+
 def ssh_logins(box: Box, run=subprocess.run) -> list[str]:
-    """Terminal logins on the box (`who`); empty when there are none or a Scaleway box cannot be reached.
+    """Terminal logins on the box; empty when there are none or a Scaleway box cannot be reached.
 
     A Coder workspace that cannot be reached is a BoxError: whoever works there would lose their session.
     A command run over ssh, such as this check itself, opens no terminal, so it is not listed."""
     host = address(box, run)
     if not host:
         return []
+    command = shlex.join(TERMINAL_PS) if box.provider == "coder" else "who"
     try:
-        result = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *_proxy(box), f"{box.login}@{host}", "who"],
+        result = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *_proxy(box), f"{box.login}@{host}", command],
                      check=False, capture_output=True, text=True, timeout=SSH_TIMEOUT)
     except subprocess.TimeoutExpired:
         result = subprocess.CompletedProcess([], SSH_FAILED, "", "")
     if result.returncode and box.provider == "coder":
         raise BoxError(f"{box.node} does not say who is logged in")
+    if box.provider == "coder":
+        return coder_terminals(result.stdout)
     return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
 
 

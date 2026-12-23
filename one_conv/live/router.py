@@ -514,7 +514,7 @@ def _submit_published(hub, message: dict) -> dict | None:
         if harness and any(s.address == sender for s in list_all(harness)):
             marker.touch(mode=0o600)
         elif refused:
-            path.unlink(missing_ok=True)
+            hubclient.discard(path)
             raise refused
     if not path.exists():
         marker.unlink(missing_ok=True)

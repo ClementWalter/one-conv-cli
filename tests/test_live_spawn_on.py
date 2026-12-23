@@ -50,6 +50,37 @@ def world(monkeypatch):
     return result
 
 
+@pytest.fixture
+def unaccepted(monkeypatch):
+    """Every machine answers that its user never accepted the mode asked for; `asked` records who was asked how."""
+    asked = []
+
+    def answer(node, harness, args, mode, create=False, ask=True):
+        asked.append((node, harness, mode, create, ask))
+        return f"never allowed on {node}"
+    monkeypatch.setattr(spawn_remote, "unaccepted_mode", answer)
+    return asked
+
+
+def test_an_agent_that_would_wait_for_a_person_on_its_machine_is_refused(world, unaccepted, tmp_path):
+    assert spawn_on(tmp_path, "--mode", "yolo").output == "Error: never allowed on box-1\n"
+
+
+def test_a_machine_is_not_readied_for_an_agent_that_would_wait_for_a_person(world, unaccepted, tmp_path):
+    spawn_on(tmp_path, "--mode", "yolo")
+    assert (world.prepared, world.asked) == ([], [])
+
+
+def test_the_machine_is_asked_for_the_start_as_it_would_be_made(world, unaccepted, tmp_path):
+    spawn_on(tmp_path, "--mode", "yolo", "--create")
+    assert unaccepted == [("box-1", "claude", "yolo", True, True)]
+
+
+def test_a_preview_of_a_start_elsewhere_asks_no_machine(world, unaccepted, tmp_path):
+    spawn_on(tmp_path, "--mode", "yolo", yes=False)
+    assert unaccepted == [("box-1", "claude", "yolo", False, False)]
+
+
 def spawn_on(tmp_path, *options, node="box-1", yes=True):
     return CliRunner().invoke(build_live_group(["one-conv"]), [
         "spawn", "claude", "--cwd", str(tmp_path), "--brief", "review", "--on", node, *(["--yes"] if yes else []), *options])

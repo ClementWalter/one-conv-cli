@@ -52,6 +52,8 @@ VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 RESTORE_SECONDS = 300.0
 # A machine's own words about an agent's login are built from fixed text; anything longer is not that.
 TROUBLE_CHARS = 400
+# A machine's sentence on a mode it cannot start alone is shown whole, a stranger's text is not.
+REFUSAL_CHARS = 800
 
 
 def own_node() -> str:
@@ -187,6 +189,8 @@ def _start(request: dict, sender: str) -> dict:
         command = spawn.launch(harness, brief, cwd, args, str(request.get("mode") or "ask"))
     except (ValueError, KeyError) as error:
         raise remote.Refused(str(error)) from None
+    if refusal := spawn.unaccepted_mode(harness, spawn.flags_of(command.argv), node):
+        raise remote.Refused(refusal)
     wait = request.get("wait")
     wait = 120.0 if wait is None else max(0.0, min(float(wait), MAX_START_WAIT))
     started = request.get("started")
@@ -275,7 +279,22 @@ def _press(request: dict, sender: str) -> dict:
     return {}
 
 
-HANDLERS = {"agent-start": _start, "agent-stop": _stop, "agents": _list, "agent-screen": _screen, "agent-press": _press}
+def _check(request: dict, sender: str) -> dict:
+    """Whether a start of `harness` in `mode` would wait for a person here, asked before anything is sent or started."""
+    harness, args = request.get("harness"), request.get("args") or []
+    if harness not in spawn.SPAWNABLE:
+        raise remote.Refused(f"cannot start {harness!r} sessions: use one of {', '.join(spawn.SPAWNABLE)}")
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        raise ValueError("agent-check takes args as a list of strings")
+    try:
+        flags = [*spawn.mode_flags(harness, str(request.get("mode") or "ask")), *args]
+    except (ValueError, KeyError) as error:
+        raise remote.Refused(str(error)) from None
+    return {"node": own_node(), "refusal": spawn.unaccepted_mode(harness, flags, own_node())}
+
+
+HANDLERS = {"agent-start": _start, "agent-stop": _stop, "agents": _list, "agent-screen": _screen, "agent-press": _press,
+            "agent-check": _check}
 
 
 def handle(request: dict, sender: str) -> dict:
@@ -331,12 +350,50 @@ def renewal(node: str, harness: str) -> str:
 _given: dict[str, list[str]] = {}
 
 
+def unaccepted_mode(node: str, harness: str, args: list[str], mode: str, create: bool = False, ask: bool = True) -> str:
+    """Why `harness` started in `mode` on `node` would wait for a person; empty when it would not, or when nothing says yet.
+
+    A machine `create` would rent has accepted nothing. A machine that is on answers for itself when
+    `ask`. One that is off, or that runs an older one-conv, answers at the start, which it refuses
+    before anything runs.
+    """
+    from . import box, box_create, hubclient, nodes
+    try:
+        warnings = spawn.mode_warnings(harness, [*spawn.mode_flags(harness, mode), *args])
+    except (ValueError, KeyError):
+        return ""  # `spawn.launch` refuses that mode in its own words.
+    if not warnings:
+        return ""
+    try:
+        row = next((row for row in nodes.listed(box_create.relay()) if row["node"] == node), None)
+    except (box.BoxError, hubclient.HubUnavailable, hubclient.HubRefused, OSError):
+        return ""
+    if row is None and box.load().get(node) is None:
+        if not create:
+            return ""  # Not a machine at all: the plan says so.
+        flag = next(iter(warnings))
+        return (f"{node} would be a new machine, where Claude Code was never allowed to run with {flag}: it would open "
+                "its warning about that mode, which only the user may accept, and a detached session waits on it for "
+                "ever. --mode auto needs no acceptance.")
+    if not ask or row is None or not row.get("online"):
+        return ""
+    try:
+        answer = remote.call(node, "agent-check", timeout=ASK_SECONDS, harness=harness, args=args, mode=mode)
+    except (remote.Unreachable, remote.Refused, hubclient.HubUnavailable, hubclient.HubRefused, OSError, ValueError):
+        return ""
+    refusal = answer.get("refusal")
+    return refusal[:REFUSAL_CHARS] if isinstance(refusal, str) else ""
+
+
 def needed(node: str) -> list[str]:
     """The variables `node` was given, which an agent there must find; none when nobody said which."""
     from . import box
     item = box.load().get(node)
     names = sorted(item.env) if item is not None else _given.get(node, [])
-    return [name for name in names if isinstance(name, str) and VARIABLE.fullmatch(name)][:MAX_NEEDS]
+    logins = {name for names_of in spawn.LOGIN_VARIABLES.values() for name in names_of}
+    valid = [name for name in names if isinstance(name, str) and VARIABLE.fullmatch(name)]
+    # A machine takes MAX_NEEDS names: the ones a harness logs in with are never the ones left out.
+    return sorted(valid, key=lambda name: name not in logins)[:MAX_NEEDS]
 
 
 def restore(node: str) -> bool:

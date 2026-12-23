@@ -24,7 +24,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .. import board
-from . import box_create, box_setup, bridge, claude, codex, router, service, spawn, stub
+from . import box, box_create, box_setup, bridge, claude, codex, router, service, spawn, stub
 from .model import is_session_id, live_home, parse_address
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -262,10 +262,14 @@ def activity() -> dict:
     running = {address: row for address, row in proofs().get("probes", {}).items()
                if sessions.get(row["tmux"]) == row["id"]}
     names = {row["tmux"] for row in running.values()}
-    code, logins = run(["who"])
+    code, processes = run(box.TERMINAL_PS)
     if code:
         raise CheckError("cannot check terminal logins")
-    others = [f"login {line.split()[0]}" for line in logins.splitlines() if line.strip()]
+    servers = {int(identity.partition(":")[0]) for identity in sessions.values()}
+    try:
+        others = [f"terminal {tty}" for tty in box.coder_terminals(processes, servers)]
+    except box.BoxError as error:
+        raise CheckError(str(error)) from error
     others += [f"tmux {name}" for name in sessions if name not in names]
     return {"others": others, "probes": list(running),
             "sessions": [s.address for s in router.list_all() if s.address not in running]}
@@ -290,6 +294,7 @@ def facts(request: dict, node: str) -> dict:
         return {"bridge": bridge_facts(node), "tools": found.result(),
                 "logins": {key: status == "accepted" for key, status in statuses.items()},
                 "login_status": statuses,
+                "claude_yolo": not spawn.unaccepted_mode("claude", spawn.mode_flags("claude", "yolo")),
                 "git": identity, "git_error": error, "proofs": proofs(), "folder": str(check_folder()),
                 **activity(),
                 **({"repository": checkout.result()} if checkout else {})}

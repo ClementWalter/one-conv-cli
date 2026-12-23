@@ -40,7 +40,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from . import agy
+from . import agy, claude
 from .model import LiveSession, live_home
 
 try:
@@ -196,18 +196,80 @@ def prepare_claude(cwd: str, path: Path | None = None) -> bool:
     return True
 
 
+# The setting under which Claude Code records that a person accepted the first-time warning of a flag.
+CLAUDE_MODE_WARNINGS = {"--dangerously-skip-permissions": "skipDangerousModePermissionPrompt"}
+
+
+class ModeNotAccepted(RuntimeError):
+    """The harness would open the first-time warning of its mode, which only a person may accept."""
+
+
+def flags_of(argv: list[str]) -> list[str]:
+    """The arguments of a harness command that come before its brief."""
+    return argv[1:argv.index("--")] if "--" in argv else argv[1:]
+
+
+def mode_warnings(harness: str, flags: list[str]) -> dict[str, str]:
+    """The first-time warnings `harness` opens for `flags`: each flag with the setting that records its acceptance."""
+    return {flag: setting for flag, setting in CLAUDE_MODE_WARNINGS.items() if flag in flags} if harness == "claude" else {}
+
+
+def unaccepted_mode(harness: str, flags: list[str], where: str = "this machine", path: Path | None = None) -> str:
+    """Why `harness` started with `flags` would wait for a person on this machine, named `where`; empty when it would not.
+
+    Claude Code opens a warning the first time it runs without permission prompts, and records the
+    person's acceptance in its settings. A detached session waits on that warning for ever, and
+    the acceptance is the person's to give: this program reads the setting and never writes it.
+    """
+    warnings = mode_warnings(harness, flags)
+    path = path or claude.claude_home() / "settings.json"
+    try:
+        settings = json.loads(path.read_text()) if warnings else {}
+    except (OSError, ValueError):
+        settings = {}
+    accepted = settings if isinstance(settings, dict) else {}
+    flag = next((flag for flag, setting in warnings.items() if accepted.get(setting) is not True), "")
+    if not flag:
+        return ""
+    return (f'Claude Code was never allowed to run with {flag} on {where}: {path} has no "{warnings[flag]}": true. '
+            "It would open its warning about that mode, which only the user may accept, and a detached session waits "
+            f"on it for ever. The user accepts it once in a terminal on {where} with `claude {flag}`; "
+            "--mode auto needs no acceptance.")
+
+
 class NameTaken(RuntimeError):
     """tmux already runs a session of that name."""
 
 
+LIVE_DIR = "ONE_CONV_LIVE_DIR"
+
+
+def in_this_live_folder(env: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """`env` and a command prefix that put a tmux session in this process's live folder.
+
+    A session gets the tmux server's environment, not this process's, and that server may have
+    been started from another folder: an agent messages, records and stops its own hires through
+    the folder of whoever started it. The variable's mere presence marks a separate folder, so a
+    process without it gets a session without it; a relative path is one from this process's folder.
+    """
+    if LIVE_DIR in env:
+        return env, []
+    if LIVE_DIR in os.environ:
+        return env | {LIVE_DIR: os.path.abspath(os.environ[LIVE_DIR])}, []
+    return env, ["env", "-u", LIVE_DIR]
+
+
 def start(name: str, cwd: str, command: Launch) -> None:
     if Path(command.argv[0]).name == "claude":
+        if refusal := unaccepted_mode("claude", flags_of(command.argv)):
+            raise ModeNotAccepted(refusal)
         prepare_claude(cwd)
-    env_flags = [part for key, value in command.env.items() for part in ("-e", f"{key}={value}")]
+    env, unset = in_this_live_folder(command.env)
+    env_flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
     # tmux looks a command up on its server's PATH, which can be older than this process's: name the file itself.
     program = shutil.which(command.argv[0], path=command.env.get("PATH")) or command.argv[0]
     # Several arguments after the options make tmux exec the command without a shell, so the brief needs no quoting.
-    result = _tmux("new-session", "-d", "-s", name, "-c", cwd, *env_flags, "--", program, *command.argv[1:])
+    result = _tmux("new-session", "-d", "-s", name, "-c", cwd, *env_flags, "--", *unset, program, *command.argv[1:])
     if result.returncode and "duplicate session" in result.stderr:
         raise NameTaken(f"tmux session {name} exists already: pick another name")
     if result.returncode:
@@ -232,9 +294,9 @@ def start_free(base: str, cwd: str, command: Launch) -> str:
 
 def start_detached(name: str, argv: list[str]) -> None:
     """Run a helper that is not an agent in tmux session `name`, on this process's PATH and live folder."""
-    # A tmux session gets the tmux server's environment, not this process's.
-    env = [part for key in ("PATH", "ONE_CONV_LIVE_DIR") if key in os.environ for part in ("-e", f"{key}={os.environ[key]}")]
-    result = _tmux("new-session", "-d", "-s", name, *env, "--", *argv)
+    env, unset = in_this_live_folder({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {})
+    env_flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
+    result = _tmux("new-session", "-d", "-s", name, *env_flags, "--", *unset, *argv)
     if result.returncode:
         raise RuntimeError(f"tmux could not start {name}: {result.stderr.strip()}")
 

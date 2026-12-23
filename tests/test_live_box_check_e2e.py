@@ -89,7 +89,7 @@ import os, sys
 sys.stdout.write(f"MainPID={{os.getppid()}}\\nActiveState=active\\nUnitFileState=enabled\\n")
 """)
     executable(tools / "loginctl", f"#!{sys.executable}\nimport sys\nsys.stdout.write('yes')\n")
-    executable(tools / "who", f"#!{sys.executable}\n")
+    executable(tools / "ps", f"#!{sys.executable}\nimport sys\nsys.stdout.write('1 0 ? systemd')\n")
     executable(tools / "coder", f"""#!{sys.executable}
 import json, sys
 from pathlib import Path
@@ -146,6 +146,10 @@ else:
                                   "transcripts", "bridge killed", "one-conv version"])
 def test_a_row_the_bridges_can_prove_is_observed(checked, name):
     assert checked.rows[name]["state"] == "ok", checked.rows[name]
+
+
+def test_an_unaccepted_mode_is_informational(checked):
+    assert checked.rows["claude yolo mode"]["state"] == "info"
 
 
 def test_an_agent_without_a_login_is_named(checked):

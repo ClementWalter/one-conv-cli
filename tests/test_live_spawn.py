@@ -1,12 +1,15 @@
 """`one-conv live spawn`: the harness command, the reply header, the tmux name and the wait for registration."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -101,9 +104,30 @@ def test_omp_has_no_auto_mode():
         spawn.mode_flags("omp", "auto")
 
 
-def test_spawn_dry_run_shows_the_mode_flag(started):
+def test_spawn_dry_run_shows_the_mode_flag(started, accepted):
     result = CliRunner().invoke(build_live_group(["one-conv"]), ["spawn", "claude", "--mode", "yolo", "--brief", "b"])
-    assert "--dangerously-skip-permissions" in result.output
+    assert "\n  claude --dangerously-skip-permissions " in result.output
+
+
+def test_spawn_refuses_claude_in_yolo_mode_where_the_user_never_accepted_it(started):
+    result = CliRunner().invoke(build_live_group(["one-conv"]), ["spawn", "claude", "--mode", "yolo", "--brief", "b", "--yes"])
+    assert result.output.startswith("Error: Claude Code was never allowed to run with --dangerously-skip-permissions on this machine")
+
+
+def test_a_refused_spawn_starts_nothing(started):
+    CliRunner().invoke(build_live_group(["one-conv"]), ["spawn", "claude", "--mode", "yolo", "--brief", "b", "--yes"])
+    assert started == []
+
+
+def test_a_spawn_preview_refuses_too(started):
+    result = CliRunner().invoke(build_live_group(["one-conv"]), ["spawn", "claude", "--mode", "yolo", "--brief", "b"])
+    assert "would start" not in result.output
+
+
+def test_a_flag_passed_to_the_harness_itself_is_refused_like_the_mode(started):
+    result = CliRunner().invoke(build_live_group(["one-conv"]),
+                                ["spawn", "claude", "--brief", "b", "--yes", "--", "--dangerously-skip-permissions"])
+    assert result.exit_code == 1
 
 
 def test_spawn_refuses_a_mode_the_harness_lacks(started):
@@ -667,6 +691,194 @@ def test_stop_of_an_agent_stopped_already_leaves_the_session_that_took_its_name(
     spawn.record(spawn.Spawned("codex-review", "codex", "/w/review", "codex:new", "", 2.0))
     spawn.stop(spawn.Spawned("codex-review", "codex", "/w/review", "codex:old", "", 1.0))
     assert killed == []
+
+
+@pytest.fixture
+def settings(tmp_path):
+    """Claude Code's settings file, absent as on a machine where it never ran in any mode."""
+    return tmp_path / "claude-config" / "settings.json"
+
+
+@pytest.fixture
+def accepted(settings):
+    """The user accepted Claude Code's warning about running without permission prompts on this machine."""
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"skipDangerousModePermissionPrompt": True}))
+    return settings
+
+
+YOLO = ["--dangerously-skip-permissions", "--model", "opus"]
+
+
+def test_a_claude_never_allowed_to_skip_permissions_would_wait_for_a_person(settings):
+    assert spawn.unaccepted_mode("claude", YOLO, path=settings).startswith(
+        "Claude Code was never allowed to run with --dangerously-skip-permissions on this machine")
+
+
+def test_the_refusal_names_the_setting_that_records_the_acceptance(settings):
+    assert f'{settings} has no "skipDangerousModePermissionPrompt": true' in spawn.unaccepted_mode("claude", YOLO, path=settings)
+
+
+def test_the_refusal_says_only_the_user_may_accept(settings):
+    assert "which only the user may accept" in spawn.unaccepted_mode("claude", YOLO, path=settings)
+
+
+def test_the_refusal_names_the_mode_that_needs_no_acceptance(settings):
+    assert spawn.unaccepted_mode("claude", YOLO, path=settings).endswith("--mode auto needs no acceptance.")
+
+
+def test_the_refusal_names_the_machine_it_is_about(settings):
+    assert "in a terminal on box-1 with `claude --dangerously-skip-permissions`" in spawn.unaccepted_mode(
+        "claude", YOLO, "box-1", settings)
+
+
+def test_a_claude_the_user_allowed_to_skip_permissions_waits_for_nobody(accepted):
+    assert spawn.unaccepted_mode("claude", YOLO, path=accepted) == ""
+
+
+@pytest.mark.parametrize("value", [False, "true", 1, None], ids=["false", "text", "number", "null"])
+def test_only_a_true_setting_is_an_acceptance(settings, value):
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"skipDangerousModePermissionPrompt": value}))
+    assert spawn.unaccepted_mode("claude", YOLO, path=settings) != ""
+
+
+@pytest.mark.parametrize("content", ["{ half written", "[]", ""], ids=["cut", "a-list", "empty"])
+def test_a_settings_file_that_cannot_be_read_is_no_acceptance(settings, content):
+    settings.parent.mkdir(parents=True)
+    settings.write_text(content)
+    assert spawn.unaccepted_mode("claude", YOLO, path=settings) != ""
+
+
+@pytest.mark.parametrize("flags", [[], ["--permission-mode", "auto"]], ids=["ask", "auto"])
+def test_a_claude_in_a_mode_without_a_first_time_warning_waits_for_nobody(settings, flags):
+    assert spawn.unaccepted_mode("claude", flags, path=settings) == ""
+
+
+def test_another_tool_with_the_same_flag_has_no_such_warning(settings):
+    assert spawn.unaccepted_mode("agy", ["--dangerously-skip-permissions"], path=settings) == ""
+
+
+def test_the_check_never_writes_the_settings_file(settings):
+    spawn.unaccepted_mode("claude", YOLO, path=settings)
+    assert not settings.exists()
+
+
+def test_the_flags_of_a_command_stop_at_its_brief():
+    assert spawn.flags_of(["claude", "--model", "opus", "--", "run it with --dangerously-skip-permissions"]) == ["--model", "opus"]
+
+
+def test_a_command_without_a_separator_is_all_flags():
+    assert spawn.flags_of(["codex", "--model", "o", "brief"]) == ["--model", "o", "brief"]
+
+
+def test_claude_in_yolo_mode_is_refused_before_tmux_runs_where_the_user_never_accepted(tmux_start, tmp_path):
+    with pytest.raises(spawn.ModeNotAccepted):
+        spawn.start("claude-docs", str(tmp_path), spawn.Launch(["claude", *YOLO, "--", "brief"], {}))
+    assert tmux_start == []
+
+
+def test_a_refused_start_leaves_claude_untrusting_the_folder(tmux_start, tmp_path):
+    with pytest.raises(spawn.ModeNotAccepted):
+        spawn.start("claude-docs", str(tmp_path), spawn.Launch(["claude", *YOLO, "--", "brief"], {}))
+    assert not spawn.claude_config_path().exists()
+
+
+def test_claude_in_yolo_mode_starts_where_the_user_accepted(tmux_start, accepted, tmp_path):
+    spawn.start("claude-docs", str(tmp_path), spawn.Launch(["claude", *YOLO, "--", "brief"], {}))
+    assert tmux_start[0][0] == "new-session"
+
+
+def test_a_brief_that_quotes_the_flag_refuses_nothing(tmux_start, tmp_path):
+    spawn.start("claude-docs", str(tmp_path), spawn.Launch(["claude", "--", "never pass --dangerously-skip-permissions"], {}))
+    assert tmux_start[0][0] == "new-session"
+
+
+def test_a_start_that_is_refused_leaves_the_settings_file_absent(tmux_start, settings, tmp_path):
+    with pytest.raises(spawn.ModeNotAccepted):
+        spawn.start("claude-docs", str(tmp_path), spawn.Launch(["claude", *YOLO, "--", "brief"], {}))
+    assert not settings.exists()
+
+
+@pytest.fixture
+def tmux_start(monkeypatch):
+    """The arguments `spawn.start` gives tmux, without running it."""
+    calls = []
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: calls.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
+    return calls
+
+
+def test_an_agent_started_from_a_separate_live_folder_gets_that_folder(tmux_start, tmp_path):
+    spawn.start("cursor-docs", str(tmp_path), spawn.Launch(["agent"], {}))
+    assert f"ONE_CONV_LIVE_DIR={os.environ['ONE_CONV_LIVE_DIR']}" in tmux_start[0]
+
+
+def test_a_relative_live_folder_is_given_as_the_starters_own_path(tmux_start, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ONE_CONV_LIVE_DIR", "live")
+    spawn.start("cursor-docs", "/", spawn.Launch(["agent"], {}))
+    assert f"ONE_CONV_LIVE_DIR={os.path.abspath('live')}" in tmux_start[0]
+
+
+def test_an_agent_started_from_the_usual_live_folder_is_started_without_the_variable(tmux_start, tmp_path, monkeypatch):
+    monkeypatch.delenv("ONE_CONV_LIVE_DIR")
+    spawn.start("cursor-docs", str(tmp_path), spawn.Launch(["sleep"], {}))
+    assert tmux_start[0][tmux_start[0].index("--") + 1:][:3] == ("env", "-u", "ONE_CONV_LIVE_DIR")
+
+
+def test_a_helper_is_started_in_the_starters_live_folder(tmux_start):
+    spawn.start_detached("watch-ab12cd", ["sleep", "1"])
+    assert f"ONE_CONV_LIVE_DIR={os.environ['ONE_CONV_LIVE_DIR']}" in tmux_start[0]
+
+
+def test_a_helper_started_from_the_usual_live_folder_is_started_without_the_variable(tmux_start, monkeypatch):
+    monkeypatch.delenv("ONE_CONV_LIVE_DIR")
+    spawn.start_detached("watch-ab12cd", ["sleep", "1"])
+    assert tmux_start[0][-5:] == ("env", "-u", "ONE_CONV_LIVE_DIR", "sleep", "1")
+
+
+@pytest.fixture
+def stale_server(monkeypatch):
+    """A private tmux server that was started from live folder /srv/old; `seen()` is what a session started now finds."""
+    if not shutil.which("tmux"):
+        pytest.skip("needs tmux")
+    sockets = tempfile.mkdtemp(dir="/tmp", prefix="oc-tmux-")
+    monkeypatch.setenv("TMUX_TMPDIR", sockets)
+    monkeypatch.delenv("TMUX", raising=False)
+    subprocess.run(["tmux", "new-session", "-d", "-s", "keep", "sleep", "60"], check=True,
+                   env={**os.environ, "ONE_CONV_LIVE_DIR": "/srv/old"})
+    out = Path(sockets) / "seen"
+
+    def seen():
+        spawn.start("probe", sockets, spawn.Launch(["sh", "-c", f'echo "${{ONE_CONV_LIVE_DIR-unset}}" > {out}; sleep 5'], {}))
+        deadline = time.monotonic() + 10
+        while not (out.exists() and out.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return out.read_text().strip()
+    yield seen
+    subprocess.run(["tmux", "kill-server"], check=False, capture_output=True)
+    shutil.rmtree(sockets, ignore_errors=True)
+
+
+def test_a_session_gets_the_starters_live_folder_not_the_one_its_tmux_server_was_started_from(stale_server, tmp_path, monkeypatch):
+    monkeypatch.setenv("ONE_CONV_LIVE_DIR", str(tmp_path / "mine"))
+    assert stale_server() == str(tmp_path / "mine")
+
+
+def test_a_session_of_a_starter_without_a_live_folder_has_none_whatever_its_tmux_server_holds(stale_server, monkeypatch):
+    monkeypatch.delenv("ONE_CONV_LIVE_DIR")
+    assert stale_server() == "unset"
+
+
+def test_a_session_started_in_another_folder_gets_the_starters_relative_live_folder_resolved(stale_server, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ONE_CONV_LIVE_DIR", "live")
+    assert stale_server() == os.path.abspath("live")
+
+
+def test_what_a_harness_sets_itself_wins_over_the_live_folder_of_its_starter(tmux_start, tmp_path):
+    spawn.start("cursor-docs", str(tmp_path), spawn.Launch(["agent"], {"ONE_CONV_LIVE_DIR": "/srv/other"}))
+    assert [arg for arg in tmux_start[0] if arg.startswith("ONE_CONV_LIVE_DIR=")] == ["ONE_CONV_LIVE_DIR=/srv/other"]
 
 
 def test_tmux_starts_an_agent_while_the_registry_is_locked(monkeypatch, tmp_path):

@@ -5,7 +5,7 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import box, box_create, remote, router, spawn, spawn_remote, swarm, swarm_watch
+from one_conv.live import box, box_create, nodes, remote, router, spawn, spawn_remote, swarm, swarm_watch
 from one_conv.live.cli import build_live_group
 from one_conv.live.model import LiveSession
 
@@ -85,6 +85,14 @@ def test_a_lead_is_told_several_boxes_can_be_rented_at_once():
     assert "one-conv live box create NAME [NAME...] --yes" in brief(HERE, boxes=True)
 
 
+def test_a_lead_is_told_to_start_claude_on_a_box_in_auto_mode():
+    assert "start it there with `--mode auto`" in brief(HERE, boxes=True)
+
+
+def test_a_lead_is_told_never_to_accept_the_yolo_warning_for_the_user():
+    assert "never accept that warning for the user" in brief(HERE, boxes=True)
+
+
 def test_only_the_lead_is_told_how_to_rent():
     assert "rent a box" not in brief(HERE, 2, boxes=True)
 
@@ -108,8 +116,14 @@ class World:
     def __init__(self):
         self.asked, self.prepared, self.answers, self.ready, self.here, self.sent = [], [], {}, {}, [], []
         self.dirty, self.rentable, self.asked_rentable = 0, False, 0
+        # The machines on the relay and whether each is on; `unaccepted` are those where the user
+        # never accepted Claude Code's warning about running without permission prompts.
+        self.on, self.unaccepted, self.checked = {"box-1": True, "box-2": True}, set(), []
 
     def call(self, node, kind, timeout=60, **fields):
+        if kind == "agent-check":
+            self.checked.append(node)
+            return {"node": node, "refusal": f"never allowed on {node}" if node in self.unaccepted else ""}
         self.asked.append((node, kind, fields))
         answer = self.answers.get((node, kind))
         if isinstance(answer, Exception):
@@ -120,6 +134,7 @@ class World:
 
     def prepare(self, machines, cwd, create, harnesses, say):
         self.prepared.append((list(machines), create, harnesses))
+        self.on.update(dict.fromkeys(machines, True))
         return {node: self.ready.get(node, f"/srv/code/{node}") for node in machines}
 
     def start_here(self, harness, command, cwd, name, timeout, by="", swarm_id="", exact_name=False, started=None):
@@ -137,9 +152,17 @@ class World:
 
 
 @pytest.fixture
-def world(monkeypatch):
-    """This machine as node `mac`, whose session `claude:c1` starts swarm ab12cd from a repository at COMMIT."""
+def world(monkeypatch, tmp_path):
+    """This machine as node `mac`, whose session `claude:c1` starts swarm ab12cd from a repository at COMMIT.
+
+    Its user accepted Claude Code's warning about running without permission prompts here.
+    """
     result = World()
+    result.settings = tmp_path / "claude-config" / "settings.json"
+    result.settings.parent.mkdir(parents=True, exist_ok=True)
+    result.settings.write_text(json.dumps({"skipDangerousModePermissionPrompt": True}))
+    monkeypatch.setattr(box_create, "relay", lambda: None)
+    monkeypatch.setattr(nodes, "listed", lambda hub: [{"node": node, "online": on} for node, on in result.on.items()])
     monkeypatch.setattr(router, "node_name", lambda: "mac")
     monkeypatch.setattr(router, "whoami", lambda *a, **kw: SENDER)
     monkeypatch.setattr(router, "list_all", lambda harness=None: [])
@@ -169,9 +192,92 @@ def test_a_preview_says_what_happens_to_each_machine(world, tmp_path):
     assert "\n  box-1: rented first\n  box-2: rented first\n" in run(tmp_path, "--create", yes=False).output
 
 
+def test_a_preview_keeps_its_tmux_names_aligned_under_a_long_label(world, tmp_path):
+    output = run(tmp_path, agents=("codex@box-1", "claude:claude-opus-5-6@box-2"), yes=False).output
+    assert len({line.index(" tmux swarm-") for line in output.splitlines() if " tmux swarm-" in line}) == 1
+
+
 def test_a_preview_touches_no_machine(world, tmp_path):
     run(tmp_path, yes=False)
-    assert (world.asked, world.prepared, world.here) == ([], [], [])
+    assert (world.asked, world.checked, world.prepared, world.here) == ([], [], [], [])
+
+
+def test_a_claude_in_yolo_mode_is_refused_where_the_user_never_accepted_that_mode(world, tmp_path):
+    world.settings.unlink()
+    assert "member 1 (claude): Claude Code was never allowed to run with --dangerously-skip-permissions on this machine" in run(
+        tmp_path).output
+
+
+def test_a_refused_swarm_says_no_member_was_started(world, tmp_path):
+    world.settings.unlink()
+    assert run(tmp_path).output.rstrip().endswith("--mode auto needs no acceptance. No member was started.")
+
+
+def test_a_refused_swarm_exits_with_an_error(world, tmp_path):
+    world.settings.unlink()
+    assert run(tmp_path).exit_code == 1
+
+
+def test_a_swarm_refused_for_this_machine_readies_and_starts_nothing(world, tmp_path):
+    world.settings.unlink()
+    run(tmp_path)
+    assert (world.prepared, world.here, world.asked) == ([], [], [])
+
+
+def test_a_preview_refuses_too_where_the_user_never_accepted_that_mode(world, tmp_path):
+    world.settings.unlink()
+    assert "No member was started." in run(tmp_path, yes=False).output
+
+
+def test_a_claude_on_a_machine_that_never_accepted_yolo_mode_is_refused_in_that_machines_words(world, tmp_path):
+    world.unaccepted = {"box-2"}
+    assert "member 3 (claude opus on box-2): never allowed on box-2 No member was started." in run(tmp_path).output
+
+
+def test_a_swarm_refused_for_another_machine_readies_and_starts_nothing(world, tmp_path):
+    world.unaccepted = {"box-2"}
+    run(tmp_path)
+    assert (world.prepared, world.here, world.asked) == ([], [], [])
+
+
+def test_a_machine_that_was_off_is_asked_once_it_is_on_and_before_any_member_starts(world, tmp_path):
+    world.on["box-2"], world.unaccepted = False, {"box-2"}
+    run(tmp_path)
+    assert (len(world.prepared), world.here, world.asked) == (1, [], [])
+
+
+def test_a_machine_that_would_be_rented_has_accepted_nothing(world, tmp_path):
+    del world.on["box-2"]
+    assert "member 3 (claude opus on box-2): box-2 would be a new machine, where Claude Code was never allowed to run with" in run(
+        tmp_path, "--create").output
+
+
+def test_no_machine_is_rented_for_a_member_that_would_wait_for_a_person(world, tmp_path):
+    del world.on["box-2"]
+    run(tmp_path, "--create")
+    assert world.prepared == []
+
+
+def test_a_preview_refuses_a_claude_in_yolo_mode_on_a_machine_it_would_rent(world, tmp_path):
+    del world.on["box-2"]
+    assert "No member was started." in run(tmp_path, "--create", yes=False).output
+
+
+def test_only_a_claude_in_yolo_mode_has_its_machine_asked(world, tmp_path):
+    run(tmp_path)
+    assert set(world.checked) == {"box-2"}
+
+
+def test_auto_mode_asks_no_machine_about_a_warning(world, tmp_path):
+    run(tmp_path, "--mode", "auto")
+    assert world.checked == []
+
+
+def test_auto_mode_starts_a_claude_where_the_user_never_accepted_yolo_mode(world, tmp_path):
+    world.settings.unlink()
+    world.unaccepted = {"box-2"}
+    run(tmp_path, "--mode", "auto")
+    assert (len(world.here), len(world.starts("box-2"))) == (1, 1)
 
 
 def test_every_machine_is_made_ready_at_once_before_any_member_starts(world, tmp_path):

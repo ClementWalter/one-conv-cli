@@ -157,6 +157,8 @@ its own, or when work must go on with this machine asleep, rent a box:
 `live spawn ... --on NAME --create` rents and starts in one command. Your commit travels to the box, uncommitted \
 changes do not: commit first. A member on a box has its own clone and its own `live run` queue, and answers at \
 NAME/HARNESS:ID. It hands work back as commits (`one-conv live code fetch NAME REF`), never as "it is in my folder". \
+Claude Code runs in yolo mode only where the user accepted its warning about that mode, which is on no new box: \
+start it there with `--mode auto`, and never accept that warning for the user. \
 Hire only harnesses the check shows as logged in there; a missing login is no reason to ask the initiator: use \
 another harness or stay on this machine. No answer from a box means the network or its bridge is down, not that \
 its members are dead: run `one-conv live box check NAME --repair` before replacing anyone. Boxes cost money: rent \

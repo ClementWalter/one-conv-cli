@@ -37,6 +37,7 @@ OK, FAILED, MISSING = "ok", "failed", "not observed"
 READY, UNPROVEN = "ready", "unproven"
 EXIT = {READY: 0, FAILED: 1, UNPROVEN: 3}
 NOT_SETUP = "not set up"
+NONBLOCKING = (OK, NOT_SETUP, "info")
 # What each proof holds for.
 BOUND_TO = {PEER_ROW: ("code", "unit"), KILL_ROW: ("code", "unit", "boot"), REBOOT_ROW: ("unit", "boot")}
 # A bridge that starts later than this after boot did not come back by itself.
@@ -63,7 +64,7 @@ class Row:
 
 
 def verdict(rows: list[Row]) -> str:
-    missing = [row for row in rows if row.state not in (OK, NOT_SETUP)]
+    missing = [row for row in rows if row.state not in NONBLOCKING]
     if not missing:
         return READY
     return UNPROVEN if all(row.name == PEER_ROW and row.state == MISSING for row in missing) else FAILED
@@ -466,7 +467,8 @@ class Checker:
         while True:
             current = self.step("activity")
             at_work = current["sessions"] + current["others"]
-            if at_work or not current["probes"]:
+            # A probe can leave the registry and the session list at different times.
+            if not current["probes"]:
                 break
             if self.clock() >= deadline:
                 return Row(REBOOT_ROW, FAILED, "another box check is still using the VM"), facts
@@ -553,6 +555,10 @@ class Checker:
         for harness, (_, login, _) in box_create.LOGINS.items():
             if harness not in self.harnesses:
                 rows.append(Row(f"{harness} login", NOT_SETUP, "outside this check", f"on the box: {login}"))
+        if "claude" in self.harnesses and "claude_yolo" in facts:
+            detail = ("accepted by the user on this machine" if facts["claude_yolo"] is True else
+                      "not accepted by the user on this machine; --mode auto works")
+            rows.append(self.attempt("claude yolo mode", lambda: Row("claude yolo mode", "info", detail), observed))
         if not self.harnesses:
             rows.append(Row("agent login", FAILED, "no harness configured", "set a login reference or name --harness"))
         if self.references:
@@ -678,7 +684,7 @@ def lines(report: dict) -> list[str]:
             out.append(f"{'':<12} fix: {fix}")
     if times := report.get("seconds"):
         out.append("time: " + ", ".join(f"{key} {duration:g}s" for key, duration in times.items()))
-    missing = ", ".join(row["name"] for row in report["rows"] if row["state"] not in (OK, NOT_SETUP))
+    missing = ", ".join(row["name"] for row in report["rows"] if row["state"] not in NONBLOCKING)
     out.append({READY: f"{report['node']} is ready", UNPROVEN: f"{report['node']} works; not observed: {missing}",
                 FAILED: f"{report['node']} failed: {missing}"}[report["verdict"]])
     return out

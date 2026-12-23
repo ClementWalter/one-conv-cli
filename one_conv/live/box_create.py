@@ -13,19 +13,21 @@ the renting machine's own.
 import dataclasses
 import fcntl
 import logging
+import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .. import update_check
-from . import box, box_setup, bridge, check, hubclient, invite, nodes, service, snapshot
+from . import attach, box, box_setup, bridge, check, hubclient, invite, nodes, service, snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -356,12 +358,42 @@ def create_all(names: list[str], defaults: box.Defaults | None = None, say: Say 
         return dict(zip(names, pool.map(one, names)))
 
 
-def prove(node: str, cwd: str, peers: list[str] = (), harnesses: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
-    """`live box check` on a box, in a process of its own: a check registers a session under its process id."""
+def _kill_tree(pid: int) -> None:
+    """Kill a program and all it started: `uv run` leaves its child alive and holding the pipes."""
+    procs = attach.list_procs()
+    tree = [pid]
+    for parent in tree:
+        tree += [proc.pid for proc in procs.values() if proc.ppid == parent]
+    for member in tree:
+        with suppress(ProcessLookupError):
+            os.kill(member, signal.SIGKILL)
+
+
+def prove(node: str, cwd: str, peers: list[str] = (), harnesses: tuple[str, ...] = (), say: Say = _quiet) -> tuple[int, str]:
+    """`live box check` on a box: its exit code and report, each line of its progress said as it comes.
+
+    In a process of its own: a check registers a session under its process id.
+    """
     options = [part for peer in peers for part in ("--peer", peer)]
     options += [part for harness in harnesses for part in ("--harness", harness)]
-    return subprocess.run([str(service.LAUNCHER), "live", "box", "check", node, "--cwd", cwd, *options],
-                          check=False, capture_output=True, text=True, timeout=CHECK_SECONDS)
+    argv = [str(service.LAUNCHER), "live", "box", "check", node, "--cwd", cwd, *options]
+    progress = []
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as running:
+        def follow() -> None:
+            for line in running.stderr:
+                progress.append(line.rstrip())
+                say(f"{node}: {line.rstrip()}")
+        limit = threading.Timer(CHECK_SECONDS, _kill_tree, [running.pid])
+        follower = threading.Thread(target=follow, daemon=True)
+        limit.start()
+        follower.start()
+        try:
+            report = running.stdout.read()
+            follower.join()
+            code = running.wait()
+        finally:
+            limit.cancel()
+    return code, report.strip() or "\n".join(progress[-20:]) or f"the check ended without a report (exit code {code})"
 
 
 def finish(nodes: list[str], cwd: str, say: Say = _quiet, harnesses: tuple[str, ...] = ()) -> dict[str, tuple[int, str]]:
@@ -373,10 +405,9 @@ def finish(nodes: list[str], cwd: str, say: Say = _quiet, harnesses: tuple[str, 
             if _git(cwd, "rev-parse", "--verify", "HEAD"):
                 say(f"{node}: the code is in {remote.send_checkout(node, cwd)}")
             say(f"{node}: checking everything an agent needs")
-            report = prove(node, cwd, [peer for peer in nodes if peer != node], harnesses)
-        except (remote.Refused, remote.Unreachable, OSError, subprocess.TimeoutExpired) as error:
+            return prove(node, cwd, [peer for peer in nodes if peer != node], harnesses, say)
+        except (remote.Refused, remote.Unreachable, OSError) as error:
             return FAILED, str(error)
-        return report.returncode, (report.stdout or report.stderr).strip()
 
     with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as pool:
         return dict(zip(nodes, pool.map(one, nodes)))

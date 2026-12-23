@@ -756,9 +756,9 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                   help="Folder the agent works in. Default: the current one.")
     @click.option("--brief", help="The agent's first prompt.")
     @click.option("--brief-file", type=click.File("r"), help="Read the first prompt from a file, or - for stdin.")
-    @click.option("--mode", type=click.Choice(spawn.MODES), default="ask", show_default=True,
+    @click.option("--mode", type=click.Choice(spawn.MODES),
                   help="Shell and edit approvals: ask (your harness settings), auto (the harness's reviewed "
-                       "auto mode), yolo (no prompts).")
+                       "auto mode), yolo (no prompts). Default: ask here, yolo with --on.")
     @click.option("--session", "tmux_session", help="tmux session name. Default: <harness>-<folder>.")
     @click.option("--swarm", "swarm_id", help="Swarm to hire the agent into. Default: the swarm you are a member of, if any.")
     @click.option("--on", "node", metavar="NODE",
@@ -789,6 +789,8 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             node = None
         if create and not node:
             raise click.UsageError("--create rents the machine named by --on.")
+        # Nobody sits at another machine to answer a prompt.
+        mode = mode or ("yolo" if node else "ask")
         if node:
             _spawn_on(node, create, harness, list(harness_args), cwd, text, mode, tmux_session, swarm_id, timeout,
                       as_json, yes, sender)

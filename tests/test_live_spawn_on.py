@@ -124,6 +124,18 @@ def test_harness_arguments_travel_with_the_start(world, tmp_path):
     assert (world.starts()[0]["args"], world.starts()[0]["mode"]) == (["--model", "opus"], "yolo")
 
 
+@pytest.mark.parametrize(("options", "mode"), [((), "yolo"), (("--mode", "auto"), "auto"), (("--mode", "ask"), "ask")],
+                         ids=["default", "auto", "ask"])
+def test_an_agent_on_another_machine_runs_without_prompts_unless_told_otherwise(world, tmp_path, options, mode):
+    spawn_on(tmp_path, *options)
+    assert world.starts()[0]["mode"] == mode
+
+
+def test_an_agent_on_this_machine_keeps_its_harness_settings(world, tmp_path):
+    preview = CliRunner().invoke(build_live_group(["one-conv"]), ["spawn", "claude", "--cwd", str(tmp_path), "--brief", "review"])
+    assert "--dangerously-skip-permissions" not in preview.output and preview.exit_code == 0
+
+
 def test_the_machine_is_made_ready_for_the_harness_before_the_start(world, tmp_path):
     spawn_on(tmp_path)
     assert world.prepared == [(["box-1"], False, {"box-1": "claude"})]

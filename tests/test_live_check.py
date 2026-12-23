@@ -288,7 +288,7 @@ def test_prune_deletes_old_logs(report):
 def test_prune_deletes_unused_checkouts(report):
     report("--", "true")
     check.prune(time.time() + check.KEEP_CHECKOUT_SECONDS + 1)
-    assert list(check.checkouts().glob("*/slot-*")) == []
+    assert [path for path in check.checkouts().glob("*/*") if path.is_dir()] == []
 
 
 def test_check_works_after_its_checkout_was_pruned(report, run):
@@ -304,3 +304,17 @@ def test_checks_lists_results(work, run):
 
 def test_checks_json_carries_the_queue(run):
     assert json.loads(CliRunner().invoke(build_live_group(["one-conv"]), ["checks", "--json"]).stdout)["queue"] == []
+
+
+def test_checks_at_once_get_their_own_checkouts(work):
+    repo = check.repo_at(str(work))
+    with check._claim(repo) as first, check._claim(repo) as second:
+        assert (first, second) == (0, 1)
+
+
+def test_checkout_is_reused_once_free(work):
+    repo = check.repo_at(str(work))
+    with check._claim(repo):
+        pass
+    with check._claim(repo) as number:
+        assert number == 0

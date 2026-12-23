@@ -209,6 +209,20 @@ def test_a_guest_cannot_choose_its_recipient(shared):
     assert inbox(shared)[0]["to"] == "claude:aaa"
 
 
+def test_a_share_secret_is_not_a_node_token_for_box_requests(shared):
+    body = {"id": uuid.uuid4().hex, "to": "mac", "from": "unknown", "mode": "request",
+            "text": json.dumps({"kind": "box-probe"})}
+    assert call(shared.url, "/v1/messages", shared.share["secret"], "POST", body)[0] == 401
+
+
+def test_a_guest_request_stays_a_message_to_the_shared_session(shared):
+    call(shared.url, f"/v1/shares/{shared.share['id']}/messages", method="POST",
+         body={"text": json.dumps({"kind": "box-create"}), "mode": "request", "to": "mac"},
+         headers={"X-Share-Secret": shared.share["secret"]})
+    message = inbox(shared)[0]
+    assert (message["kind"], message["to"], message.get("mode") == "request") == ("guest", "claude:aaa", False)
+
+
 def test_a_guest_message_over_8_kb_is_refused(shared):
     assert guest(shared, "POST", "x" * 8193)[0] == 413
 

@@ -298,6 +298,118 @@ def queued(text="queued while offline"):
     return message
 
 
+@pytest.fixture
+def restarting(hub, delivered):
+    client = hubclient.HubClient(hub.url, hub.box_token, "box")
+    return bridge.Bridge(client, "box", bridge.Ingress(bridge.bridge_dir() / "ingress.db"), listing=bridge.Listing())
+
+
+def test_a_restarting_bridge_waits_for_a_listing_before_draining(restarting, monkeypatch):
+    sent = []
+    queued()
+    monkeypatch.setattr(restarting.client, "post", sent.append)
+    restarting.step(wait=0)
+    assert sent == []
+
+
+def test_a_restarted_bridge_posts_queued_work_after_its_first_listing(hub, restarting):
+    message = queued()
+    restarting.step(wait=0)
+    restarting.listing.refresh()
+    restarting.step(wait=0)
+    assert [row["id"] for row in hub.mac.request("GET", "/v1/inbox?wait=0")["messages"]] == [message["id"]]
+
+
+@pytest.mark.parametrize("sender", ["user", "unknown"])
+def test_a_terminal_send_does_not_wait_for_the_first_listing(hub, restarting, sender):
+    message = {"id": uuid.uuid4().hex, "to": "mac/claude:aaa", "from": sender, "text": "first"}
+    hubclient.queue(message)
+    restarting.step(wait=0)
+    assert [row["id"] for row in hub.mac.request("GET", "/v1/inbox?wait=0")["messages"]] == [message["id"]]
+
+
+def test_a_long_outage_does_not_spend_the_senders_grace_period(restarting):
+    message = queued()
+    path = hubclient.outbox() / f"{message['id']}.json"
+    os.utime(path, (time.time(), time.time() - 601))
+    restarting.publish([])
+    restarting.step(wait=0)
+    assert path.exists()
+
+
+def test_a_sender_that_never_ran_here_is_refused_when_missing(sending):
+    with pytest.raises(router.LiveError, match="this node published"):
+        router.send("mac/claude:aaa", "invalid sender", LiveSession("omp", "absent"))
+
+
+@pytest.mark.parametrize("status, sender", [(400, SESSION), (403, SESSION), (409, SESSION), (None, LiveSession("omp", "absent"))])
+def test_immediate_refusals_leave_no_reason_file(sending, monkeypatch, status, sender):
+    if status:
+        answering(monkeypatch, refuse(status))
+    try:
+        router.send("mac/claude:aaa", "refused", sender)
+    except router.LiveError:
+        assert list(hubclient.outbox().glob("*.reason")) == []
+    else:
+        pytest.fail("the relay did not refuse the message")
+
+
+@pytest.fixture
+def last_report(sending, restarting, monkeypatch):
+    with monkeypatch.context() as patch:
+        answering(patch, refuse(503))
+        message = router.send("mac/claude:aaa", "my final report", SESSION)
+    monkeypatch.setattr(router, "list_all", lambda harness=None: [])
+    restarting.listing.refresh()
+    restarting.step(wait=0)
+    return message["id"]
+
+
+def test_the_last_report_survives_its_senders_exit(sending, last_report):
+    assert [row["id"] for row in sending.mac.request("GET", "/v1/inbox?wait=0")["messages"]] == [last_report]
+
+
+def test_the_senders_publication_expires_with_the_last_report(restarting, last_report):
+    restarting.publish()
+    assert "box/omp:worker-1" not in restarting.directory
+
+
+def test_a_pending_report_does_not_publish_its_sender_as_running(restarting, last_report):
+    assert restarting.directory["box/omp:worker-1"]["status"] == "not running"
+
+
+def test_an_unpublished_sender_survives_an_incomplete_listing(restarting):
+    message = queued()
+    restarting.publish([])
+    assert hubclient.drain(restarting.client)["waiting"] == [message["id"]]
+
+
+def test_an_unpublished_sender_does_not_block_another_sender(restarting):
+    queued()
+    later = {"id": uuid.uuid4().hex, "to": "mac/claude:aaa", "from": "user", "text": "later"}
+    hubclient.queue(later)
+    assert hubclient.drain(restarting.client)["sent"] == [later["id"]]
+
+
+def test_an_unpublished_sender_eventually_leaves_the_queue(restarting):
+    message = queued()
+    path = hubclient.outbox() / f"{message['id']}.json"
+    os.utime(path, (time.time(), time.time() - 601))
+    restarting.drain_outbox()
+    assert (path.parent / "refused" / path.name).exists()
+
+
+def test_a_send_survives_an_outage_during_publication(sending, monkeypatch):
+    hubclient.configured().request("PUT", "/v1/sessions", {"sessions": []})
+
+    def offline(hub):
+        raise hubclient.HubUnavailable("offline")
+
+    monkeypatch.setattr(bridge, "publish_sessions", offline)
+    result = router.send("mac/claude:aaa", "keep me", SESSION)
+    assert [p.stem for p in hubclient.outbox().glob("*.json")] == [result["id"]]
+
+
 def test_the_outbox_is_posted_under_its_own_id(hub, box):
     message = queued()
     box.drain_outbox()
@@ -781,6 +893,37 @@ def test_serve_refuses_a_token_issued_to_another_node(hub, delivered):
     assert bridge.serve(hub.url, "laptop", hub.box_token, stopping=lambda: False) == 1
 
 
+@pytest.mark.parametrize("cut", ["held", "publication", "accepted"])
+def test_bridge_finishes_a_held_request_across_a_reconnect(hub, delivered, monkeypatch, cut):
+    message = post(hub, to="box", mode="request")
+    request = hubclient.HubClient.request
+    held_seen = disconnected = completed = False
+
+    def interrupt(client, method, path, body=None):
+        nonlocal held_seen, disconnected, completed
+        ack = body.get("outcome") if path == "/v1/acks" else None
+        publication = held_seen and method == "PUT" and path == "/v1/sessions"
+        if not disconnected and ((cut == "publication" and publication) or cut == ack == "accepted"):
+            disconnected = True
+            raise hubclient.HubUnavailable("lost connection before sending")
+        result = request(client, method, path, body)
+        if ack == "held":
+            held_seen = True
+            if cut == "held" and not disconnected:
+                disconnected = True
+                raise hubclient.HubUnavailable("lost connection after sending")
+        if ack == "accepted":
+            completed = True
+        return result
+
+    monkeypatch.setattr(bridge.provision, "handle", lambda *_: ("accepted", {"address": "box/omp:worker-1"}))
+    monkeypatch.setattr(hubclient.HubClient, "request", interrupt)
+    monkeypatch.setattr(bridge, "POLL_SECONDS", 0.1)
+    deadline = time.monotonic() + 12
+    bridge.serve(hub.url, "box", hub.box_token, stopping=lambda: completed or time.monotonic() > deadline)
+    assert (disconnected, outcome(hub, message)) == (True, "accepted")
+
+
 def test_a_second_bridge_on_the_same_machine_is_refused(hub, delivered):
     held = Path(bridge.bridge_dir() / "serve.lock")
     held.parent.mkdir(parents=True, exist_ok=True)
@@ -805,6 +948,64 @@ def live_status(*args):
 
 def test_live_status_shows_a_hub_message_stored_until_handed_over(sent_to_mac):
     assert live_status(sent_to_mac) == "stored: mac/claude:aaa\n"
+
+
+def test_live_status_dates_a_message_still_waiting_here(delivered):
+    message = queued()
+    assert live_status(message["id"]).startswith("queued here since ")
+
+
+def test_live_status_explains_a_missing_publication(restarting):
+    message = queued()
+    restarting.drain_outbox()
+    assert "sender not published" in live_status(message["id"])
+
+
+def test_live_status_names_a_temporary_failure_without_repeating_the_message(sending, monkeypatch):
+    answering(monkeypatch, refuse(503))
+    result = router.send("mac/claude:aaa", "private", SESSION)
+    record = json.loads(live_status(result["id"], "--json"))
+    assert (record["status"], record["reason"], "private" in str(record)) == ("queued", "HTTP 503 Service Unavailable", False)
+
+
+@pytest.fixture
+def bounced(box, monkeypatch):
+    message = queued()
+    answering(monkeypatch, refuse(403))
+    box.drain_outbox()
+    box.drain_outbox()
+    return message["id"]
+
+
+def test_live_status_explains_a_final_refusal_even_without_a_relay(bounced):
+    assert live_status(bounced) == "refused: HTTP 403 Forbidden\n"
+
+
+def test_a_bridge_notifies_the_sender_once_of_a_final_refusal(bounced, delivered):
+    assert [bounced in text and 'reply="none"' in text for text in delivered] == [True]
+
+
+def test_a_successful_retry_replaces_the_local_refusal(box, sending, monkeypatch):
+    message = queued()
+    with monkeypatch.context() as patch:
+        answering(patch, refuse(403))
+        box.drain_outbox()
+    hubclient.submit(box.client, message)
+    assert live_status(message["id"]) == "stored: mac/claude:aaa\n"
+
+
+def test_a_temporary_failure_does_not_notify_the_sender(box, monkeypatch, delivered):
+    queued()
+    answering(monkeypatch, refuse(503))
+    box.drain_outbox()
+    assert delivered == []
+
+
+def test_a_refusal_never_reaches_a_session_with_a_similar_address(box, monkeypatch, delivered):
+    hubclient.queue({"id": uuid.uuid4().hex, "from": "omp:worker", "to": "mac/claude:aaa", "text": "test"})
+    answering(monkeypatch, refuse(403))
+    box.drain_outbox()
+    assert delivered == []
 
 
 def test_live_status_shows_what_the_receiving_harness_did(sending, sent_to_mac):
@@ -925,3 +1126,9 @@ def test_a_relay_without_the_held_outcome_leaves_the_delivery_pending(hub, box, 
     monkeypatch.setattr(hubclient.HubClient, "request", no_held)
     box.step(wait=0)
     assert outcome(hub, message) == "stored"
+
+
+def test_the_relay_takes_a_swarm_watchers_message_to_another_machine(sending):
+    from one_conv.live import swarm_watch
+    swarm_watch._send("mac/claude:aaa", "the lead is quiet")
+    assert sending.mac.request("GET", "/v1/inbox?wait=0")["messages"][0]["text"].endswith("the lead is quiet")

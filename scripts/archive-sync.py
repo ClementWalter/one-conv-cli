@@ -633,13 +633,33 @@ def main():
     finally:
         # The lock file stays: unlinking it would let a second sync lock a fresh inode.
         finished = time.time()
-        state = {"requested": started, **read_json(state_path), **result, "started": started, "finished": finished,
+        # The counts are those of this run alone; one it does not report must not survive from an earlier run.
+        kept = {name: value for name, value in read_json(state_path).items() if name in ("requested", "succeeded")}
+        state = {"requested": started, **kept, **result, "started": started, "finished": finished,
                  "error": error, "failed": len(failures), "failures": failures[:5]}
         if not error and not failures:
             state["succeeded"] = finished
         write_json(state_path, state)
     print(json.dumps(result))
     return 1 if failures else 0
+
+
+def deleted_since_listing(handle, error):
+    """Whether `error` says only that this conversation's own file was deleted.
+
+    A missing folder is a failure: it can be an unmounted disk. So is Cursor's file, a database all its chats share.
+    """
+    if handle.source == "cursor" or not handle.path or not isinstance(error, FileNotFoundError):
+        return False
+    if error.filename is None or Path(os.fsdecode(error.filename)) != handle.path or not handle.path.parent.is_dir():
+        return False
+    try:
+        handle.path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def sync(reader, client, origin, args, lock):
@@ -695,6 +715,9 @@ def sync(reader, client, origin, args, lock):
             print(f"{handle.source}/{handle.uuid}: deferred: {error}", file=sys.stderr)
         # One unreadable or malformed conversation must not stop the others.
         except SYNC_ERRORS + (reader.click.ClickException,) as error:
+            if deleted_since_listing(handle, error):
+                result["gone"] = result.get("gone", 0) + 1
+                continue
             failures.append(f"{handle.source}/{handle.uuid}: {type(error).__name__}: {error}")
             print(failures[-1], file=sys.stderr)
     save_stamps(reader, stamps, args.lane)

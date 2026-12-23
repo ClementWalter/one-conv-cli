@@ -68,6 +68,7 @@ You can also spawn interactive peer agents in tmux (`live spawn`), start a team 
 one-conv live ls
 one-conv live send @reviewer 'the migration is on branch m42' --yes
 one-conv live spawn codex --cwd ../review --mode auto --brief-file brief.md --yes
+one-conv live spawn claude --on review-1 --create --brief-file brief.md --yes   # on a rented VM
 one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent codex --yes
 one-conv live swarm-view   # web page: each swarm's org chart, board, direct messages and timeline
 one-conv live attach @reviewer
@@ -79,6 +80,7 @@ Each connected machine runs a background bridge (`one-conv live serve`) with no 
 
 - **Shared archive.** Every bridge syncs local transcripts to the relay automatically, so `one-conv local thread studio/codex:<id>` reads a session from another machine right from your laptop.
 - **Teleport.** Move a live session from a laptop to an always-on server or an on-demand cloud VM (`live teleport studio --yes`). `one-conv` snapshots uncommitted work to a `teleport/<id>` branch without touching your working tree, checks what tools and configs the target lacks, starts the same coding tool there with your conversation, and hands it a provisioning brief.
+- **Agents on rented machines.** `live spawn claude --on review-1 --create` rents a Coder VM, sets it up, and starts the agent there with your commit. `live swarm --agent codex@review-1` spreads a team over several machines.
 - **On-demand cloud boxes.** Register a Scaleway VM (`live box add`) so teleporting powers it on automatically and shuts it down after 30 minutes idle.
 - **Temporary HTTPS previews.** Expose a local port through the relay (`live expose 3000`) with outbound HTTPS only.
 

@@ -8,6 +8,8 @@ import sys
 import click
 import pytest
 
+from one_conv.live import box_setup
+
 KEY = "ssh-ed25519 AAAAexample me@laptop"
 
 
@@ -102,5 +104,5 @@ def test_bashrc_env_line_is_prepended(bootstrap):
     assert "| cat - ~/.bashrc > ~/.bashrc.tmp" in bootstrap.user_script("Me", "me@example.com")
 
 
-def test_bashrc_env_line_sets_runtime_dir(bootstrap):
-    assert 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"' in bootstrap.BASHRC_LINE
+def test_bashrc_env_line_sets_runtime_dir():
+    assert 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"' in box_setup.BASHRC_LINE

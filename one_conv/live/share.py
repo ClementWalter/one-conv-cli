@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 from one_conv import USER_AGENT
 
-from . import hubclient, invite
+from . import dial, hubclient, invite
 from .model import LiveSession
 
 SHARE_ID = re.compile(r"[0-9a-f]{16}")
@@ -173,7 +173,7 @@ class Guest:
 
     def __init__(self, link_text: str):
         self.base, self.ident, self.secret = parse_link(link_text)
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), hubclient._NoRedirect)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), hubclient._NoRedirect, dial.HTTPSHandler())
 
     def _request(self, method: str, path: str, body: dict | None = None, timeout: float = 30) -> dict:
         data = json.dumps(body).encode() if body is not None else None

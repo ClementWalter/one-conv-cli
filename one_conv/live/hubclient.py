@@ -14,14 +14,16 @@ HTTPS_PROXY, a CONNECT tunnel the proxy cannot read without its own trusted cert
 import ipaddress
 import json
 import os
+import time
 import urllib.error
 import urllib.request
+from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from one_conv import USER_AGENT
 
-from . import tunnel
+from . import dial, tunnel
 from .model import live_home
 
 try:
@@ -77,7 +79,7 @@ class HubClient:
         # An empty ProxyHandler keeps http_proxy/https_proxy from routing the token and body elsewhere;
         # `env_proxy` lets an https relay through the environment's proxy, never a loopback forward.
         proxies = None if env_proxy and self.url.startswith("https://") else {}
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect, dial.HTTPSHandler())
         self._opener.addheaders = [("User-Agent", USER_AGENT)]
 
     def request(self, method: str, path: str, body: dict | None = None) -> dict:
@@ -119,13 +121,14 @@ class HubClient:
             raise HubUnavailable(f"hub at {self.url} is unreachable: {error}") from None
 
     def upload(self, media_type: str, data: bytes, path: str = "/v1/attachments", headers: dict | None = None,
-               timeout: float | None = None) -> dict:
+               timeout: float | None = None, *, authenticated: bool = True) -> dict:
         """Store raw bytes on the relay (an image by default, or a board file at `path`); returns the relay's JSON."""
         if self.listener_pid is not None and not tunnel.listening(self.listener_pid, urlsplit(self.url).port or 0):
             raise HubUnavailable("the bridge's ssh forward is not running")
+        # A public exposure must never receive this node's token.
+        authorization = {"Authorization": f"Bearer {self.token}"} if authenticated else {}
         request = urllib.request.Request(self.url + path, data=data, method="POST",
-                                         headers={"Authorization": f"Bearer {self.token}", "Content-Type": media_type,
-                                                  **(headers or {})})
+                                         headers={**authorization, "Content-Type": media_type, **(headers or {})})
         try:
             with self._opener.open(request, timeout=timeout or self.timeout) as response:
                 return json.loads(response.read() or b"{}")
@@ -178,6 +181,43 @@ def outbox() -> Path:
 # Statuses that say nothing final about the message: it stays queued under its id. A rejected
 # token (401) is about the credential, so the message waits for the rotated one.
 RETRYABLE = {401, 408, 425, 429}
+SENDER_GRACE = 600
+
+
+def unpublished(error: object) -> bool:
+    """A session can send before its bridge's first publication or between two listings."""
+    return isinstance(error, HubRefused) and error.status == 403 and "from must be a session this node published" in str(error)
+
+
+def reason(error: object) -> str:
+    """Only fixed text can go to the sending agent. A relay error may echo message content."""
+    if unpublished(error):
+        return "sender not published by this node"
+    if isinstance(error, HubRefused):
+        try:
+            return f"HTTP {error.status} {HTTPStatus(error.status).phrase}"
+        except ValueError:
+            return f"HTTP {error.status}"
+    if isinstance(error, HubUnavailable):
+        return "relay unreachable"
+    return "no valid relay receipt"
+
+
+def local_status(message_id: str) -> dict | None:
+    """A message awaiting a receipt or set aside by this bridge."""
+    path = outbox() / f"{message_id}.json"
+    for folder, status in ((path.parent, "queued"), (path.parent / "refused", "refused")):
+        try:
+            since = (folder / path.name).stat().st_mtime
+        except FileNotFoundError:
+            continue
+        try:
+            why = path.with_suffix(".reason").read_text()
+        except OSError:
+            why = ""
+        default = "waiting for a relay receipt" if status == "queued" else "see the bridge log"
+        return {"id": message_id, "status": status, "since": since, "reason": why or default}
+    return None
 
 
 def _receipt_for(receipt, message_id: str) -> bool:
@@ -189,48 +229,83 @@ def _receipt_for(receipt, message_id: str) -> bool:
                for row in receipt["recipients"])
 
 
+def discard(path: Path) -> None:
+    """A final refusal already shown to the sender needs no queued record or diagnostics."""
+    path.unlink(missing_ok=True)
+    path.with_suffix(".reason").unlink(missing_ok=True)
+    path.with_suffix(".sender").unlink(missing_ok=True)
+
+
 def submit(hub: HubClient, message: dict) -> dict | None:
     """Post a message so that a crash or an ambiguous answer can neither lose it nor double it.
 
     The message is written to the outbox before any network I/O. It is removed only on a
-    receipt for this id, or on a definitive refusal (a 4xx other than 401/408/425/429), which
-    is raised. An unreachable hub, a 5xx, a rate limit or an unreadable receipt leaves it
+    receipt for this id, or on a definitive refusal. An unpublished sender raises for the
+    caller to publish it while keeping the message queued. A network or receipt error leaves it
     queued under the same id for the bridge to repost, and returns None.
     """
     path = queue(message)
-    state, detail = _outcome(hub, message)
+    state, detail = _outcome(hub, message, path)
     if state == "retry":
         return None  # The hub may or may not have stored it; only a retry under this id can tell.
-    path.unlink(missing_ok=True)
     if state == "refused":
+        if not unpublished(detail):
+            discard(path)
         raise detail
+    path.unlink(missing_ok=True)
     return detail
 
 
-def _classify(error: Exception) -> str:
+def classify(error: Exception) -> str:
     # Only a 4xx is the hub's verdict on this message; a redirect or 5xx may follow a commit.
     if isinstance(error, HubRefused) and 400 <= error.status < 500 and error.status not in RETRYABLE:
         return "refused"
     return "retry"
 
 
-def _outcome(hub: HubClient, message: dict) -> tuple[str, object]:
+def _outcome(hub: HubClient, message: dict, path: Path) -> tuple[str, object]:
+    # Keep diagnostics separate: the queued payload and its timestamp must survive retries unchanged.
+    state, detail = _post(hub, message)
+    record = path.with_suffix(".reason")
+    try:
+        if state == "sent":
+            record.unlink(missing_ok=True)
+            # Retrying the same id can succeed once its sender is published.
+            (path.parent / "refused" / path.name).unlink(missing_ok=True)
+        elif path.exists():
+            record.write_text(reason(detail))
+    except OSError:
+        pass  # A failed diagnostic must never affect delivery.
+    return state, detail
+
+
+def _post(hub: HubClient, message: dict) -> tuple[str, object]:
     """("sent", receipt), ("refused", error) for a definitive 4xx, or ("retry", reason)."""
     try:
         receipt = hub.post(message)
     except (HubUnavailable, HubRefused) as error:
-        return _classify(error), error
+        return classify(error), error
     if not _receipt_for(receipt, message["id"]):
         return "retry", "the hub's answer is not a receipt for this message"
     return "sent", receipt
 
 
-def drain(hub: HubClient) -> dict:
+def pending_senders() -> set[str]:
+    """Only sessions the sender verified while they ran can outlive a session listing."""
+    senders = set()
+    for path in outbox().glob("*.sender"):
+        try:
+            senders.add(json.loads(path.with_suffix(".json").read_text())["from"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return senders
+
+
+def drain(hub: HubClient, published: float | None = 0) -> dict:
     """Post queued messages oldest first, under the policy submit() uses.
 
-    A receipt for the id removes the message; a definitive refusal moves it to
-    outbox/refused/ for a person to inspect; anything ambiguous stops the drain and
-    keeps the rest queued under their ids, so the order is kept for the next attempt.
+    A missing sender waits for publication without blocking other sessions. A definitive
+    refusal moves the message to outbox/refused/. An ambiguous answer stops the drain.
     """
     sent, refused, waiting = [], [], []
     # A sender's own submit() can remove a file at any moment, so each step tolerates its absence.
@@ -240,28 +315,35 @@ def drain(hub: HubClient) -> dict:
             stamped.append((path.stat().st_mtime_ns, path.name, path))
         except FileNotFoundError:
             continue
-    files = [path for _, _, path in sorted(stamped)]
-    for index, path in enumerate(files):
+    stamped.sort()
+    for index, (queued_ns, _, path) in enumerate(stamped):
         try:
             message = json.loads(path.read_text())
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
             continue  # Unreadable files stay for a person to look at; they never block the rest.
-        state, detail = _outcome(hub, message)
+        if published is None and message.get("from") not in ("user", "unknown"):
+            waiting.append(message["id"])
+            continue
+        state, detail = _outcome(hub, message, path)
         if state == "sent":
             path.unlink(missing_ok=True)
             sent.append(message["id"])
+        elif unpublished(detail) and time.time() - max(queued_ns / 1e9, published or 0) < SENDER_GRACE:
+            waiting.append(message["id"])
+            continue
         elif state == "refused":
             (outbox() / "refused").mkdir(exist_ok=True)
             try:
                 os.replace(path, outbox() / "refused" / path.name)
             except FileNotFoundError:
-                pass
-            refused.append({"id": message["id"], "error": str(detail)})
+                continue  # Another sender already removed it.
+            refused.append({"id": message["id"], "error": reason(detail), "sender": message.get("from", "")})
         else:
-            waiting = [p.stem for p in files[index:] if p.exists()]
+            waiting.extend(p.stem for _, _, p in stamped[index:] if p.exists())
             break
+        path.with_suffix(".sender").unlink(missing_ok=True)
     return {"sent": sent, "refused": refused, "waiting": waiting}
 
 

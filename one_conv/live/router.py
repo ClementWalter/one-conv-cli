@@ -499,7 +499,26 @@ def as_published(hub, sender: str, call):
 
 
 def _submit_published(hub, message: dict) -> dict | None:
-    return as_published(hub, message.get("from", ""), lambda: hubclient.submit(hub, message))
+    sender = message.get("from", "")
+    path = hubclient.outbox() / f"{message['id']}.json"
+    marker = path.with_suffix(".sender")
+    refused = None
+    try:
+        receipt = as_published(hub, sender, lambda: hubclient.submit(hub, message))
+    except hubclient.HubRefused as error:
+        if not hubclient.unpublished(error):
+            raise
+        refused, receipt = error, None
+    if receipt is None:
+        harness, _ = parse_address(sender)
+        if harness and any(s.address == sender for s in list_all(harness)):
+            marker.touch(mode=0o600)
+        elif refused:
+            hubclient.discard(path)
+            raise refused
+    if not path.exists():
+        marker.unlink(missing_ok=True)
+    return receipt
 
 
 def _send_cloud(target: str, text: str, sender: LiveSession | None, origin: str, fyi: bool,
@@ -603,7 +622,7 @@ def _send_guest(target: str, text: str, sender: LiveSession | None, origin: str,
         raise LiveError(f"{target} reads its messages on the relay; this machine has none (`one-conv live serve`).")
     label = sender.address if sender is not None and not sender.id.startswith("?") else origin
     try:
-        receipt = hubclient.submit(hub, {"id": message_id, "to": target, "from": label, "text": text})
+        receipt = _submit_published(hub, {"id": message_id, "to": target, "from": label, "text": text})
     except (hubclient.HubRefused, hubclient.PendingConflict) as error:
         raise LiveError(str(error)) from error
     status = ("queued for the relay: no receipt yet, the bridge will resend it under the same id" if receipt is None
@@ -642,7 +661,7 @@ def _send_user(text: str, sender: LiveSession | None, origin: str, tags: list[st
             return {"to": USER, "id": message_id, "from": label, "delivery": "inbox", "status": "stored on this machine"}
         message = {"id": message_id, "to": USER, "from": label, "name": name, "text": text, "tags": tags}
         try:
-            receipt = hubclient.submit(hub, message)
+            receipt = _submit_published(hub, message)
         except (hubclient.HubRefused, hubclient.PendingConflict) as error:
             raise LiveError(str(error)) from error
     if receipt is None:

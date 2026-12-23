@@ -229,6 +229,12 @@ def _claim(repo: Repo) -> Iterator[int]:
 def prepare(repo: Repo, commit: str, number: int) -> Path:
     """Checkout `number` at `commit`; ignored files, such as build output and dependencies, stay from last time."""
     path = checkouts() / repo.key / f"tree-{number}"
+    _prepare(repo.root, path, commit, Path(repo.common))
+    os.utime(path)
+    return path
+
+
+def _prepare(root: str, path: Path, commit: str, common: Path, module: str = "") -> None:
     no_hooks = ("-c", f"core.hooksPath={os.devnull}")
     if (path / ".git").exists():
         # Leftovers of the last command would leak into this result.
@@ -237,12 +243,24 @@ def prepare(repo: Repo, commit: str, number: int) -> Path:
         git(str(path), *no_hooks, "checkout", "--quiet", "--detach", "--force", commit)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        git(repo.root, "worktree", "prune")
-        git(repo.root, *no_hooks, "worktree", "add", "--quiet", "--detach", "--force", str(path), commit)
+        git(root, "worktree", "prune")
+        git(root, *no_hooks, "worktree", "add", "--quiet", "--detach", "--force", str(path), commit)
     if (path / ".gitmodules").exists():
-        git(str(path), *no_hooks, "submodule", "update", "--init", "--recursive", "--force", "--quiet")
-    os.utime(path)
-    return path
+        from . import code, remote
+
+        # A transferred repo has local stores for its private submodules and no origin login.
+        if common.parent != (code.live_home() / "code").resolve():
+            git(str(path), *no_hooks, "submodule", "update", "--init", "--recursive", "--force", "--quiet")
+            return
+        try:
+            for name, sha in code._links(path, commit).items():
+                child = str(Path(module) / name)
+                store = code._store(common.name, child)
+                if not store.is_dir() or (path / name).resolve() != path.resolve() / name:
+                    raise CheckError(f"missing or invalid submodule {child}")
+                _prepare(str(store), path / name, sha, common, child)
+        except remote.Refused as error:
+            raise CheckError(str(error)) from None
 
 
 def test(repo: Repo, change: Change, argv: list[str], slot: slots.Slot, by: str) -> Result:

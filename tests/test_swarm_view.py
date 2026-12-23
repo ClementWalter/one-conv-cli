@@ -305,6 +305,25 @@ def test_hire_is_named_by_its_tmux_session(team, world):
     assert person(swarm_view.build(SWARM, world), HIRE)["name"] == "s-fixes"
 
 
+def test_hire_on_another_machine_is_named_by_its_session_there(team, world):
+    world.history.index()
+    world.registry["box-1:s-fixes"] = spawn.Spawned("box-1:s-fixes", "claude", "/w", HIRE, LEAD, 130.0)
+    assert person(swarm_view.build(SWARM, world), HIRE)["name"] == "s-fixes"
+
+
+def test_hire_on_another_machine_under_the_default_session_name_has_no_nickname(team, world):
+    world.history.index()
+    world.registry["box-1:claude-w-1a2b"] = spawn.Spawned("box-1:claude-w-1a2b", "claude", "/w", HIRE, LEAD, 130.0)
+    assert person(swarm_view.build(SWARM, world), HIRE)["name"] == ""
+
+
+def test_a_swarm_whose_members_all_run_elsewhere_is_listed():
+    world = swarm_view.World(swarm_history.History(no_turns), registry={
+        "box-1:swarm-ab12cd-1-claude": spawn.Spawned("box-1:swarm-ab12cd-1-claude", "claude", "/w", "box-1/claude:a",
+                                                     swarm="ab12cd")})
+    assert swarm_view.swarm_ids(world) == ["ab12cd"]
+
+
 def test_note_to_the_person_is_a_message_to_you(team, world):
     world.history.index()
     world.notes = [{"id": "n1", "from": f"mac/{LEAD}", "text": "need a login", "created": 160.0}]

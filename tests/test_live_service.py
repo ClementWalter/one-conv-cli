@@ -37,6 +37,7 @@ def macos(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(service.sys, "platform", "darwin")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("ONE_CONV_LIVE_DIR")
     # `print` fails as for a job launchd has let go of.
     monkeypatch.setattr(service, "_launchctl", lambda *args: calls.append(list(args))
                         or subprocess.CompletedProcess(args, 113 if args[0] == "print" else 0, "", ""))
@@ -71,6 +72,12 @@ def test_job_holds_no_token():
 def test_install_without_yes_writes_nothing(macos):
     serve("--install")
     assert not service.plist_path().exists()
+
+
+@pytest.mark.parametrize("operation", ["--install", "--uninstall"])
+def test_custom_live_folder_cannot_change_the_login_service(macos, monkeypatch, tmp_path, operation):
+    monkeypatch.setenv("ONE_CONV_LIVE_DIR", str(tmp_path / "second"))
+    assert "ONE_CONV_LIVE_DIR" in serve(operation, "--yes").output
 
 
 def test_install_writes_the_job(macos):
@@ -132,6 +139,7 @@ def linux(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(service.sys, "platform", "linux")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("ONE_CONV_LIVE_DIR")
     monkeypatch.setattr(service, "_systemctl",
                         lambda *args: calls.append(list(args)) or subprocess.CompletedProcess(args, 0, "", ""))
     monkeypatch.setattr(service.subprocess, "run",
@@ -144,8 +152,27 @@ def test_unit_runs_the_launcher():
     assert f'ExecStart="{service.LAUNCHER}" live serve' in service.unit("/usr/bin").splitlines()
 
 
-def test_unit_restarts_only_after_a_failure():
-    assert "Restart=on-failure" in service.unit("/usr/bin").splitlines()
+def test_unit_restarts_after_every_exit():
+    assert "Restart=always" in service.unit("/usr/bin").splitlines()
+
+
+def test_unit_waits_longer_before_each_restart():
+    assert "RestartMaxDelaySec=60" in service.unit("/usr/bin").splitlines()
+
+
+def test_linux_stop_stops_the_unit(linux):
+    service.unit_path().parent.mkdir(parents=True)
+    service.unit_path().touch()
+    serve("--stop")
+    assert ["stop", service.UNIT] in linux
+
+
+def test_linux_stop_leaves_the_unit_alone_from_another_live_folder(linux, tmp_path, monkeypatch):
+    monkeypatch.setenv("ONE_CONV_LIVE_DIR", str(tmp_path / "other"))
+    service.unit_path().parent.mkdir(parents=True)
+    service.unit_path().touch()
+    serve("--stop")
+    assert ["stop", service.UNIT] not in linux
 
 
 def test_unit_stops_only_the_bridge_process():

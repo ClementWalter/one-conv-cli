@@ -21,7 +21,7 @@
 # ///
 """`live invite` on a connected machine and `live join` on a new one, against a real local relay.
 
-Each machine is its own live dir (ONE_CONV_LIVE_DIR); launchctl and the `live install` steps
+Each machine has its own home; launchctl and the `live install` steps
 are recorded, never run.
 """
 
@@ -91,14 +91,14 @@ def relay(request, tmp_path):
 
 @pytest.fixture
 def machines(relay, tmp_path, monkeypatch):
-    """A connected machine `mac` and a fresh one, each a live dir; returns (url, switch(name))."""
+    """A connected machine `mac` and a fresh one, with separate home directories."""
     state, url = relay
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("ONE_CONV_LIVE_DIR", str(tmp_path / "mac"))
+    monkeypatch.setenv("HOME", str(tmp_path / "mac"))
+    monkeypatch.delenv("ONE_CONV_LIVE_DIR")
     bridge.save_settings(url, "mac", 8789, state.add_token("mac"))
 
     def switch(name: str) -> None:
-        monkeypatch.setenv("ONE_CONV_LIVE_DIR", str(tmp_path / name))
+        monkeypatch.setenv("HOME", str(tmp_path / name))
     return url, switch
 
 
@@ -199,6 +199,33 @@ def test_join_without_yes_leaves_the_code_unused(machines, invitation, recorded)
 
 def test_join_without_yes_lists_the_login_service(machines, invitation, recorded):
     assert str(service.plist_path()) in live("join", pasted(invitation)).output
+
+
+def test_join_redeems_one_line_from_stdin(invitation, recorded):
+    live("join", "-", "--accept-teleport", "--yes", input=pasted(invitation) + "\nignored second line")
+    assert bridge.settings()["node"] == "studio"
+
+
+def test_join_never_echoes_a_malformed_invite_from_stdin():
+    assert "private-data" not in live("join", "-", input="private-data\n").output
+
+
+@pytest.fixture
+def isolated_join(invitation, recorded, tmp_path, monkeypatch):
+    monkeypatch.setenv("ONE_CONV_LIVE_DIR", str(tmp_path / "isolated"))
+    return live("join", "-", "--yes", input=pasted(invitation))
+
+
+def test_isolated_join_saves_the_connection(isolated_join):
+    assert bridge.settings()["node"] == "studio"
+
+
+def test_isolated_join_leaves_the_service_and_harnesses_untouched(isolated_join, recorded):
+    assert recorded == {"launchctl": [], "applied": []}
+
+
+def test_isolated_join_explains_how_to_run_the_bridge(isolated_join):
+    assert "one-conv live serve" in isolated_join.output
 
 
 def test_join_saves_the_node(joined):

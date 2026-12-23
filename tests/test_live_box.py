@@ -204,6 +204,28 @@ def test_ssh_logins_lists_who_lines():
     assert box.ssh_logins(CLOUD, run=ssh_run("me pts/0 2026-11-30 14:10 (1.2.3.4)\n")) == ["me pts/0 2026-11-30 14:10 (1.2.3.4)"]
 
 
+@pytest.mark.parametrize("process", ["10 1 pts/0 zsh", "10 1 pts/0 tmux: client"])
+def test_a_coder_terminal_counts_even_without_a_login_record(process):
+    item = box.Box("work", "coder", "work", "")
+    assert box.ssh_logins(item, run=ssh_run(f"1 0 ? systemd\n{process}")) == ["pts/0"]
+
+
+def test_a_parked_tmux_pane_does_not_keep_a_coder_box_on():
+    processes = "10 1 ? tmux: server\n20 10 pts/0 bash\n30 20 pts/0 sleep"
+    assert box.ssh_logins(box.Box("work", "coder", "work", ""), run=ssh_run(processes)) == []
+
+
+def test_an_orphan_in_a_tmux_pane_does_not_hide_a_separate_login():
+    processes = "10 1 ? tmux: server\n20 10 pts/0 bash\n30 1 pts/0 sleep\n40 1 pts/1 zsh"
+    assert box.coder_terminals(processes, {10}) == ["pts/1"]
+
+
+@pytest.mark.parametrize("output", ["", "not a process", "x 12 pts/2 zsh"])
+def test_unreadable_processes_are_not_an_empty_box(output):
+    with pytest.raises(box.BoxError, match="terminal process list"):
+        box.ssh_logins(box.Box("work", "coder", "work", ""), run=ssh_run(output))
+
+
 def test_ssh_logins_empty_when_ssh_fails():
     assert box.ssh_logins(CLOUD, run=ssh_run("x\n", returncode=255)) == []
 

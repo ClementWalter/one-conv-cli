@@ -103,13 +103,22 @@ def settings() -> dict:
 
 def save_settings(hub: str, node: str, hub_port: int, token: str, **extra) -> None:
     """Save the connection; machine preferences already saved (accept_teleport, project roots) are kept."""
-    _write_private(bridge_dir() / "serve.json", {**settings(), **extra, "hub": hub, "node": node,
+    saved = settings()
+    if saved.get("hub") and saved["hub"] != hub:
+        # A Coder login is shared only with the relay the owner selected.
+        saved.pop("accept_boxes", None)
+    _write_private(bridge_dir() / "serve.json", {**saved, **extra, "hub": hub, "node": node,
                                                  "hub_port": hub_port, "token": token})
 
 
 def save_accept_teleport(accept: bool) -> None:
     """Whether this machine starts sessions teleported from other nodes; read again for every request."""
-    _write_private(bridge_dir() / "serve.json", {**settings(), provision.ACCEPT_KEY: accept})
+    save_preferences(**{provision.ACCEPT_KEY: accept})
+
+
+def save_preferences(**preferences: bool) -> None:
+    """Apply the bridge's opt-ins together without restarting it."""
+    _write_private(bridge_dir() / "serve.json", {**settings(), **preferences})
 
 
 def status() -> dict:
@@ -223,7 +232,7 @@ def with_attachments(text: str, attachments, fetch) -> str:
     return text + ("\n\n" + "\n".join(lines) if lines else "")
 
 
-def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=None) -> tuple[str, str]:
+def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=None, *, live_only=False) -> tuple[str, str]:
     """Hand one relay delivery to the session here it is addressed to; returns (outcome, detail).
 
     A session listed live on this machine receives it. A Claude Code session no process runs
@@ -238,7 +247,7 @@ def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=
     if harness is None:
         return "refused", f"{target!r} is not a session address"
     session = next((s for s in router.list_all(harness) if s.address == target), None)
-    if session is None and harness == "claude":
+    if session is None and harness == "claude" and not live_only:
         session = claude.stored_session(target.partition(":")[2])
     if session is None:
         return "refused", f"{target} is not live on this machine"
@@ -325,6 +334,9 @@ def publish_sessions(client: hubclient.HubClient, rows: list[dict] | None = None
     session that just started here yet.
     """
     rows = session_rows() if rows is None else rows
+    # A final report can outlive its sender during a cut. The relay authenticates it by publication.
+    missing = hubclient.pending_senders() - {row["address"] for row in rows}
+    rows = rows + [{"address": address, "status": claude.NOT_RUNNING} for address in sorted(missing)]
     try:
         return client.request("PUT", "/v1/sessions", {"sessions": rows})["published"], []
     except hubclient.HubRefused as error:
@@ -399,7 +411,12 @@ class Requests:
 
     def is_running(self, delivery: str) -> bool:
         with self.lock:
-            return delivery in self.running
+            # A redelivery can precede the next pass that records the worker's result.
+            return delivery in self.running or any(row[0] == delivery for row in self.finished)
+
+    def pending(self) -> bool:
+        with self.lock:
+            return bool(self.running or self.finished)
 
     def take(self) -> list[tuple[str, str, dict]]:
         with self.lock:
@@ -422,6 +439,7 @@ class Bridge:
         self.requests = requests or Requests(node)
         self.directory: dict[str, dict] = {}
         self.published_at = 0.0
+        self.first_publication = None
         self.notes: list[str] = []
 
     def renew(self) -> None:
@@ -437,13 +455,19 @@ class Bridge:
         count, self.notes = publish_sessions(self.client, rows)
         self.directory = {row["address"]: row for row in self.client.request("GET", "/v1/sessions")["sessions"]}
         self.published_at = time.monotonic()
+        if self.first_publication is None:
+            self.first_publication = time.time()
         return count
 
-    def drain_outbox(self) -> int:
+    def drain_outbox(self, published: float | None = 0) -> int:
         """Post what live send queued, under hubclient.drain's policy; returns how many left the outbox."""
-        result = hubclient.drain(self.client)
+        result = hubclient.drain(self.client, published)
         for row in result["refused"]:
             logger.warning("the hub refused queued message %s: %s", row["id"], row["error"])
+            # Only the bridge that moved this record to refused gets to notify the sender.
+            deliver_inbound({"to": row["sender"], "from": "one-conv", "reply": "none",
+                             "text": f"The relay refused your queued message {row['id']}: {row['error']}."},
+                            live_only=True)
         return len(result["sent"]) + len(result["refused"])
 
     def fetch_attachment(self, attachment: dict) -> Path:
@@ -491,13 +515,21 @@ class Bridge:
         """Answer each request whose thread ended; one the relay did not take is answered on the next step."""
         rows = self.requests.take()
         if any(outcome == "accepted" and result.get("address") for _, outcome, result in rows):
-            # A session started for a teleport is published before its origin learns its address.
-            self.publish()
+            # The origin needs a routable address even if the first publication failed.
+            try:
+                self.publish()
+            except (hubclient.HubUnavailable, hubclient.HubRefused):
+                self.requests.put_back(rows)
+                raise
         for index, (delivery, outcome, result) in enumerate(rows):
             self.ingress.finish(delivery, outcome, json.dumps(result))
             try:
                 self.client.request("POST", "/v1/acks", {"delivery": delivery, "outcome": outcome, "result": result})
-            except (hubclient.HubUnavailable, hubclient.HubRefused):
+            except (hubclient.HubUnavailable, hubclient.HubRefused) as error:
+                # An expired delivery must not block every later reply after reconnecting.
+                if hubclient.classify(error) == "refused":
+                    logger.warning("relay rejected the answer to %s: %s", delivery, error)
+                    continue
                 self.requests.put_back(rows[index:])
                 raise
         return len(rows)
@@ -549,9 +581,12 @@ class Bridge:
         wait = POLL_SECONDS if wait is None else wait
         if time.monotonic() - self.published_at >= PUBLISH_SECONDS:
             self.renew()
-        self.drain_outbox()
+        self.drain_outbox(self.first_publication)
         self.ack_finished_held()
         self.ack_finished_requests()
+        # A long inbox poll delays a reply even after the worker finishes.
+        if self.requests.pending():
+            wait = min(wait, 0.25)
         if self.stream is not None:
             items = self.stream.receive(wait)
             for item in items:
@@ -689,6 +724,8 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
     stopping = stopping or (lambda: False)
     forward = tunnel.Tunnel(tunnel.destination(hub), hub_port) if hub.startswith("ssh://") else None
     ingress, backoff = Ingress(bridge_dir() / "ingress.db"), 1.0
+    # The relay never redelivers held requests. Their workers must outlive a connection.
+    requests = Requests(node)
     stream = None
     archive = archive or ArchiveLanes()
     from . import box
@@ -717,7 +754,7 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
                     logger.info("receiving deliveries over the relay's stream")
                 except StreamUnsupported as unsupported:
                     logger.info("%s; long-polling /v1/inbox", unsupported)
-                bridge = Bridge(client, node, ingress, stream, listing=listing)
+                bridge = Bridge(client, node, ingress, stream, requests=requests, listing=listing)
                 _report(url=url, connected=time.time(), last_error=None, transport="stream" if stream else "long-poll")
                 while not (stop_requested or stopping()):
                     if forward and not forward.alive():

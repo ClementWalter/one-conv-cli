@@ -4,6 +4,10 @@ Each member is a `live spawn` agent whose brief is the swarm prompt (overridable
 place of `{goal}`, headed by the swarm's facts: its id, the member's place in it, who started it,
 who leads, and the board topic. Addresses exist only once agents register, so the roster reaches
 every member as a message after the last one starts.
+
+A member may run on another machine of the relay (`HARNESS[:MODEL]@NODE`). The swarm then spans
+machines: every address is written `NODE/harness:id`, and the brief says what the machines share
+(the relay: board, messages, commits sent with `live code`) and what they do not (folders, queues).
 """
 
 import re
@@ -11,10 +15,8 @@ import secrets
 import shutil
 from dataclasses import dataclass
 
-from .spawn import SPAWNABLE, Spawned, load_registry, save_registry
-
-# The command each harness runs as; cursor's agent CLI is `agent`.
-HARNESS_CLI = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "omp", "agy": "agy"}
+from .router import NODE_NAME
+from .spawn import HARNESS_CLI, SPAWNABLE, Spawned, changing
 
 GOAL_SLOT = "{goal}"
 
@@ -64,10 +66,16 @@ Now, here's the goal of the task: {goal}"""
 class Member:
     harness: str
     model: str = ""
+    # The machine it runs on; empty for the one the swarm starts from.
+    node: str = ""
+
+    @property
+    def kind(self) -> str:
+        return f"{self.harness} {self.model}" if self.model else self.harness
 
     @property
     def label(self) -> str:
-        return f"{self.harness} {self.model}" if self.model else self.harness
+        return f"{self.kind} on {self.node}" if self.node else self.kind
 
     def harness_args(self) -> list[str]:
         """Every spawnable harness takes `--model`."""
@@ -75,11 +83,14 @@ class Member:
 
 
 def parse_member(spec: str) -> Member:
-    """`HARNESS` or `HARNESS:MODEL`; ValueError for a harness `live spawn` cannot start."""
-    harness, _, model = spec.partition(":")
+    """`HARNESS` or `HARNESS:MODEL`, then `@NODE` for another machine; ValueError for what cannot start."""
+    what, at, node = spec.partition("@")
+    harness, _, model = what.partition(":")
     if harness not in SPAWNABLE:
         raise ValueError(f"unknown harness {harness!r} in {spec!r}: use one of {', '.join(SPAWNABLE)}")
-    return Member(harness, model.strip())
+    if at and not NODE_NAME.fullmatch(node):
+        raise ValueError(f"{node!r} in {spec!r} is no machine name: see `one-conv live nodes`")
+    return Member(harness, model.strip(), node)
 
 
 def installed(which=shutil.which) -> list[Member]:
@@ -104,10 +115,9 @@ def lead_of(rows: list[Spawned]) -> Spawned:
 
 def make_lead(swarm_id: str, tmux: str) -> None:
     """Records the member in tmux session `tmux` as the swarm's only lead."""
-    registry = load_registry()
-    for row in members_of(swarm_id, registry):
-        row.lead = row.tmux == tmux
-    save_registry(registry)
+    with changing() as registry:
+        for row in members_of(swarm_id, registry):
+            row.lead = row.tmux == tmux
 
 
 def new_id() -> str:
@@ -121,7 +131,7 @@ def topic(swarm_id: str) -> str:
 
 def tmux_name(swarm_id: str, index: int, member: Member) -> str:
     """`swarm-<id>-<n>-<harness>[-<model>]`; tmux refuses `.` and `:` in names."""
-    return re.sub(r"[^A-Za-z0-9_-]+", "-", f"swarm-{swarm_id}-{index}-{member.label}").strip("-")[:64]
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", f"swarm-{swarm_id}-{index}-{member.kind}").strip("-")[:64]
 
 
 def fill(prompt: str, goal: str) -> str:
@@ -136,12 +146,54 @@ def report_target(initiator: str | None) -> str:
     return initiator or "user"
 
 
+# For a lead that can rent machines: when to, how, and what it owes afterwards.
+BOXES = """\
+This machine is not the only place to work. When builds queue behind each other, when a member needs a machine of \
+its own, or when work must go on with this machine asleep, rent a box:
+  one-conv live box ls                          # reuse a running box before renting another
+  one-conv live box create NAME [NAME...] --yes # rent one or several at once; takes minutes, so start early, in the background
+  one-conv live box check NAME                  # what works there and what does not
+  one-conv live spawn HARNESS --on NAME --swarm {swarm_id} --mode {mode} --brief-file brief.md --yes
+`live spawn ... --on NAME --create` rents and starts in one command. Your commit travels to the box, uncommitted \
+changes do not: commit first. A member on a box has its own clone and its own `live run` queue, and answers at \
+NAME/HARNESS:ID. It hands work back as commits (`one-conv live code fetch NAME REF`), never as "it is in my folder". \
+Claude Code runs in yolo mode only where the user accepted its warning about that mode; a rented box takes that over \
+from the machine that rents it. Where one-conv refuses yolo, use `--mode auto`, and never accept that warning for the user. \
+Hire only harnesses the check shows as logged in there; a missing login is no reason to ask the initiator: use \
+another harness or stay on this machine. No answer from a box means the network or its bridge is down, not that \
+its members are dead: run `one-conv live box check NAME --repair` before replacing anyone. Boxes cost money: rent \
+for work that is waiting, and when their members are done, collect the commits, stop the members, then delete each \
+box you created with `one-conv live box rm NAME --delete-vm --yes`. Never delete or stop a box you did not create.
+"""
+
+
+def _places(home: str, spans: bool) -> str:
+    """What members share: one folder, or, across machines, only the relay."""
+    if not spans:
+        return ("You share one folder: agree who edits what, or work in separate git worktrees.\n"
+                "When the work is code, everyone builds on one machine. ")
+    return (f"The swarm spans machines: a member marked `on NODE` runs there, the others on `{home}`, and every "
+            f"address is `NODE/harness:id`, which works from all of them. Each machine has its own checkout of the "
+            f"starting commit and its own build queue; members of one machine share its folder, so agree who edits "
+            f"what, or work in separate git worktrees. Only the relay links two machines: messages, the board, and "
+            f"commits. `one-conv live code send NODE [REF]` gives NODE your commit (default HEAD) and prints the ref "
+            f"it has there; `one-conv live code fetch NODE [REF|CHANGE_ID]` takes a branch, a commit or a change id "
+            f"from NODE without moving your HEAD. A commit or a change id exists only on the machine that made it "
+            f"until one of these moves it, so name the machine with every id.\n"
+            f"When the work is code, build on your own machine. ")
+
+
 def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Member], initiator: str | None,
-          cwd: str, lead: int = 1, mode: str = "yolo") -> str:
-    """Member `index`'s first prompt: the swarm's facts, then the filled prompt."""
+          cwd: str, lead: int = 1, mode: str = "yolo", home: str = "", boxes: bool = False) -> str:
+    """Member `index`'s first prompt: the swarm's facts, then the filled prompt.
+
+    `cwd` is the member's own folder. `home` is the machine the swarm starts from, needed when a
+    member runs elsewhere; `boxes` tells the lead that it can rent machines.
+    """
     lineup = "\n".join(f"  {n}. {member.label}" + ("  (you)" if n == index else "")
                        + ("  (lead)" if n == lead else "") for n, member in enumerate(members, 1))
     role = "You are the lead" if index == lead else f"The lead is member {lead}"
+    spans = any(member.node for member in members)
     header = (
         f"Swarm {swarm_id}: you are member {index} of {len(members)}, started together in {cwd}.\n"
         f"{lineup}\n"
@@ -151,9 +203,8 @@ def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Membe
         f"initiator. Nobody else messages the initiator. Votes, objections and anything a teammate must act on "
         f"are regular messages too: an fyi wakes nobody.\n"
         f"Each member's address comes in a roster message once every member has started; until then, study "
-        f"the task. Organize on the one-conv board topic `{topic(swarm_id)}`. You share one folder: agree "
-        f"who edits what, or work in separate git worktrees.\n"
-        f"When the work is code, everyone builds on one machine. Run a light or urgent command directly, and hand a heavy one (a "
+        f"the task. Organize on the one-conv board topic `{topic(swarm_id)}`. "
+        f"{_places(home, spans)}Run a light or urgent command directly, and hand a heavy one (a "
         f"build, a full test suite, a long loop) to the machine's shared queue with `one-conv live run -- COMMAND`: it "
         f"starts as soon as CPU and memory allow, beside whatever already runs. So never hand out build slots by message or "
         f"on the board, and queue several short commands rather than one long one. Run it in the background, since the wait "
@@ -163,12 +214,17 @@ def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Membe
         f"is evidence, so try to break it with a new test instead of running the same one again. The lead tests ids "
         f"together with `one-conv live check --with ID --with ID --onto BRANCH -- TEST`, then lands them with "
         f"`git merge --squash ID` and a commit; only landing runs the hooks.\n"
-        f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --mode {mode} --brief ... --yes`; fire one with "
+        f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --mode {mode} --brief ... --yes`"
+        + (", adding `--on NODE` to start it on another machine of the relay, in a checkout of your commit" if spans or boxes else "")
+        + f"; fire one with "
         f"`one-conv live stop ADDRESS --yes`; start a swarm of your own with `one-conv live swarm GOAL --yes`.\n"
         f"A watcher checks every member each minute: it tells the lead who ended or hangs, wakes a quiet lead, "
         f"and names a new lead when the lead is lost. Act on its messages (from `swarm-watch`).\n"
+        + ("A machine that stops answering is reported as unreachable, not as lost: its members may still be working.\n"
+           if spans or boxes else "")
         + (f"As lead, size the team to the work from the start: split it, hire for every parallel track, "
-           f"fire whoever no longer pulls their weight, and replace a silent member rather than doing its work.\n" if index == lead else ""))
+           f"fire whoever no longer pulls their weight, and replace a silent member rather than doing its work.\n" if index == lead else "")
+        + (BOXES.format(swarm_id=swarm_id, mode=mode) if boxes and index == lead else ""))
     return f"{header}\n{fill(prompt, goal)}"
 
 

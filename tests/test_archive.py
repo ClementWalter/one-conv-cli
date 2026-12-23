@@ -63,6 +63,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def serve(app):
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
+    sock.listen()  # A request sent before the server is up waits instead of being refused.
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", access_log=False, timeout_graceful_shutdown=1))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
@@ -803,6 +804,69 @@ def test_sync_reports_no_failure_for_a_session_written_during_capture(tmp_path, 
     _, client, _url = archive
     _result, failures = sync_while_written(tmp_path, monkeypatch, client, writing=True)
     assert failures == []
+
+
+@pytest.fixture
+def sync_of_a_deleted_session(tmp_path, monkeypatch, archive):
+    """Result and failures of a sync whose session is deleted once it was listed."""
+    sync, reader, handle = claude_handle(tmp_path, monkeypatch)
+    capture = sync.capture
+
+    def delete_then_capture(*args):
+        handle.path.unlink()
+        return capture(*args)
+
+    monkeypatch.setattr(sync, "capture", delete_then_capture)
+    args = types.SimpleNamespace(source=["claude"], project=None, limit=0, lane="", free_older_than=None)
+    lock = tmp_path / "sync.lock"
+    lock.touch()
+    return sync.sync(reader, archive[1], "origin", args, lock)
+
+
+def test_a_session_deleted_during_a_sync_is_not_a_failure(sync_of_a_deleted_session):
+    assert sync_of_a_deleted_session[1] == []
+
+
+def test_a_session_deleted_during_a_sync_is_counted(sync_of_a_deleted_session):
+    assert sync_of_a_deleted_session[0]["gone"] == 1
+
+
+def test_counts_of_an_earlier_sync_do_not_survive(tmp_path, archive):
+    env = fixture_env(tmp_path)
+    write_claude(env)
+    env.update(ONE_CONV_ARCHIVE_URL=archive[2], ONE_CONV_ARCHIVE_TOKEN="test-secret")
+    state = Path(env["ONE_CONV_STATE_DIR"]) / "archive-sync.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({"gone": 3}))
+    run(env, "scripts/archive-sync.py", "--source", "claude")
+    assert "gone" not in json.loads(state.read_text())
+
+
+def test_missing_upload_file_is_not_ignored_if_native_session_is_also_gone(tmp_path, monkeypatch, archive):
+    sync, reader, handle = claude_handle(tmp_path, monkeypatch)
+
+    def missing_upload(*args):
+        handle.path.unlink()
+        (tmp_path / "upload-data").read_bytes()
+
+    monkeypatch.setattr(archive[1], "put", missing_upload)
+    args = types.SimpleNamespace(source=["claude"], project=None, limit=0, lane="", free_older_than=None)
+    _, failures = sync.sync(reader, archive[1], "origin", args, tmp_path / "sync.lock")
+    assert "upload-data" in "".join(failures)
+
+
+def test_a_missing_capture_directory_is_not_mistaken_for_one_deleted_session(tmp_path, monkeypatch, archive):
+    sync, reader, handle = claude_handle(tmp_path, monkeypatch)
+    capture = sync.capture
+
+    def move_parent(*args):
+        handle.path.parent.rename(tmp_path / "moved")
+        return capture(*args)
+
+    monkeypatch.setattr(sync, "capture", move_parent)
+    args = types.SimpleNamespace(source=["claude"], project=None, limit=0, lane="", free_older_than=None)
+    _, failures = sync.sync(reader, archive[1], "origin", args, tmp_path / "sync.lock")
+    assert "FileNotFoundError" in "".join(failures)
 
 
 def test_sync_uploads_a_deferred_session_once_it_is_idle(tmp_path, monkeypatch, archive):

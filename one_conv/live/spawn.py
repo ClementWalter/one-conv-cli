@@ -219,7 +219,8 @@ def unaccepted_mode(harness: str, flags: list[str], where: str = "this machine",
 
     Claude Code opens a warning the first time it runs without permission prompts, and records the
     person's acceptance in its settings. A detached session waits on that warning for ever, and
-    the acceptance is the person's to give: this program reads the setting and never writes it.
+    the acceptance is the person's to give: it is read here, and carried only to the boxes this
+    machine sets up (`box_setup.accept_script`).
     """
     warnings = mode_warnings(harness, flags)
     path = path or claude.claude_home() / "settings.json"

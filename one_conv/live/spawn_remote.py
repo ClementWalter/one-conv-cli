@@ -353,8 +353,9 @@ _given: dict[str, list[str]] = {}
 def unaccepted_mode(node: str, harness: str, args: list[str], mode: str, create: bool = False, ask: bool = True) -> str:
     """Why `harness` started in `mode` on `node` would wait for a person; empty when it would not, or when nothing says yet.
 
-    A machine `create` would rent has accepted nothing. A machine that is on answers for itself when
-    `ask`. One that is off, or that runs an older one-conv, answers at the start, which it refuses
+    A machine `create` would rent takes over what the user accepted on the machine that sets it up:
+    this one, or the broker. The broker, and a machine that is on, answer for themselves when `ask`.
+    A machine that is off, or that runs an older one-conv, answers at the start, which it refuses
     before anything runs.
     """
     from . import box, box_create, hubclient, nodes
@@ -371,14 +372,19 @@ def unaccepted_mode(node: str, harness: str, args: list[str], mode: str, create:
     if row is None and box.load().get(node) is None:
         if not create:
             return ""  # Not a machine at all: the plan says so.
-        flag = next(iter(warnings))
-        return (f"{node} would be a new machine, where Claude Code was never allowed to run with {flag}: it would open "
-                "its warning about that mode, which only the user may accept, and a detached session waits on it for "
-                "ever. --mode auto needs no acceptance.")
-    if not ask or row is None or not row.get("online"):
+        if not ask or box_create.logged_in():
+            refusal = spawn.unaccepted_mode(harness, list(warnings), own_node() or "this machine")
+            return refusal and f"{node} would be a new machine, allowed what this one is. {refusal}"
+        try:
+            asked = remote.broker()
+        except (remote.Unreachable, remote.Refused):
+            return ""
+    else:
+        asked = node if ask and row is not None and row.get("online") else ""
+    if not asked:
         return ""
     try:
-        answer = remote.call(node, "agent-check", timeout=ASK_SECONDS, harness=harness, args=args, mode=mode)
+        answer = remote.call(asked, "agent-check", timeout=ASK_SECONDS, harness=harness, args=args, mode=mode)
     except (remote.Unreachable, remote.Refused, hubclient.HubUnavailable, hubclient.HubRefused, OSError, ValueError):
         return ""
     refusal = answer.get("refusal")

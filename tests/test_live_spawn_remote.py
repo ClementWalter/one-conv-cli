@@ -426,13 +426,33 @@ def test_a_preview_asks_no_machine(listed):
     assert listed.asked == []
 
 
-def test_a_machine_to_rent_has_accepted_nothing(listed):
-    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True).startswith(
-        "box-9 would be a new machine, where Claude Code was never allowed to run with --dangerously-skip-permissions")
+@pytest.fixture
+def renting(listed, monkeypatch, tmp_path):
+    """box-9 would be rented by this machine or, with `broker`, by another one; `accepted` is what the user allowed here."""
+    def rent(accepted, broker=""):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+        (tmp_path / "settings.json").write_text(json.dumps({"skipDangerousModePermissionPrompt": accepted}))
+        monkeypatch.setattr(box_create, "logged_in", lambda: not broker)
+        monkeypatch.setattr(remote, "broker", lambda node="": broker)
+        return listed
+    return rent
 
 
-def test_a_machine_to_rent_is_refused_in_a_preview_too(listed):
-    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True, ask=False) != ""
+def test_a_machine_to_rent_is_allowed_what_this_one_is(renting):
+    renting(accepted=True)
+    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True) == ""
+
+
+@pytest.mark.parametrize("ask", [True, False], ids=["start", "preview"])
+def test_a_machine_to_rent_is_refused_what_was_never_accepted_here(renting, ask):
+    renting(accepted=False)
+    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True, ask=ask).startswith(
+        "box-9 would be a new machine, allowed what this one is. Claude Code was never allowed to run with")
+
+
+def test_the_machine_that_rents_says_what_the_new_one_is_allowed(renting):
+    renting(accepted=True, broker="desk").answers[("desk", "agent-check")] = {"refusal": "never allowed on desk"}
+    assert spawn_remote.unaccepted_mode("box-9", "claude", [], "yolo", create=True) == "never allowed on desk"
 
 
 def test_an_unknown_machine_nobody_would_rent_is_left_to_the_plan(listed):

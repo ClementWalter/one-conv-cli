@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,7 @@ def steps(monkeypatch):
     monkeypatch.setattr(box, "wake", lambda item: calls.append("wake"))
     monkeypatch.setattr(box, "push_env", lambda item: calls.append("env"))
     monkeypatch.setattr(box_create, "install", lambda item: calls.append("install") or "")
+    monkeypatch.setattr(box_create, "carry_acceptance", lambda item: calls.append("accept"))
     monkeypatch.setattr(box_create, "joined", lambda item: False)
     monkeypatch.setattr(box_create, "join", lambda item: calls.append("join"))
     monkeypatch.setattr(box_create, "restart_bridge", lambda item: calls.append("restart"))
@@ -128,13 +130,13 @@ def test_a_name_coder_or_the_relay_refuses_is_refused_first(name):
 
 def test_a_new_box_goes_through_every_step(steps):
     box_create.set_up(CREATED)
-    assert steps == ["wake", "install", "join", "online after 7", "env"]
+    assert steps == ["wake", "install", "accept", "join", "online after 7", "env"]
 
 
 def test_a_joined_box_keeps_its_token(steps, monkeypatch):
     monkeypatch.setattr(box_create, "joined", lambda item: True)
     box_create.set_up(CREATED)
-    assert steps == ["wake", "install", "restart", "online after 7", "env"]
+    assert steps == ["wake", "install", "accept", "restart", "online after 7", "env"]
 
 
 def test_creating_again_finishes_a_registered_box(steps, monkeypatch):
@@ -392,6 +394,55 @@ def fake_bin(tmp_path):
         (tmp_path / "home").mkdir()
         return {"PATH": str(tmp_path), "HOME": str(tmp_path / "home")}
     return make
+
+
+# --- What the user accepted ---------------------------------------------------------------------
+
+ACCEPTED = "skipDangerousModePermissionPrompt"
+
+
+@pytest.fixture
+def carried(monkeypatch, tmp_path):
+    """Carry this machine's Claude Code settings to a box; returns the scripts the box was sent."""
+    def carry(settings):
+        sent = []
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+        (tmp_path / "settings.json").write_text(json.dumps(settings))
+        monkeypatch.setattr(box, "run_on", lambda item, command, stdin=None, **_: sent.append(stdin) or done())
+        box_create.carry_acceptance(CREATED)
+        return sent
+    return carry
+
+
+def test_a_new_box_takes_over_the_mode_accepted_here(carried):
+    assert carried({ACCEPTED: True}) == [box_setup.accept_script([ACCEPTED])]
+
+
+def test_a_mode_never_accepted_here_is_not_accepted_on_the_box(carried):
+    assert carried({}) == []
+
+
+@pytest.fixture
+def accept_on_box(tmp_path):
+    """Run the box's script over its Claude Code settings; returns the settings it leaves."""
+    def accept(before):
+        path = tmp_path / ".claude" / "settings.json"
+        if before is not None:
+            path.parent.mkdir()
+            path.write_text(json.dumps(before))
+        subprocess.run(["bash", "-s"], input=box_setup.accept_script([ACCEPTED]), text=True, check=True,
+                       env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]})
+        return json.loads(path.read_text())
+    return accept
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (None, {ACCEPTED: True}),
+    ({"model": "opus"}, {"model": "opus", ACCEPTED: True}),
+    ({ACCEPTED: False}, {ACCEPTED: False}),
+], ids=["no-settings", "keeps-the-others", "keeps-a-refusal"])
+def test_the_box_records_the_acceptance(accept_on_box, before, after):
+    assert accept_on_box(before) == after
 
 
 def test_a_failed_download_stops_the_setup(fake_bin):

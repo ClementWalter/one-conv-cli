@@ -127,6 +127,27 @@ grep -q '{BASHRC_MARK}' ~/.bashrc || {{ printf '%s\\n' {shlex.quote(BASHRC_LINE)
 """
 
 
+def accept_script(settings: list[str]) -> str:
+    """As the box user: record in Claude Code's settings the warnings the person accepted where the box is set up.
+
+    An answer the box already holds stays, so taking the acceptance back there lasts.
+    """
+    return f"""set -e
+python3 - {shlex.join(settings)} <<'EOF'
+import json, os, pathlib, sys
+path = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude") / "settings.json"
+known = json.loads(path.read_text()) if path.exists() else {{}}
+added = {{name: True for name in sys.argv[1:] if name not in known}}
+if added:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".one-conv.tmp")
+    partial.write_text(json.dumps(known | added, indent=2) + "\\n")
+    partial.chmod(0o600)
+    partial.replace(path)
+EOF
+"""
+
+
 def user_script(name: str, email: str, codex: str = "") -> str:
     """As the box user, after `packages_script`: every tool an agent needs."""
     return tools_script(name, email) + codex_script(codex)

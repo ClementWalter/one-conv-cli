@@ -85,8 +85,8 @@ def test_a_lead_is_told_several_boxes_can_be_rented_at_once():
     assert "one-conv live box create NAME [NAME...] --yes" in brief(HERE, boxes=True)
 
 
-def test_a_lead_is_told_to_start_claude_on_a_box_in_auto_mode():
-    assert "start it there with `--mode auto`" in brief(HERE, boxes=True)
+def test_a_lead_is_told_to_use_auto_mode_where_yolo_is_refused():
+    assert "Where one-conv refuses yolo, use `--mode auto`" in brief(HERE, boxes=True)
 
 
 def test_a_lead_is_told_never_to_accept_the_yolo_warning_for_the_user():
@@ -174,6 +174,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(spawn_remote, "commit_of", lambda cwd: (COMMIT, result.dirty))
     monkeypatch.setattr(spawn_remote, "plan", lambda node, create: f"{node}: {'rented first' if create else 'on the relay'}")
     monkeypatch.setattr(box_create, "can_create", result.can_create)
+    monkeypatch.setattr(box_create, "logged_in", lambda: True)
     monkeypatch.setattr(swarm, "new_id", lambda: "ab12cd")
     monkeypatch.setattr(swarm_watch, "start", lambda swarm_id, mode: None)
     return result
@@ -246,21 +247,32 @@ def test_a_machine_that_was_off_is_asked_once_it_is_on_and_before_any_member_sta
     assert (len(world.prepared), world.here, world.asked) == (1, [], [])
 
 
-def test_a_machine_that_would_be_rented_has_accepted_nothing(world, tmp_path):
-    del world.on["box-2"]
-    assert "member 3 (claude opus on box-2): box-2 would be a new machine, where Claude Code was never allowed to run with" in run(
-        tmp_path, "--create").output
-
-
-def test_no_machine_is_rented_for_a_member_that_would_wait_for_a_person(world, tmp_path):
+def test_a_claude_in_yolo_mode_starts_on_a_rented_machine_once_accepted_here(world, tmp_path):
     del world.on["box-2"]
     run(tmp_path, "--create")
-    assert world.prepared == []
+    assert len(world.starts("box-2")) == 1
 
 
-def test_a_preview_refuses_a_claude_in_yolo_mode_on_a_machine_it_would_rent(world, tmp_path):
+@pytest.fixture
+def renting_unaccepted(world):
+    """box-2 would be rented, by a machine whose user never accepted Claude Code's yolo mode."""
     del world.on["box-2"]
-    assert "No member was started." in run(tmp_path, "--create", yes=False).output
+    world.settings.unlink()
+    return world
+
+
+RENTED_CLAUDE = ("codex@box-1", "claude:opus@box-2")
+
+
+@pytest.mark.parametrize("yes", [True, False], ids=["start", "preview"])
+def test_a_machine_to_rent_is_refused_what_was_never_accepted_here(renting_unaccepted, tmp_path, yes):
+    assert "member 2 (claude opus on box-2): box-2 would be a new machine, allowed what this one is." in run(
+        tmp_path, "--create", agents=RENTED_CLAUDE, yes=yes).output
+
+
+def test_no_machine_is_rented_for_a_member_that_would_wait_for_a_person(renting_unaccepted, tmp_path):
+    run(tmp_path, "--create", agents=RENTED_CLAUDE)
+    assert renting_unaccepted.prepared == []
 
 
 def test_only_a_claude_in_yolo_mode_has_its_machine_asked(world, tmp_path):

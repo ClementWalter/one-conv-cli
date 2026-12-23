@@ -27,7 +27,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .. import update_check
-from . import attach, box, box_setup, bridge, check, hubclient, invite, nodes, service, snapshot
+from . import attach, box, box_setup, bridge, check, hubclient, invite, nodes, service, snapshot, spawn
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +144,12 @@ def install(item: box.Box) -> str:
         for step in [pool.submit(packages), pool.submit(tools)]:
             step.result()
     return box.checked(item, "installing Codex", "bash -s", timeout=SETUP_TIMEOUT, stdin=box_setup.codex_script(codex_version()))
+
+
+def carry_acceptance(item: box.Box) -> None:
+    """Let Claude Code run on the box in the modes the user accepted on this machine."""
+    if accepted := [setting for flag, setting in spawn.CLAUDE_MODE_WARNINGS.items() if not spawn.unaccepted_mode("claude", [flag])]:
+        box.checked(item, "allowing the accepted modes", "bash -s", stdin=box_setup.accept_script(accepted))
 
 
 def joined(item: box.Box) -> bool:
@@ -271,6 +277,7 @@ def set_up(item: box.Box, replace: bool = False, say: Say = _quiet) -> dict[str,
     box.wake(item)
     say(f"{item.node}: the VM runs; installing tools")
     say(f"{item.node}: {install(item)}")
+    carry_acceptance(item)
     before = last_poll(item.node, client)
     if joined(item):
         restart_bridge(item)

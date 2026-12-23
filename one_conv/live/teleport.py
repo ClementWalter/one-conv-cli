@@ -79,7 +79,7 @@ def post_request(hub: hubclient.HubClient, node: str, sender: str, request: dict
         except hubclient.HubUnavailable as error:
             attempt += 1
             if attempt == POST_ATTEMPTS:
-                raise TeleportError(f"the relay is unreachable: {error}") from None
+                raise NoAnswer(f"the relay is unreachable: {error}") from None
             sleep(1.0)
 
 

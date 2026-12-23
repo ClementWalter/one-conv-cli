@@ -103,13 +103,22 @@ def settings() -> dict:
 
 def save_settings(hub: str, node: str, hub_port: int, token: str, **extra) -> None:
     """Save the connection; machine preferences already saved (accept_teleport, project roots) are kept."""
-    _write_private(bridge_dir() / "serve.json", {**settings(), **extra, "hub": hub, "node": node,
+    saved = settings()
+    if saved.get("hub") and saved["hub"] != hub:
+        # A Coder login is shared only with the relay the owner selected.
+        saved.pop("accept_boxes", None)
+    _write_private(bridge_dir() / "serve.json", {**saved, **extra, "hub": hub, "node": node,
                                                  "hub_port": hub_port, "token": token})
 
 
 def save_accept_teleport(accept: bool) -> None:
     """Whether this machine starts sessions teleported from other nodes; read again for every request."""
-    _write_private(bridge_dir() / "serve.json", {**settings(), provision.ACCEPT_KEY: accept})
+    save_preferences(**{provision.ACCEPT_KEY: accept})
+
+
+def save_preferences(**preferences: bool) -> None:
+    """Apply the bridge's opt-ins together without restarting it."""
+    _write_private(bridge_dir() / "serve.json", {**settings(), **preferences})
 
 
 def status() -> dict:
@@ -399,7 +408,12 @@ class Requests:
 
     def is_running(self, delivery: str) -> bool:
         with self.lock:
-            return delivery in self.running
+            # A redelivery can precede the next pass that records the worker's result.
+            return delivery in self.running or any(row[0] == delivery for row in self.finished)
+
+    def pending(self) -> bool:
+        with self.lock:
+            return bool(self.running or self.finished)
 
     def take(self) -> list[tuple[str, str, dict]]:
         with self.lock:
@@ -552,6 +566,9 @@ class Bridge:
         self.drain_outbox()
         self.ack_finished_held()
         self.ack_finished_requests()
+        # A long inbox poll delays a reply even after the worker finishes.
+        if self.requests.pending():
+            wait = min(wait, 0.25)
         if self.stream is not None:
             items = self.stream.receive(wait)
             for item in items:

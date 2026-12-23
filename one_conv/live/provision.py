@@ -514,8 +514,11 @@ def handle(item: dict, node: str, settings: dict, now=time.time) -> tuple[str, d
         request = json.loads(item.get("text") or "")
     except ValueError:
         request = None
+    from . import remote
+    if isinstance(request, dict) and isinstance(request.get("kind"), str) and request["kind"] in remote.KINDS:
+        return remote.handle(item, request, node, settings, now)
     if not isinstance(request, dict) or request.get("kind") not in ("probe", "spawn"):
-        return "refused", {"error": "this bridge answers only teleport probe and spawn requests"}
+        return "refused", {"error": "unsupported bridge request: check the one-conv version on both nodes"}
     kind = request["kind"]
     if settings.get(ACCEPT_KEY) is not True:
         audit("target", kind=kind, sender=sender, outcome="refused", reason="not accepting teleports")

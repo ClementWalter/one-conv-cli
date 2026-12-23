@@ -8,7 +8,7 @@ import time
 
 import click
 
-from . import bridge, hubclient, invite, provision, service, tunnel
+from . import bridge, hubclient, invite, provision, remote, service, tunnel
 from . import install as installer
 
 HELP = {"help_option_names": ["-h", "--help"]}
@@ -32,6 +32,8 @@ def _status_lines(state: dict) -> list[str]:
     lines.append(f"  starts at login: {'yes' if service.installed() else 'no (one-conv live serve --install --yes)'}")
     accepts = bridge.settings().get(provision.ACCEPT_KEY) is True
     lines.append(f"  accepts teleports: {'yes' if accepts else 'no (one-conv live serve --accept-teleport)'}")
+    boxes = bridge.settings().get(remote.ACCEPT_KEY) is True
+    lines.append(f"  manages boxes for other nodes: {'yes' if boxes else 'no (one-conv live serve --accept-boxes)'}")
     lines.extend(f"  {note}" for note in state.get("notes") or [])
     return lines
 
@@ -69,10 +71,12 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
     @click.option("--accept-teleport/--no-accept-teleport", "accept_teleport", default=None,
                   help="Let agent sessions on other nodes of this relay teleport here (`live teleport`): they are"
                        " checked out and started in tmux on this machine. Saved; a running bridge applies it at once.")
+    @click.option("--accept-boxes/--no-accept-boxes", default=None,
+                  help="Allow this relay's nodes to rent and manage Coder workspaces through this machine's login.")
     @click.option("--yes", is_flag=True, help="Apply --install or --uninstall; without it, only show what would change.")
     @click.option("--json", "as_json", is_flag=True, help="Emit --status as JSON.")
     def serve_command(hub, node, hub_port, token_stdin, show_status, stop_it, install_it, uninstall_it, accept_teleport,
-                      yes, as_json):
+                      accept_boxes, yes, as_json):
         """Connect this machine to a live relay, so its agents and agents elsewhere reach each other.
 
         The bridge publishes the sessions running here, delivers messages the relay holds for
@@ -114,11 +118,14 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
             except RuntimeError as error:
                 raise click.ClickException(str(error)) from None
             return
-        if accept_teleport is not None and (bridge.status()["running"] or not (hub or bridge.settings().get("hub"))):
-            # The running bridge reads the setting for each request, so it needs no restart.
-            bridge.save_accept_teleport(accept_teleport)
-            click.echo(f"teleports to this machine are {'accepted' if accept_teleport else 'refused'}"
-                       + (" (the running bridge applies it to the next request)" if bridge.status()["running"] else ""))
+        preferences = {key: value for key, value in ((provision.ACCEPT_KEY, accept_teleport),
+                                                      (remote.ACCEPT_KEY, accept_boxes)) if value is not None}
+        if preferences and (bridge.status()["running"] or not (hub or bridge.settings().get("hub"))):
+            bridge.save_preferences(**preferences)
+            if accept_teleport is not None:
+                click.echo(f"teleports to this machine are {'accepted' if accept_teleport else 'refused'}")
+            if accept_boxes is not None:
+                click.echo(f"box requests from other nodes are {'accepted' if accept_boxes else 'refused'}")
             return
         saved = bridge.settings()
         hub, node = hub or saved.get("hub"), node or saved.get("node")
@@ -131,8 +138,7 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
             # A remembered token belongs to the remembered hub; never send it to another one.
             raise click.UsageError("A new --hub needs its own token: pass --token-stdin or ONE_CONV_HUB_TOKEN.")
         hub = _check_hub(hub)
-        bridge.save_settings(hub, node, hub_port, token,
-                             **({provision.ACCEPT_KEY: accept_teleport} if accept_teleport is not None else {}))
+        bridge.save_settings(hub, node, hub_port, token, **preferences)
         # force: the CLI configured WARNING at import, which would hide the bridge's transport and delivery lines.
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", force=True)
         click.echo(f"bridge for node {node} via {hub}; stop with Ctrl-C or `one-conv live serve --stop`", err=True)

@@ -90,6 +90,10 @@ def test_brief_queues_builds_machine_wide():
     assert "`one-conv live run -- COMMAND`" in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w")
 
 
+def test_brief_leaves_the_queue_a_choice():
+    assert "Run a light or urgent command directly" in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w")
+
+
 def test_brief_shares_code_as_tested_diffs():
     assert "`one-conv live check -- TEST`" in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w")
 

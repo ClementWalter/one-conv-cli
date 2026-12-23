@@ -55,7 +55,7 @@ def test_discovery_skips_offline_and_self(monkeypatch):
 
 
 def test_discovery_skips_a_broker_whose_login_expired(monkeypatch):
-    def ask(node, kind, timeout):
+    def ask(node, kind, timeout, **kwargs):
         if node == "expired":
             raise remote.Refused("login expired")
         return {"boxes": []}
@@ -65,6 +65,55 @@ def test_discovery_skips_a_broker_whose_login_expired(monkeypatch):
                                                                {"node": "provider", "online": True}])
     monkeypatch.setattr(remote, "call", ask)
     assert remote.broker() == "provider"
+
+
+def test_discovery_allows_time_for_a_busy_broker(monkeypatch):
+    def ask(node, kind, timeout, **kwargs):
+        if timeout < 30:
+            raise remote.Unreachable("login check still running")
+        return {"boxes": []}
+
+    monkeypatch.setattr(remote, "_relay", lambda: hubclient.HubClient("http://127.0.0.1", "", "source"))
+    monkeypatch.setattr(remote.nodes, "listed", lambda client: [{"node": "busy", "online": True}])
+    monkeypatch.setattr(remote, "call", ask)
+    assert remote.broker() == "busy"
+
+
+def test_stale_online_leases_all_expire_in_one_round(hub, monkeypatch):
+    silent = [{"node": f"silent-{index}", "online": True} for index in range(9)]
+    wave = threading.Barrier(len(silent), timeout=5)
+
+    def ask(*args, **kwargs):
+        wave.wait()
+        raise remote.Unreachable("stopped bridge")
+
+    monkeypatch.setattr(remote, "_relay", lambda: hub.mac)
+    monkeypatch.setattr(remote.nodes, "listed", lambda client: silent)
+    monkeypatch.setattr(remote, "call", ask)
+    with pytest.raises(remote.Refused, match="no online broker"):
+        remote.broker()
+
+
+def test_discovery_stops_polling_as_soon_as_a_broker_answers(monkeypatch):
+    waiting = threading.Event()
+    cancelled = threading.Event()
+
+    def ask(node, kind, timeout, _sleep):
+        if node == "slow":
+            waiting.set()
+            try:
+                _sleep(3)
+            except remote.Unreachable:
+                cancelled.set()
+                raise
+        waiting.wait(1)
+        return {"boxes": ["target"]}
+
+    monkeypatch.setattr(remote, "_relay", lambda: hubclient.HubClient("http://127.0.0.1", "", "source"))
+    monkeypatch.setattr(remote.nodes, "listed", lambda client: [{"node": "slow", "online": True},
+                                                               {"node": "ready", "online": True}])
+    monkeypatch.setattr(remote, "call", ask)
+    assert (remote.broker("target"), cancelled.is_set()) == ("ready", True)
 
 
 @pytest.fixture

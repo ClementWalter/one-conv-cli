@@ -2,8 +2,9 @@
 
 import json
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import hubclient, nodes
 from .hub import NODE, RESULT_LIMIT
@@ -46,7 +47,7 @@ def _relay() -> hubclient.HubClient:
     return hub
 
 
-def call(node: str, kind: str, timeout: float = 60, **fields) -> dict:
+def call(node: str, kind: str, timeout: float = 60, *, _sleep=time.sleep, **fields) -> dict:
     """Ask one bridge. The relay authenticates the sending node even outside an agent session."""
     from . import provision, teleport
 
@@ -58,8 +59,8 @@ def call(node: str, kind: str, timeout: float = 60, **fields) -> dict:
         from . import bridge
         return _dispatch(request, f"{node}/unknown", node, bridge.settings())
     try:
-        ident = teleport.post_request(hub, node, "unknown", request)
-        outcome, result = teleport.wait_answer(hub, node, ident, timeout)
+        ident = teleport.post_request(hub, node, "unknown", request, _sleep)
+        outcome, result = teleport.wait_answer(hub, node, ident, timeout, _sleep)
     except (teleport.TeleportError, hubclient.HubRefused) as error:
         try:
             missing = all(row["node"] != node for row in nodes.listed(hub))
@@ -85,17 +86,29 @@ def broker(node: str = "") -> str:
     except (hubclient.HubUnavailable, hubclient.HubRefused) as error:
         raise Unreachable(str(error)) from None
 
+    # A busy broker can take a full request interval. Stop polling the other machines as soon as one answers.
+    found = threading.Event()
+
+    def pause(seconds: float) -> None:
+        if found.wait(seconds):
+            raise Unreachable("another broker answered")
+
     def accepts(candidate: str) -> bool:
+        if found.is_set():
+            return False
         try:
-            answer = call(candidate, "box-probe", timeout=10)
+            answer = call(candidate, "box-probe", timeout=60, _sleep=pause)
         except (Unreachable, Refused):
             return False
         return "boxes" in answer and (not node or node in answer["boxes"])
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for candidate, available in zip(online, pool.map(accepts, online)):
-            if available:
-                return candidate
+    # A stopped bridge can still have an online lease. All such leases must time out in one round.
+    with ThreadPoolExecutor(max_workers=max(1, len(online))) as pool:
+        probes = {pool.submit(accepts, candidate): candidate for candidate in online}
+        for probe in as_completed(probes):
+            if probe.result():
+                found.set()
+                return probes[probe]
     target = f" managing {node}" if node else ""
     raise Refused(f"no online broker{target}: run `one-conv live serve --accept-boxes` on a machine logged into Coder")
 

@@ -160,7 +160,7 @@ def relay() -> hubclient.HubClient:
     return client
 
 
-def join(item: box.Box, replace: bool = False) -> None:
+def join(item: box.Box) -> None:
     """Join the box to this machine's relay as its node, open to teleports."""
     saved = bridge.settings()
     if not (saved.get("hub") and saved.get("token")):
@@ -168,7 +168,7 @@ def join(item: box.Box, replace: bool = False) -> None:
     port = saved.get("hub_port") or invite.DEFAULT_HUB_PORT
     try:
         with invite.reach(saved["hub"], port) as url:
-            made = invite.create(url, saved["token"], item.node, invite.parse_ttl(invite.DEFAULT_TTL), replace)
+            made = invite.create(url, saved["token"], item.node, invite.parse_ttl(invite.DEFAULT_TTL), False)
     except (invite.InviteError, ValueError, RuntimeError) as error:
         raise box.BoxError(f"no invite for {item.node}: {error}") from None
     # Over stdin: a command line shows in the process list of both machines.
@@ -231,6 +231,35 @@ def missing_logins(item: box.Box) -> dict[str, str]:
             if box.run_on(item, f"{take}command -v {harness} >/dev/null && {status} >/dev/null 2>&1", timeout=60).returncode}
 
 
+def free_name(node: str, client: hubclient.HubClient) -> None:
+    """Revoke the token `node` still holds, if any; the relay refuses unless this machine gave it and nobody uses it.
+
+    A workspace registered here proves nothing: another machine can have joined under its name.
+    """
+    try:
+        nodes.revoke(client, node)
+    except hubclient.HubRefused as error:
+        if error.status != 404:
+            raise box.BoxError(f"{node} cannot join again, its name is taken on the relay: {error}") from None
+    except hubclient.HubUnavailable as error:
+        raise box.BoxError(f"the relay does not answer this machine: {error}") from None
+
+
+def with_references(item: box.Box, given: dict[str, str], defaults: box.Defaults, say: Say = _quiet) -> box.Box:
+    """The box with the references `given` for it, and the defaults it lacks; one account holds all of them."""
+    lacking = {name: reference for name, reference in defaults.env.items() if name not in item.env}
+    kept = item.env.keys() - given.keys()
+    if kept and item.op_account != defaults.op_account:
+        if given:
+            raise box.BoxError(f"{item.node} keeps {', '.join(sorted(kept))} from the 1Password account {item.op_account}: "
+                               f"give them again with --env, or use --op-account {item.op_account}")
+        if lacking:
+            say(f"{item.node}: keeps its own references; the defaults are in another 1Password account")
+        return item
+    env = {**lacking, **item.env, **given}
+    return dataclasses.replace(item, env=env, op_account=defaults.op_account) if env else item
+
+
 def set_up(item: box.Box, replace: bool = False, say: Say = _quiet) -> dict[str, str]:
     """Everything between a running VM and a usable box; returns the logins still missing.
 
@@ -250,10 +279,13 @@ def set_up(item: box.Box, replace: bool = False, say: Say = _quiet) -> dict[str,
             if not replace:
                 raise
             say(f"{item.node}: its bridge runs but does not reach the relay; joining again")
-            join(item, replace)
+            free_name(item.node, client)
+            join(item)
             wait_online(item.node, before, client)
     else:
-        join(item, replace)
+        if replace:
+            free_name(item.node, client)
+        join(item)
         wait_online(item.node, before, client)
     say(f"{item.node}: on the relay")
     box.push_env(item)
@@ -273,8 +305,12 @@ def sole_creator(name: str) -> Iterator[None]:
         yield
 
 
-def create(name: str, defaults: box.Defaults | None = None, by: str = "", say: Say = _quiet) -> dict[str, str]:
-    """Rent box `name`, or finish the one whose setup stopped halfway; returns the logins still missing."""
+def create(name: str, defaults: box.Defaults | None = None, by: str = "", say: Say = _quiet,
+           given: dict[str, str] | None = None) -> dict[str, str]:
+    """Rent box `name`, or finish the one whose setup stopped halfway; returns the logins still missing.
+
+    `given` holds the references asked for in this call; `defaults` includes them.
+    """
     check_name(name)
     defaults = defaults or box.load_defaults()
     with sole_creator(name):
@@ -292,23 +328,27 @@ def create(name: str, defaults: box.Defaults | None = None, by: str = "", say: S
             box.check_secrets(box.Box(name, "coder", name, "", env=defaults.env, op_account=defaults.op_account))
             say(f"{name}: renting a VM")
             return set_up(rent(name, defaults, by), say=say)
-        if defaults.env and (defaults.env, defaults.op_account) != (item.env, item.op_account):
-            item = dataclasses.replace(item, env=defaults.env, op_account=defaults.op_account)
+        wanted = with_references(item, given or {}, defaults, say)
+        if wanted != item:
+            # Read first: a wrong reference must not take the place of one that works.
+            box.check_secrets(wanted)
+        missing = set_up(wanted, replace=True, say=say)
+        if wanted != item:
+            # Stored once the box has the values: `ensure_env` compares names only, so it would take old ones for new.
             with box.editing() as boxes:
-                boxes[name] = item
-        # Only a box this machine registered may get a new token for its node.
-        return set_up(item, replace=True, say=say)
+                boxes[name] = wanted
+        return missing
 
 
 def create_all(names: list[str], defaults: box.Defaults | None = None, say: Say = _quiet,
-               broker: str = "") -> dict[str, dict | box.BoxError]:
+               broker: str = "", given: dict[str, str] | None = None) -> dict[str, dict | box.BoxError]:
     """Create several boxes at once, through `broker` when given; each name's missing logins, or what stopped it."""
     for name in names:
         check_name(name)
 
     def one(name: str) -> dict | box.BoxError:
         try:
-            return create_through(broker, name, say) if broker else create(name, defaults, say=say)
+            return create_through(broker, name, say) if broker else create(name, defaults, say=say, given=given)
         except (box.BoxError, hubclient.HubUnavailable, hubclient.HubRefused, OSError, subprocess.TimeoutExpired) as error:
             return error if isinstance(error, box.BoxError) else box.BoxError(f"{name}: {error}")
 
@@ -342,8 +382,8 @@ def finish(nodes: list[str], cwd: str, say: Say = _quiet, harnesses: tuple[str, 
         return dict(zip(nodes, pool.map(one, nodes)))
 
 
-def power_on(item: box.Box, say: Say = _quiet) -> None:
-    """Power the box on if needed, give it its variables, and wait for its bridge."""
+def power_on(item: box.Box, say: Say = _quiet, refresh: bool = False) -> None:
+    """Power the box on if needed, wait for its bridge, and give it the variables it lacks, or all with `refresh`."""
     client = relay()
     before = last_poll(item.node, client)
     if box.settled(item) != box.RUNNING:
@@ -353,7 +393,11 @@ def power_on(item: box.Box, say: Say = _quiet) -> None:
         wait_online(item.node, before, client)
     elif time.time() - before > FRESH_SECONDS:
         wait_online(item.node, before, client)
-    box.ensure_env(item)
+    # The box cannot tell a renewed token from the old one: only whoever starts it on purpose knows.
+    if refresh:
+        box.push_env(item)
+    else:
+        box.ensure_env(item)
 
 
 def remove(item: box.Box, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> None:
@@ -418,6 +462,16 @@ def owned_here(broker: str = "") -> set[str]:
         return {row["node"] for row in _ask(broker, "box-list")["boxes"] if row["mine"]}
     except box.BoxError:
         return set()
+
+
+def renter() -> str:
+    """Who rents a box asked for here: empty for this machine, else a broker's node; BoxError when nobody can."""
+    if logged_in():
+        return ""
+    if found := _remote():
+        return found
+    raise box.BoxError("no Coder login here, and no machine on the relay answers that it rents boxes: run `coder login`, "
+                       "or `one-conv live serve --accept-boxes` on a machine that is logged in")
 
 
 def can_create() -> bool:
@@ -511,9 +565,13 @@ def _job(name: str, by: str) -> None:
     try:
         missing = create(name, by=by, say=say)
         done = {"state": "ready", "missing_logins": missing, "commit": own_version()}
-    except Exception as error:  # noqa: BLE001 - the asking machine is the only one that can show it
+    except (box.BoxError, hubclient.HubUnavailable, hubclient.HubRefused, OSError, subprocess.TimeoutExpired) as error:
         logger.warning("box %s for %s: %s", name, by, error)
         done = {"state": "failed", "error": str(error)[:1500]}
+    except Exception as error:
+        # A job that never ends would leave its asker waiting; the details stay in this machine's log.
+        logger.exception("box %s for %s", name, by)
+        done = {"state": "failed", "error": f"{type(error).__name__}, see the bridge's log on the machine that rents"}
     _jobs[name] = {**_jobs[name], **done}
 
 
@@ -550,7 +608,9 @@ def handle_remote(request: dict, sender: str) -> dict:
     """
     kind, by = request["kind"], sender.partition("/")[0]
     if kind == "box-list":
-        return {"boxes": [{"node": item.node, "state": box.state(item), "env": sorted(item.env), "mine": item.by == by}
+        # Every box commits as the machine that rents it, which its check expects.
+        return {"identity": "{} <{}>".format(*box_setup.git_identity()),
+                "boxes": [{"node": item.node, "state": box.state(item), "env": sorted(item.env), "mine": item.by == by}
                           for item in box.load().values() if item.provider == "coder"]}
     name = str(request.get("name") or "")
     check_name(name)
@@ -566,7 +626,7 @@ def handle_remote(request: dict, sender: str) -> dict:
         return {"state": "failed", "error": f"{name}: its creation was interrupted; ask for it again to finish it"}
     if kind == "box-start" and item is not None and item.provider == "coder":
         # An agent on one box may need a teammate's box awake, whoever rented it.
-        power_on(item)
+        power_on(item, refresh=request.get("refresh") is True)
         return {"node": name}
     if item is None or item.by != by:
         raise box.BoxError(f"no box {name} was created for {by}")

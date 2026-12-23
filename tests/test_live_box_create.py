@@ -1,5 +1,6 @@
 """`live box create`: renting Coder workspaces, resuming a broken setup, and doing both for another node."""
 
+import contextlib
 import dataclasses
 import json
 import shutil
@@ -48,11 +49,12 @@ def steps(monkeypatch):
     calls = []
     monkeypatch.setattr(box_create, "relay", lambda: None)
     monkeypatch.setattr(box_create, "last_poll", lambda node, client: 7.0)
+    monkeypatch.setattr(box_create, "free_name", lambda node, client: calls.append("free"))
     monkeypatch.setattr(box, "wake", lambda item: calls.append("wake"))
     monkeypatch.setattr(box, "push_env", lambda item: calls.append("env"))
     monkeypatch.setattr(box_create, "install", lambda item: calls.append("install") or "")
     monkeypatch.setattr(box_create, "joined", lambda item: False)
-    monkeypatch.setattr(box_create, "join", lambda item, replace: calls.append("join"))
+    monkeypatch.setattr(box_create, "join", lambda item: calls.append("join"))
     monkeypatch.setattr(box_create, "restart_bridge", lambda item: calls.append("restart"))
     monkeypatch.setattr(box_create, "wait_online", lambda node, after, client: calls.append(f"online after {after:g}"))
     monkeypatch.setattr(box_create, "missing_logins", lambda item: {})
@@ -154,12 +156,10 @@ def test_a_box_deleted_outside_one_conv_is_rented_again(steps, monkeypatch):
 @pytest.mark.parametrize("known, expected", [({}, False), ({"review-1": CREATED}, True)])
 def test_only_a_registered_box_may_get_its_nodes_token_replaced(steps, monkeypatch, known, expected):
     box.save(known)
-    replaced = []
     monkeypatch.setattr(box, "state", lambda item, run=None: "running")
     monkeypatch.setattr(box_create, "rent", lambda name, defaults, by: CREATED)
-    monkeypatch.setattr(box_create, "join", lambda item, replace: replaced.append(replace))
     box_create.create("review-1")
-    assert replaced == [expected]
+    assert ("free" in steps) is expected
 
 
 @pytest.fixture
@@ -172,14 +172,23 @@ def silent(steps, monkeypatch):
             raise box_create.NotPolling("silent")
     monkeypatch.setattr(box_create, "joined", lambda item: True)
     monkeypatch.setattr(box_create, "restart_bridge", lambda item: None)
-    monkeypatch.setattr(box_create, "join", lambda item, replace: joins.append(replace))
+    monkeypatch.setattr(box_create, "join", lambda item: joins.append(item.node))
     monkeypatch.setattr(box_create, "wait_online", wait)
     return joins
 
 
 def test_a_box_whose_token_was_revoked_joins_again(silent):
     box_create.set_up(CREATED, replace=True)
-    assert silent == [True]
+    assert silent == ["review-1"]
+
+
+def test_a_silent_box_never_joins_over_another_machines_node(silent, monkeypatch):
+    def foreign(node, client):
+        raise box.BoxError("an invite of studio")
+    monkeypatch.setattr(box_create, "free_name", foreign)
+    with pytest.raises(box.BoxError, match="studio"):
+        box_create.set_up(CREATED, replace=True)
+    assert silent == []
 
 
 def test_without_replace_a_silent_box_keeps_its_token(silent):
@@ -218,12 +227,100 @@ def test_a_bad_reference_is_known_before_a_vm_is_rented(steps, monkeypatch):
     assert rented == []
 
 
-@pytest.mark.parametrize("given, stored", [({"B": "op://Work/b/token"}, {"B": "op://Work/b/token"}), ({}, {"A": REFERENCE})])
-def test_references_given_for_a_registered_box_are_stored_on_it(steps, monkeypatch, given, stored):
+@pytest.mark.parametrize("fails, stored", [(True, REFERENCE), (False, "op://Work/new/token")])
+def test_a_new_reference_is_stored_only_once_the_box_has_it(monkeypatch, fails, stored):
+    def set_up(item, replace=False, say=None):
+        if fails:
+            raise box.BoxError("no network")
+        return {}
     box.save({"review-1": dataclasses.replace(CREATED, env={"A": REFERENCE}, op_account="work")})
     monkeypatch.setattr(box, "state", lambda item, run=None: "running")
-    box_create.create("review-1", box.Defaults(given, "work"))
-    assert box.load()["review-1"].env == stored
+    monkeypatch.setattr(box, "check_secrets", lambda item, run=None: None)
+    monkeypatch.setattr(box_create, "set_up", set_up)
+    new = {"A": "op://Work/new/token"}
+    with contextlib.suppress(box.BoxError):
+        box_create.create("review-1", box.Defaults(new, "work"), given=new)
+    assert box.load()["review-1"].env["A"] == stored
+
+
+OWN, OTHER = {"A": REFERENCE}, {"B": "op://Work/b/token"}
+
+
+@pytest.mark.parametrize("given, defaults, stored", [
+    (OTHER, OTHER, OWN | OTHER), ({}, {}, OWN), ({}, OTHER, OWN | OTHER), ({}, {"A": "op://Work/new/token"}, OWN),
+    ({"A": "op://Work/new/token"}, {"A": "op://Work/new/token"}, {"A": "op://Work/new/token"}),
+])
+def test_a_registered_box_gets_what_is_given_and_what_it_lacks(given, defaults, stored):
+    item = dataclasses.replace(CREATED, env=OWN, op_account="work")
+    assert box_create.with_references(item, given, box.Defaults(defaults, "work")).env == stored
+
+
+def test_a_kept_reference_never_changes_account():
+    item = dataclasses.replace(CREATED, env=OWN, op_account="work")
+    with pytest.raises(box.BoxError, match="keeps A from the 1Password account work"):
+        box_create.with_references(item, OTHER, box.Defaults(OTHER, "home"))
+
+
+def test_a_reference_that_cannot_be_read_does_not_replace_a_good_one(steps, monkeypatch):
+    def locked(item, run=None):
+        raise box.BoxError("locked")
+    box.save({"review-1": dataclasses.replace(CREATED, env=OWN, op_account="work")})
+    monkeypatch.setattr(box, "state", lambda item, run=None: "running")
+    monkeypatch.setattr(box, "check_secrets", locked)
+    with pytest.raises(box.BoxError, match="locked"):
+        box_create.create("review-1", box.Defaults(OTHER, "work"), given=OTHER)
+    assert box.load()["review-1"].env == OWN
+
+
+def refusing(status):
+    def revoke(client, node):
+        raise hubclient.HubRefused(status, "no")
+    return revoke
+
+
+def test_a_name_without_a_token_is_free(monkeypatch):
+    monkeypatch.setattr(box_create.nodes, "revoke", refusing(404))
+    assert box_create.free_name("review-1", None) is None
+
+
+@pytest.mark.parametrize("status", [403, 409])
+def test_a_token_the_relay_protects_is_kept(monkeypatch, status):
+    monkeypatch.setattr(box_create.nodes, "revoke", refusing(status))
+    with pytest.raises(box.BoxError, match="taken on the relay"):
+        box_create.free_name("review-1", None)
+
+
+@pytest.mark.parametrize("command", [("defaults",), ("create", "review-1")])
+def test_defaults_are_never_read_from_another_account(monkeypatch, command):
+    monkeypatch.setattr(box_create, "logged_in", lambda: True)
+    box.save_defaults(box.Defaults({"A": REFERENCE}, "work"))
+    assert "in the 1Password account work" in live(*command, "--op-account", "home").output
+
+
+def test_an_unexpected_failure_ends_the_job(monkeypatch):
+    def create(name, by, say):
+        raise KeyError("s3cret")
+    monkeypatch.setattr(box_create, "create", create)
+    monkeypatch.setitem(box_create._jobs, "review-1", {"state": "creating", "step": "", "by": "studio"})
+    box_create._job("review-1", "studio")
+    assert box_create._jobs["review-1"]["error"].startswith("KeyError, see")
+
+
+@pytest.mark.parametrize("options", [(), ("--yes",)])
+def test_create_is_refused_when_nobody_can_rent(monkeypatch, options):
+    monkeypatch.setattr(box_create, "logged_in", lambda: False)
+    monkeypatch.setattr(box_create, "_remote", lambda: "")
+    assert "no Coder login here" in live("create", "review-1", *options).output
+
+
+def test_a_bare_value_given_as_a_variable_is_not_repeated():
+    assert "s3cret" not in live("defaults", "--env", "s3cret", "--yes").output
+
+
+def test_an_ssh_error_is_not_repeated(secret_box):
+    with pytest.raises(box.BoxError) as error:
+        box.missing_env(secret_box, run=lambda argv, **kw: done(code=box.SSH_FAILED, stderr="canary"))
+    assert "canary" not in str(error.value)
 
 
 def test_a_second_creation_of_one_name_is_refused(steps):
@@ -232,7 +329,7 @@ def test_a_second_creation_of_one_name_is_refused(steps):
 
 
 def test_one_failed_box_does_not_stop_the_others(monkeypatch):
-    def create(name, defaults, say):
+    def create(name, defaults, say, given):
         if name == "bad":
             raise box.BoxError("no capacity")
         return {}
@@ -372,6 +469,27 @@ def test_no_login_anywhere_says_how_to_get_one(relay):
         box_create.ready("review-1", create_it=True)
 
 
+@pytest.mark.parametrize("fields, expected", [({"refresh": True}, "push"), ({}, "ensure")])
+def test_only_a_start_on_purpose_renews_the_variables(relay, monkeypatch, fields, expected):
+    given = []
+    box.save({"review-1": CREATED})
+    monkeypatch.setattr(box_create, "last_poll", lambda node, client: 1.0)
+    monkeypatch.setattr(box_create, "wait_online", lambda *args: None)
+    monkeypatch.setattr(box, "state", lambda item, run=None: box.RUNNING)
+    monkeypatch.setattr(box, "push_env", lambda item: given.append("push"))
+    monkeypatch.setattr(box, "ensure_env", lambda item: given.append("ensure"))
+    box_create.handle_remote({"kind": "box-start", "name": "review-1"} | fields, "studio/user")
+    assert given == [expected]
+
+
+def test_box_start_asks_the_broker_to_renew(monkeypatch):
+    asked = {}
+    monkeypatch.setattr(box_create, "_remote", lambda node="": "mac")
+    monkeypatch.setattr(box_create, "_ask", lambda broker, kind, **fields: asked.update(fields) or {})
+    live("start", "review-1", "--yes")
+    assert asked.get("refresh") is True
+
+
 def test_a_box_starts_its_bridge_before_anyone_logs_in(relay, monkeypatch):
     calls = []
     monkeypatch.setattr(box_create, "last_poll", lambda node, client: 1.0)
@@ -451,7 +569,7 @@ def test_the_invite_is_on_no_command_line(monkeypatch):
 def broker(monkeypatch):
     box.save({"review-1": CREATED})
     box_create._jobs.clear()
-    monkeypatch.setattr(box_create, "power_on", lambda item: None)
+    monkeypatch.setattr(box_create, "power_on", lambda item, refresh=False: None)
     monkeypatch.setattr(box, "stop", lambda item: True)
 
 
@@ -476,6 +594,12 @@ def test_a_list_names_variables_and_never_their_references(broker, monkeypatch):
     monkeypatch.setattr(box, "state", lambda item, run=None: "running")
     assert box_create.handle_remote({"kind": "box-list"}, "studio/user")["boxes"] == [
         {"node": "review-1", "state": "running", "env": ["CODEX_ACCESS_TOKEN"], "mine": False}]
+
+
+def test_a_broker_says_whom_its_boxes_commit_as(monkeypatch):
+    box.save({})
+    monkeypatch.setattr(box_setup, "git_identity", lambda: ("Ada", "ada@example.test"))
+    assert box_create.handle_remote({"kind": "box-list"}, "laptop/user")["identity"] == "Ada <ada@example.test>"
 
 
 def test_a_box_created_for_a_node_is_recorded_as_its_own(broker, monkeypatch):
@@ -516,13 +640,13 @@ def test_create_without_yes_rents_nothing(monkeypatch):
 
 def test_create_exits_non_zero_when_a_box_failed(monkeypatch):
     monkeypatch.setattr(box_create, "logged_in", lambda: True)
-    monkeypatch.setattr(box_create, "create_all", lambda nodes, defaults, say, broker: {"review-1": box.BoxError("no capacity")})
+    monkeypatch.setattr(box_create, "create_all", lambda nodes, defaults, say, broker, given: {"review-1": box.BoxError("no capacity")})
     assert live("create", "review-1", "--yes").exit_code == 1
 
 
 def test_a_taken_name_comes_with_no_advice_to_delete_it(monkeypatch):
     monkeypatch.setattr(box_create, "logged_in", lambda: True)
-    monkeypatch.setattr(box_create, "create_all", lambda nodes, defaults, say, broker: {"desk": box.BoxError("exists already")})
+    monkeypatch.setattr(box_create, "create_all", lambda nodes, defaults, say, broker, given: {"desk": box.BoxError("exists already")})
     assert "--delete-vm" not in live("create", "desk", "--yes").output
 
 
@@ -590,8 +714,28 @@ def test_a_silent_1password_says_to_unlock_it(secret_box):
         box.push_env(secret_box, run=run)
 
 
+def test_codex_is_told_to_keep_quiet_before_the_variables_arrive(secret_box):
+    calls = []
+    box.push_env(secret_box, run=lambda argv, **kw: calls.append(argv[-1]) or done("s3cret"))
+    assert ["CODEX_ACCESS_TOKEN" in calls[1], "source-file" in calls[2]] == [True, True]
+
+
+def test_no_variable_is_sent_when_codex_would_write_it_down(secret_box):
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv[-1])
+        return done("s3cret") if argv[0] == "op" else done(code=1, stderr="not valid TOML")
+    with pytest.raises(box.BoxError, match="were not sent"):
+        box.push_env(secret_box, run=run)
+    assert not any("source-file" in line for line in calls)
+
+
 def test_a_refused_variable_is_not_shown(secret_box):
-    run = lambda argv, **kw: done("s3cret") if argv[0] == "op" else done(code=1, stderr="bad line s3cret")
+    def run(argv, **kw):
+        if "tmux" in argv[-1]:
+            return done(code=1, stderr="bad line s3cret")
+        return done("s3cret")
     with pytest.raises(box.BoxError) as error:
         box.push_env(secret_box, run=run)
     assert "s3cret" not in str(error.value)
@@ -692,7 +836,7 @@ def created(monkeypatch):
     """`box create` with the renting done; `codes` are what each box's check exits with."""
     codes = {}
     monkeypatch.setattr(box_create, "logged_in", lambda: True)
-    monkeypatch.setattr(box_create, "create_all", lambda nodes, defaults, say, broker: {node: {} for node in nodes})
+    monkeypatch.setattr(box_create, "create_all", lambda nodes, defaults, say, broker, given: {node: {} for node in nodes})
     monkeypatch.setattr(box_create, "finish", lambda nodes, cwd, say: {node: (codes[node], "report") for node in nodes})
     return codes
 

@@ -95,9 +95,64 @@ def tools(env: dict) -> dict[str, str]:
         return dict(zip(TOOLS, pool.map(version, TOOLS)))
 
 
-def logins(env: dict) -> dict[str, bool]:
-    """Harness -> whether its own status command says it is logged in, in the agents' environment."""
-    return {harness: run(["sh", "-c", check], env)[0] == 0 for harness, (check, _, _) in box_create.LOGINS.items()}
+def login_status(env: dict) -> dict[str, str]:
+    """Only explicit authentication failures prove rejection. A timeout says nothing about a token."""
+    results = {}
+    for harness, (check, _, _) in box_create.LOGINS.items():
+        code, output = run(["sh", "-c", check], env)
+        if code == 0:
+            results[harness] = "accepted"
+        elif re.search(r"\bstatus[: ]+(401|403)\b", output, re.I):
+            results[harness] = "refused"
+        elif harness == "codex" and "failed to decode" in output.lower() and "jwt format" in output.lower():
+            results[harness] = "malformed"
+        else:
+            results[harness] = "unknown"
+    return results
+
+
+def refused_turn(name: str) -> bool:
+    """A local Claude login can pass its status command and fail the first API call."""
+    footer = spawn.screen(name, lines=12).splitlines()
+    return any(re.match(r"^\W*(?:Please run /login\W+)?API Error: (?:401|403)\b", line) for line in footer)
+
+
+def credential_files(names: list[str]) -> dict:
+    """Compare on the box. Neither the file contents nor the values go into a reply."""
+    env = agent_env()
+    if not names or any(not env.get(name) for name in names):
+        raise CheckError("cannot check files without all the configured variables in the agents' environment")
+    values = {os.fsencode(env[name]) for name in names}
+    overlap = max(map(len, values)) - 1
+    home, files = Path.home(), []
+
+    def contains_value(path: Path) -> bool:
+        with path.open("rb") as stream:
+            tail = b""
+            while chunk := stream.read(1024 * 1024):
+                data = tail + chunk
+                if any(value in data for value in values):
+                    return True
+                tail = data[-overlap:] if overlap else b""
+        return False
+
+    def scan(folder: Path) -> None:
+        for path in folder.iterdir():
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                scan(path)
+            elif path.is_file() and contains_value(path):
+                name = str(path.relative_to(home))
+                files.append("[redacted]" if any(value in os.fsencode(name) for value in values) else name)
+
+    try:
+        for directory in (home / ".codex", home / ".claude"):
+            if directory.exists():
+                scan(directory)
+    except OSError:
+        raise CheckError("could not read all the agent files") from None
+    return {"count": len(files), "files": sorted(files)[:20]}
 
 
 def git_identity() -> str:
@@ -219,12 +274,15 @@ def activity() -> dict:
 def facts(request: dict, node: str) -> dict:
     env = agent_env()
     with ThreadPoolExecutor(2) as pool:
-        found, logged_in = pool.submit(tools, env), pool.submit(logins, env)
+        found, logged_in = pool.submit(tools, env), pool.submit(login_status, env)
         try:
             identity, error = git_identity(), ""
         except CheckError as failure:
             identity, error = "", str(failure)
-        return {"bridge": bridge_facts(node), "tools": found.result(), "logins": logged_in.result(),
+        statuses = logged_in.result()
+        return {"bridge": bridge_facts(node), "tools": found.result(),
+                "logins": {key: status == "accepted" for key, status in statuses.items()},
+                "login_status": statuses,
                 "git": identity, "git_error": error, "proofs": proofs(), "folder": str(check_folder()),
                 **activity(),
                 **({"repository": repository(request["dir"])} if request.get("dir") else {})}
@@ -279,6 +337,8 @@ def start_agent(harness: str) -> dict:
     command = spawn.launch(harness, AGENT_BRIEF, str(folder), AGENT_ARGS[harness], "ask")
     try:
         row, session = spawn.start_agent(harness, command, str(folder), name, 120, exact_name=True)
+    except spawn.NoLogin:
+        raise CheckError("agent login failed") from None
     except spawn.NotRegistered as error:
         spawn.stop(error.row)
         raise CheckError(f"{harness} did not register; check the login") from None
@@ -444,12 +504,17 @@ def on_box(request: dict, node: str, settings: dict) -> dict:
     step, text = request.get("step"), lambda key: str(request.get(key) or "")
     if step == "facts":
         return facts(request, node)
+    if step == "credential-files":
+        return credential_files(request["names"])
     if step == "activity":
         return activity()
     if step == "probe-agent":
         return start_agent(text("harness"))
     if step == "probe-start":
         return start_stub()
+    if step == "probe-refused":
+        row = own_agent(text("address"))
+        return {"refused": bool(row["started"]) and refused_turn(row["tmux"])}
     if step == "probe-stop":
         return stop_probe(text("address"), text("tmux"))
     if step == "probe-ask":

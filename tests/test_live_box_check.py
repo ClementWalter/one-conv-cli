@@ -63,6 +63,8 @@ class World:
         self.calls: list[tuple[str, str, dict]] = []
         self.answers: list[str] = []
         self.silent: set[str] = set()
+        self.refusal = False
+        self.files = []
         self.arrivals = 1
         self.sender = ""
         self.activities = []
@@ -89,7 +91,8 @@ class World:
         if step == self.fail_step:
             raise Refused(f"{step} was refused")
         if step == "box-list":
-            return {"boxes": [{"node": key, "env": ["CLAUDE_CODE_OAUTH_TOKEN"]} for key in ("cloud", "other")]}
+            return {"identity": IDENTITY,
+                    "boxes": [{"node": key, "env": ["CLAUDE_CODE_OAUTH_TOKEN"]} for key in ("cloud", "other")]}
         if step == "activity":
             if self.activities:
                 return self.activities.pop(0)
@@ -100,6 +103,10 @@ class World:
             return {"address": f"claude:stub-{node}", "tmux": f"check-stub-{node}"}
         if step == "probe-agent":
             return {"address": f"{fields['harness']}:agent", "tmux": f"agent-{fields['harness']}"}
+        if step == "credential-files":
+            return {"count": len(self.files), "files": self.files}
+        if step == "probe-refused":
+            return {"refused": self.refusal}
         if step == "probe-ask":
             self.asked = fields["to"]
             return {"status": "stored"}
@@ -414,6 +421,23 @@ def test_a_repaired_box_is_checked_again(repairable, tmp_path, monkeypatch):
     assert check(repairable, tmp_path, repairing=True)["verdict"] == "ready"
 
 
+def test_a_brokered_box_uses_the_renting_machines_git_identity(repairable, tmp_path, monkeypatch):
+    monkeypatch.setattr(box_check.box_setup, "git_identity", lambda: ("Another", "caller"))
+    repairable.facts["git"] = IDENTITY
+    report = check(repairable, tmp_path)
+    assert next(row for row in report["rows"] if row["name"] == "git identity")["state"] == OK
+
+
+def test_a_broker_without_identity_needs_an_update(repairable, tmp_path, monkeypatch):
+    monkeypatch.setattr(repairable, "call", lambda *_: {"boxes": [{"node": "cloud", "env": []}]})
+    with pytest.raises(box_check.CheckError, match="update one-conv on broker"):
+        check(repairable, tmp_path)
+
+
+def test_an_absent_git_identity_never_matches():
+    assert box_check.git_row({"git": " <>"}, " <>").state == FAILED
+
+
 def test_nothing_is_repaired_unless_asked(repairable, tmp_path):
     check(repairable, tmp_path)
     assert "box-repair" not in repairable.steps()
@@ -426,7 +450,100 @@ def test_a_login_is_tried_in_the_agents_environment(tmp_path):
     program.write_text('#!/usr/bin/env python3\nimport os, sys\nsys.exit(os.getenv("TOKEN") != "set")\n')
     program.chmod(0o755)
     env = {"PATH": f"{tmp_path}{os.pathsep}/usr/bin{os.pathsep}/bin", "TOKEN": "set"}
-    assert box_probe.logins(env)["claude"] is True
+    assert box_probe.login_status(env)["claude"] == "accepted"
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    ("personal access token metadata request failed with status 403 Forbidden", "refused"),
+    ("status: 401 Unauthorized", "refused"),
+    ("failed to decode PAT JWT: invalid JWT format", "malformed"),
+    ("connection timed out", "unknown"),
+])
+def test_login_status_distinguishes_a_refusal_from_a_network_error(monkeypatch, status, expected):
+    monkeypatch.setattr(box_probe, "run", lambda *_: (1, status))
+    assert box_probe.login_status({})["codex"] == expected
+
+
+@pytest.mark.parametrize(("line", "refused"), [
+    ("∷ Please run /login · API Error: 401 OAuth access token is invalid.", True),
+    ("API Error: 403 Forbidden", True),
+    ("API Error: 503 Service Unavailable", False),
+    ("A brief quoting API Error: 401", False),
+])
+def test_refused_turn_uses_the_harness_error_only(monkeypatch, line, refused):
+    monkeypatch.setattr(spawn, "screen", lambda *_, **kw: line)
+    assert box_probe.refused_turn("probe") is refused
+
+
+@pytest.fixture
+def refused_claude(world):
+    world.silent.add("claude:agent")
+    world.refusal = True
+    return rows(world, references={"CLAUDE_CODE_OAUTH_TOKEN": "op://test/box/login"})["claude login"]
+
+
+def test_a_refused_turn_overrides_successful_login_status(refused_claude):
+    assert refused_claude.state == FAILED
+
+
+@pytest.mark.parametrize("part", ["CLAUDE_CODE_OAUTH_TOKEN", "op://test/box/login", "claude setup-token",
+                                  "one-conv live box start cloud --yes"])
+def test_a_refused_claude_token_names_the_renewal_steps(refused_claude, part):
+    assert part in refused_claude.fix
+
+
+def test_a_refused_codex_status_names_the_reference(world):
+    world.facts.update(logins={"codex": False}, login_status={"codex": "refused"})
+    assert "op://test/box/access" in rows(world, references={"CODEX_ACCESS_TOKEN": "op://test/box/access"})["codex login"].fix
+
+
+def test_an_unanswered_turn_does_not_prove_a_token_was_refused(world):
+    world.silent.add("claude:agent")
+    assert "refused" not in rows(world)["claude login"].detail
+
+
+def test_a_malformed_token_is_diagnosed_locally(world):
+    world.facts.update(logins={"codex": False}, login_status={"codex": "malformed"})
+    assert "malformed" in rows(world)["codex login"].detail
+
+
+def test_a_broker_keeps_the_reference_local(world):
+    world.facts.update(logins={"codex": False}, login_status={"codex": "refused"})
+    assert "On the broker, run" in rows(world, references={"CODEX_ACCESS_TOKEN": ""})["codex login"].fix
+
+
+@pytest.mark.parametrize("folder", [".codex", ".claude"])
+def test_a_credential_across_a_read_boundary_reports_only_the_filename(tmp_path, monkeypatch, folder):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(box_probe, "agent_env", lambda: {"FIELD": "canary"})
+    path = tmp_path / folder / "nested" / "snapshot"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\x00" * (1024 * 1024 - 2) + b"canary")
+    assert box_probe.credential_files(["FIELD"]) == {"count": 1, "files": [f"{folder}/nested/snapshot"]}
+
+
+def test_a_credential_in_the_filename_is_not_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(box_probe, "agent_env", lambda: {"FIELD": "canary"})
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "canary").write_bytes(b"canary")
+    assert box_probe.credential_files(["FIELD"])["files"] == ["[redacted]"]
+
+
+def test_a_missing_credential_cannot_prove_the_files_are_clean(monkeypatch):
+    monkeypatch.setattr(box_probe, "agent_env", lambda: {})
+    with pytest.raises(box_probe.CheckError, match="configured variables"):
+        box_probe.credential_files(["FIELD"])
+
+
+def test_a_file_holding_a_credential_prevents_readiness(world):
+    world.files = [".codex/snapshot"]
+    assert box_check.verdict(list(rows(world, references={"FIELD": ""}).values())) == FAILED
+
+
+def test_files_are_checked_after_the_probe_agents_stop(world):
+    rows(world, references={"FIELD": ""})
+    assert world.steps().index("credential-files") > world.steps().index("probe-stop")
 
 
 def test_the_agents_environment_holds_the_tmux_servers_variables(monkeypatch):

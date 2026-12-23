@@ -104,14 +104,44 @@ def tools_row(facts: dict) -> Row:
     return Row("tools", FAILED if wrong else OK, "; ".join(wrong) or versions, "--repair" if wrong else "")
 
 
-def login_row(facts: dict, harness: str) -> Row:
-    if facts["logins"].get(harness):
-        return Row(f"{harness} login", OK, "accepted by its status command")
-    return Row(f"{harness} login", FAILED, "not logged in where agents run",
-               f"on the box: {box_create.LOGINS[harness][1]}")
+def login_failure(node: str, harness: str, references: dict[str, str], detail: str) -> Row:
+    """Name the configured fields locally. A broker keeps its references on the renting machine."""
+    _, login, keys = box_create.LOGINS[harness]
+    renew = {
+        "CLAUDE_CODE_OAUTH_TOKEN": "run `claude setup-token` in your own terminal",
+        "ANTHROPIC_API_KEY": "create a new API key in the Claude Console",
+        "CODEX_ACCESS_TOKEN": "create a Codex access token in ChatGPT Admin > Access tokens",
+    }
+    fixes = []
+    for key in keys:
+        if key in references:
+            field = references[key] or "its 1Password field on the broker"
+            fixes.append(f"{key}: {renew[key]}, then update {field}")
+    if not fixes:
+        return Row(f"{harness} login", FAILED, detail, f"on the box: {login}")
+    where = "On the broker, run" if any(references.get(key) == "" for key in keys) else "Run"
+    fixes.append(f"{where} `one-conv live box start {node} --yes` and restart any agents using the old token")
+    return Row(f"{harness} login", FAILED, detail, ". ".join(fixes))
+
+
+def login_row(facts: dict, harness: str, node: str, references: dict[str, str], agent: Row | None) -> Row:
+    # A local status command cannot prove that the service accepts a real turn.
+    if not facts["logins"].get(harness):
+        detail = {"refused": "the service refused the login", "malformed": "the access token is malformed"}.get(
+            facts.get("login_status", {}).get(harness), "not logged in where agents run or status unavailable")
+    elif agent and agent.state == OK:
+        return Row(f"{harness} login", OK, "status passed and the agent answered")
+    elif agent and agent.detail in ("the service refused the first turn", "agent login failed"):
+        detail = agent.detail
+    else:
+        return Row(f"{harness} login", FAILED, "status passed but a real turn could not be verified",
+                   f"check the {harness} agent result")
+    return login_failure(node, harness, references, detail)
 
 
 def git_row(facts: dict, expected: str) -> Row:
+    if not expected.strip(" <>"):
+        return Row("git identity", FAILED, "missing git identity on the renting machine", "set user.name and user.email there")
     if facts["git"] == expected:
         return Row("git identity", OK, expected)
     return Row("git identity", FAILED, facts.get("git_error") or f"commits as {facts['git']}, not {expected}", "--repair")
@@ -198,11 +228,13 @@ class Checker:
                  harnesses: tuple[str, ...] = tuple(box_create.LOGINS), cwd: str = "", commit: str = "",
                  identity: str = "", digest: str = "", fresh_reboot: bool = False,
                  read: Callable[[str], str] = lambda address: "", say: Callable[[str], None] = lambda line: None,
-                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+                 references: dict[str, str] | None = None):
         self.node, self.link, self.caller, self.item, self.peer = node, link, caller, item, peer
         self.harnesses, self.cwd, self.commit, self.identity = harnesses, cwd, commit, identity
         self.digest, self.fresh_reboot, self.read, self.say = digest, fresh_reboot, read, say
         self.sleep, self.clock = sleep, clock
+        self.references = references if references is not None else (item.env if item else {})
 
     def step(self, step: str, timeout: float = 60, node: str = "", **fields) -> dict:
         return self.link.call(node or self.node, "box-check", timeout=timeout, step=step, **fields)
@@ -257,7 +289,16 @@ class Checker:
     def to_box(self, address: str, wait: float = ANSWER_SECONDS, name: str = "message caller -> box") -> Row:
         word, route = new_word(), f"{self.node}/{address}"
         self.caller.ask(route, word)
-        senders = self.caller.heard(stub.answer(word), wait)
+        if name.endswith(" agent"):
+            # A refused turn never answers. Do not spend the full agent timeout waiting for it.
+            for delay in (10, wait - 10):
+                senders = self.caller.heard(stub.answer(word), delay)
+                if senders:
+                    break
+                if self.step("probe-refused", address=address).get("refused"):
+                    return Row(name, FAILED, "the service refused the first turn")
+        else:
+            senders = self.caller.heard(stub.answer(word), wait)
         if route in senders:
             return Row(name, OK, f"{route} answered")
         return Row(name, FAILED, f"answered by {senders[0]}, not {route}" if senders
@@ -329,8 +370,15 @@ class Checker:
         with self.probe(harness=harness) as address:
             row = self.to_box(address, AGENT_SECONDS, name)
             if row.state != OK:
-                return Row(name, FAILED, f"it registered but {row.detail}", f"on the box: {box_create.LOGINS[harness][1]}")
+                return row
             return self.from_box(address, self.caller.route, name)
+
+    def credential_files(self) -> Row:
+        found = self.step("credential-files", names=sorted(self.references), timeout=120)
+        if found["count"]:
+            return Row("credentials on disk", FAILED, f"{found['count']} files: {', '.join(found['files'])}",
+                       "remove the exposed files, rotate their credentials and update the box setup")
+        return Row("credentials on disk", OK, "0 files in ~/.codex and ~/.claude contain a configured value")
 
     def kill(self, address: str, facts: dict) -> Row:
         if proof := proven(facts, KILL_ROW):
@@ -428,7 +476,7 @@ class Checker:
             ("tools", lambda: tools_row(facts)),
             ("git identity", lambda: git_row(facts, self.identity)),
             ("repository", lambda: repository_row(facts, self.commit)),
-            *((f"{harness} login", lambda harness=harness: login_row(facts, harness)) for harness in self.harnesses)]]
+        ]]
         for harness, (_, login, _) in box_create.LOGINS.items():
             if harness not in self.harnesses:
                 rows.append(Row(f"{harness} login", NOT_SETUP, "outside this check", f"on the box: {login}"))
@@ -448,6 +496,13 @@ class Checker:
                 rows.append(self.attempt(KILL_ROW, lambda: self.kill(address, facts)))
         except (self.link.Unreachable, self.link.Refused, CheckError) as error:
             rows.append(Row("test session", FAILED, str(error), "--repair"))
+        if self.references:
+            rows.append(self.attempt("credentials on disk", self.credential_files))
+        for harness in self.harnesses:
+            agent = next((row for row in rows if row.name == f"{harness} agent"), None)
+            login = login_row(facts, harness, self.node, self.references, agent)
+            self.say(f"{login.state:<12} {login.name}: {login.detail}")
+            rows.append(login)
         return rows
 
 
@@ -500,27 +555,35 @@ def check(node: str, cwd: str, *, peer: str = "", harnesses: tuple[str, ...] = (
         raise CheckError("the caller cannot be the box or its peer")
     local = box.load()
     configured = {key: set(item.env) for key, item in local.items() if item.provider == "coder"}
+    if node in configured:
+        name, email = box_setup.git_identity()
+        identity = f"{name} <{email}>"
     for target in (node, peer):
         if not target or target in configured:
             continue
         if target in local:
             raise CheckError(f"{target} is not a Coder box")
         try:
-            listed = link.call(link.broker(target), "box-list")["boxes"]
+            broker = link.broker(target)
+            listing = link.call(broker, "box-list")
         except (link.Refused, link.Unreachable):
             raise CheckError(f"cannot confirm that {target} is a registered box") from None
-        configured.update({row["node"]: set(row["env"]) for row in listed if row["node"] not in local})
+        configured.update({row["node"]: set(row["env"]) for row in listing["boxes"] if row["node"] not in local})
         if target not in configured:
             raise CheckError(f"{target} is not a registered box")
+        if target == node:
+            identity = listing.get("identity")
+            if not identity:
+                raise CheckError(f"update one-conv on {broker} to check the box's git identity")
     item, commit = local.get(node), box_create._git(cwd, "rev-parse", "--verify", "HEAD")
     harnesses = tuple(dict.fromkeys(harnesses)) or tuple(
         h for h, (_, _, keys) in box_create.LOGINS.items() if configured[node].intersection(keys))
-    name, email = box_setup.git_identity()
     caller = CallerProbe(hub.node)
     try:
         def once(fresh: bool) -> list[Row]:
             return Checker(node, link, caller, item, peer or online_peer(node, link, hub), harnesses, cwd, commit,
-                           f"{name} <{email}>", box_probe.code_digest(), fresh, read, say, sleep=time.sleep).run()
+                           identity, box_probe.code_digest(), fresh, read, say, sleep=time.sleep,
+                           references=item.env if item else dict.fromkeys(configured[node], "")).run()
         rows, repaired = once(fresh_reboot), False
         if repairing and verdict(rows) == FAILED:
             say(f"repairing {node}")

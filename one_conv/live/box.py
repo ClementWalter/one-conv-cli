@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from . import bridge
+from . import bridge, codex_env
 
 logger = logging.getLogger(__name__)
 
@@ -324,7 +324,8 @@ def parse_env(pairs: tuple[str, ...]) -> dict[str, str]:
     for pair in pairs:
         name, _, reference = pair.partition("=")
         if not ENV_NAME.fullmatch(name) or not reference.startswith("op://"):
-            raise BoxError(f"--env takes NAME=op://vault/item/field, not a value ({name or 'no name'})")
+            # The pair may be a bare secret, so none of it is repeated.
+            raise BoxError("--env takes NAME=op://vault/item/field, not a value")
         env[name] = reference
     return env
 
@@ -375,6 +376,15 @@ def _secret(box: Box, name: str, run) -> str:
     return found.stdout
 
 
+def keep_out_of_codex_files(box: Box, run=subprocess.run) -> None:
+    """Have the box's Codex leave the variables of `env` out of the shell snapshots it writes to disk."""
+    done = run_on(box, ["bash", "-lc", 'PATH="$HOME/.local/bin:$PATH" exec uv run -q --no-project --python ">=3.11" python - "$@"',
+                        "bash", *box.env], stdin=Path(codex_env.__file__).read_text(), timeout=120, run=run)
+    if done.returncode:
+        raise BoxError(f"{box.node}: Codex would write {', '.join(box.env)} to its disk, so they were not sent: "
+                       f"{done.stderr.strip()[-300:]}")
+
+
 def push_env(box: Box, run=subprocess.run) -> None:
     """Give the box's tmux server the values behind `env`; they last until the VM or that server restarts."""
     if not box.env:
@@ -383,6 +393,8 @@ def push_env(box: Box, run=subprocess.run) -> None:
     for name in box.env:
         quoted = re.sub(r'(["\\$])', r"\\\1", _secret(box, name, run))
         lines.append(f'set-environment -g {name} "{quoted}"')
+    # Before any agent can start with them.
+    keep_out_of_codex_files(box, run)
     # tmux may echo a bad line back, so its message is not shown.
     if run_on(box, "tmux start-server \\; source-file -", stdin="\n".join(lines) + "\n", run=run).returncode:
         raise BoxError(f"{box.node}: tmux did not take the variables {', '.join(box.env)}")
@@ -394,7 +406,7 @@ def missing_env(box: Box, run=subprocess.run) -> list[str]:
         return []
     names = run_on(box, "tmux show-environment -g 2>/dev/null | cut -d= -f1", run=run)
     if names.returncode == SSH_FAILED:
-        raise BoxError(f"{box.node} cannot be reached: {names.stderr.strip()[-300:]}")
+        raise BoxError(f"{box.node} cannot be reached over ssh, so its variables are unknown")
     return [name for name in box.env if name not in names.stdout.split()]
 
 

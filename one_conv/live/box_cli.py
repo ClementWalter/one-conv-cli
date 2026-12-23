@@ -20,19 +20,23 @@ def _registered(node: str) -> box.Box:
     return item
 
 
-def _through_broker(node: str, kind: str, timeout: float) -> bool:
+def _through_broker(node: str, kind: str, timeout: float, **fields) -> bool:
     """Do `kind` through the machine that rented `node` for this one; False when no machine did."""
     broker = box_create._remote(node)
     if not broker:
         return False
-    box_create._ask(broker, kind, timeout=timeout, name=node)
+    box_create._ask(broker, kind, timeout=timeout, name=node, **fields)
     return True
 
 
-def _defaults(env: tuple[str, ...], op_account: str | None, template: str | None) -> box.Defaults:
-    """The stored defaults with this call's options on top."""
-    known = box.load_defaults()
-    found = box.Defaults({**known.env, **box.parse_env(env)}, known.op_account if op_account is None else op_account,
+def _defaults(env: tuple[str, ...], op_account: str | None, template: str | None, unset: tuple[str, ...] = ()) -> box.Defaults:
+    """The stored defaults without `unset`, with this call's options on top."""
+    known, given = box.load_defaults(), box.parse_env(env)
+    inherited = {name: reference for name, reference in known.env.items() if name not in {*given, *unset}}
+    if inherited and op_account is not None and op_account != known.op_account:
+        raise box.BoxError(f"{', '.join(inherited)} from `box defaults` is in the 1Password account {known.op_account}: "
+                           f"give it again with --env, or use --op-account {known.op_account}")
+    found = box.Defaults({**inherited, **given}, known.op_account if op_account is None else op_account,
                          template or known.template)
     box.check_account(found.env, found.op_account)
     return found
@@ -100,7 +104,7 @@ def add_box_commands(live: click.Group, launcher: list[str]) -> None:
             for node in nodes:
                 box_create.check_name(node)
             defaults = _defaults(env, op_account, template)
-            broker = "" if box_create.logged_in() else box_create._remote()
+            broker = box_create.renter()
         except box.BoxError as error:
             raise click.ClickException(str(error)) from None
         if not yes:
@@ -111,7 +115,7 @@ def add_box_commands(live: click.Group, launcher: list[str]) -> None:
             raise click.ClickException(f"{broker} rents the box with its own settings: --env, --op-account and --template "
                                        "do nothing here")
         say = lambda line: click.echo(line, err=True)
-        done = box_create.create_all(nodes, defaults, say=say, broker=broker)
+        done = box_create.create_all(nodes, defaults, say=say, broker=broker, given=box.parse_env(env))
         rows = {node: {"error": str(found)} if isinstance(found, box.BoxError) else {"missing_logins": found}
                 for node, found in done.items()}
         ours = box_create.owned_here(broker)
@@ -149,13 +153,12 @@ def add_box_commands(live: click.Group, launcher: list[str]) -> None:
     def box_defaults(env, op_account, template, unset, yes):
         """Show or set what every box created from this machine starts with.
 
-        A box that exists takes them the next time `box create` runs on it.
+        A box that exists keeps its own, and gets those it lacks the next time `box create` runs on it.
         """
         try:
-            defaults = _defaults(env, op_account, template)
+            defaults = _defaults(env, op_account, template, unset)
         except box.BoxError as error:
             raise click.ClickException(str(error)) from None
-        defaults.env = {name: reference for name, reference in defaults.env.items() if name not in unset}
         changed = defaults != box.load_defaults()
         if changed and yes:
             box.save_defaults(defaults)
@@ -222,7 +225,7 @@ def add_box_commands(live: click.Group, launcher: list[str]) -> None:
             return
         try:
             if item is None:
-                if not yes or not _through_broker(node, "box-start", 300):
+                if not yes or not _through_broker(node, "box-start", 300, refresh=True):
                     _registered(node)
                 click.echo(f"powered on {node}")
                 return

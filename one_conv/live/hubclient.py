@@ -208,7 +208,7 @@ def submit(hub: HubClient, message: dict) -> dict | None:
     return detail
 
 
-def _classify(error: Exception) -> str:
+def classify(error: Exception) -> str:
     # Only a 4xx is the hub's verdict on this message; a redirect or 5xx may follow a commit.
     if isinstance(error, HubRefused) and 400 <= error.status < 500 and error.status not in RETRYABLE:
         return "refused"
@@ -220,7 +220,7 @@ def _outcome(hub: HubClient, message: dict) -> tuple[str, object]:
     try:
         receipt = hub.post(message)
     except (HubUnavailable, HubRefused) as error:
-        return _classify(error), error
+        return classify(error), error
     if not _receipt_for(receipt, message["id"]):
         return "retry", "the hub's answer is not a receipt for this message"
     return "sent", receipt

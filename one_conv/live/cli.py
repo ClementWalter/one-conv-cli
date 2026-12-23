@@ -1,15 +1,17 @@
 """`one-conv live`: list running agent sessions and message them while they run."""
 
+import dataclasses
 import json
 import os
 import re
 import shlex
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import click
 
-from . import agy, cursor, held, hubclient, names, nodes, router, share, spawn, swarm, swarm_watch
+from . import agy, box, cursor, held, hubclient, names, nodes, remote, router, share, spawn, spawn_remote, swarm, swarm_watch
 from . import attach as attacher
 from .. import cloud_send
 from . import install as installer
@@ -488,41 +490,66 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             click.echo("No relay yet: to reach other machines, run the `one-conv live join ...` command that"
                        " `one-conv live invite NODE` prints on a connected machine.")
 
-    def _start_agent(harness, command, cwd, name, timeout, sender, swarm_id=""):
-        """Start `command` in tmux session `name`, record it for `live stop`, and return its registered session."""
-        adapter = router.ADAPTERS[harness]
-        before = {session.id for session in adapter.list_sessions()}
+    def _start_agent(harness, command, cwd, name, timeout, by, swarm_id="", exact_name=True):
+        """Start `command` in tmux session `name`, record it for `live stop`, and return its row and registered session."""
         try:
-            spawn.start(name, cwd, command)
+            return spawn.start_agent(harness, command, cwd, name, timeout, by, swarm_id, exact_name)
+        except spawn.NotRegistered as error:
+            raise click.ClickException(
+                f"{error}. Its screen:\n{error.screen}\n"
+                f"Attach with: tmux attach -t {error.row.tmux}, or stop it: one-conv live stop {error.row.tmux} --yes") from None
         except (RuntimeError, OSError) as error:
             raise click.ClickException(str(error)) from None
-        # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
-        row = spawn.Spawned(name, harness, cwd, "", sender.address if sender else "", time.time(), sorted(before),
-                            swarm_id)
-        spawn.record(row)
-        session = spawn.wait_for(adapter.list_sessions, before, cwd, timeout, lambda: spawn.tmux_taken(name),
-                                 on_poll=spawn.prompt_answerer(name, harness))
-        if session is None:
-            state = "is still running" if spawn.tmux_taken(name) else "exited"
+
+    def _start_on(node, harness, args, brief, there, mode, by, swarm_id, name, timeout):
+        """Start an agent in folder `there` of another machine, and return its row on this one."""
+        try:
+            return spawn_remote.start(node, harness, args, brief, there, mode, by, swarm_id, name, timeout)
+        except spawn.NotRegistered as error:
+            raise click.ClickException(f"{error}. Its screen:\n{error.screen}\n"
+                                       f"Stop it with: one-conv live stop {error.row.tmux} --yes") from None
+        except remote.Unreachable as error:
+            # Nothing says whether it started: the row stays, and the next look at that machine settles it.
             raise click.ClickException(
-                f"{harness} {state} but did not register within {timeout:g}s. Its screen:\n{spawn.screen(name)}\n"
-                f"Attach with: tmux attach -t {name}, or stop it: one-conv live stop {name} --yes")
-        spawn.send_inbox_brief(command, session, adapter.deliver)
-        row.address = session.address
-        spawn.record(row)
-        return session
+                f"{node} did not answer ({error}). The agent may run there: it stays recorded as {node}:{name}. "
+                f"`one-conv live stop` shows it; `one-conv live box check {node} --repair` repairs the machine.") from None
+        except (RuntimeError, OSError) as error:
+            raise click.ClickException(str(error)) from None
+
+    def _left_behind(dirty):
+        """What the commit sent to another machine does not carry."""
+        return (f"{dirty} uncommitted file{'s stay' if dirty != 1 else ' stays'} on this machine: "
+                "commit first if the agents elsewhere need them")
+
+    def _machine_plan(node, create):
+        try:
+            return spawn_remote.plan(node, create)
+        except (box.BoxError, remote.Unreachable, remote.Refused, hubclient.HubUnavailable, hubclient.HubRefused,
+                OSError) as error:
+            raise click.ClickException(str(error)) from None
+
+    def _rentable(spans):
+        """Whether a lead is told how to rent machines: asked of the network only where boxes are in play."""
+        from . import box_create, bridge
+        if not (spans or box.load() or bridge.settings().get(remote.ACCEPT_KEY)):
+            return False
+        return box_create.can_create()
 
     @live.command("swarm", context_settings=HELP,
                   epilog=examples("one-conv live swarm 'ship the v2 export API' --cwd ../api",
                                   "one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent claude:fable "
                                   "--agent codex:astra-6.3 --agent omp --yes",
+                                  "one-conv live swarm 'port the parser' --agent claude:opus --agent codex@box-1 "
+                                  "--agent claude:fable@box-2 --create --yes",
                                   "one-conv live swarm --goal-file goal.md --prompt-file my-swarm-prompt.md --yes",
                                   "one-conv live swarm --show-prompt"))
     @click.argument("goal", nargs=-1)
     @click.option("--goal-file", type=click.File("r"), help="Read the goal from a file, or - for stdin.")
-    @click.option("--agent", "agents", multiple=True, metavar="HARNESS[:MODEL]",
+    @click.option("--agent", "agents", multiple=True, metavar="HARNESS[:MODEL][@NODE]",
                   help="A member; repeat for several, the same harness with several models included. "
+                       "@NODE starts it on another machine of the relay, in a checkout of --cwd's commit. "
                        "Default: one of each installed harness (claude, codex, cursor, omp, agy).")
+    @click.option("--create", is_flag=True, help="Rent as new boxes the NODEs that are not on the relay.")
     @click.option("--prompt-file", type=click.File("r"),
                   help="Replace the swarm prompt; `{goal}` marks where the goal goes, else it is appended.")
     @click.option("--show-prompt", is_flag=True, help="Print the default swarm prompt and exit.")
@@ -535,14 +562,15 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
     @click.option("--timeout", default=120.0, show_default=True, help="Seconds to wait for each member to register.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Start the swarm. Without it, only prints the members and a brief.")
-    def swarm_command(goal, goal_file, agents, prompt_file, show_prompt, lead, cwd, mode, timeout, as_json, yes):
+    def swarm_command(goal, goal_file, agents, create, prompt_file, show_prompt, lead, cwd, mode, timeout, as_json, yes):
         """Start a team of agents, one per harness and model, that work on GOAL until they agree it is done.
 
         Each member is a `live spawn` agent briefed with the swarm prompt (`--show-prompt`):
         argue, reach consensus, organize on the board topic swarm-<id>, and let the lead
-        report to you once done. Members start one after another; once all have registered,
-        each gets the roster of addresses. Stop one with `one-conv live stop ADDRESS --yes`,
-        or all at once with `one-conv live stop --swarm <id> --yes`.
+        report to you once done. Members start one after another on each machine, the
+        machines side by side; once all have registered, each gets the roster of addresses.
+        Stop one with `one-conv live stop ADDRESS --yes`, or all at once, on every machine,
+        with `one-conv live stop --swarm <id> --yes`.
         """
         if show_prompt:
             click.echo(swarm.DEFAULT_PROMPT)
@@ -561,38 +589,86 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         prompt = prompt_file.read() if prompt_file else swarm.DEFAULT_PROMPT
         refuse_subagent()
         sender = router.whoami()
-        initiator = sender.address if sender and not sender.id.startswith("?") else None
-        swarm_id = swarm.new_id()
-        plans = []
-        for index, member in enumerate(members, 1):
-            brief = swarm.brief(prompt, text.strip(), swarm_id, index, members, initiator, cwd, lead, mode)
+        home = spawn_remote.own_node()
+        members = [dataclasses.replace(member, node="") if member.node == home else member for member in members]
+        away = sorted({member.node for member in members if member.node})
+        if create and not away:
+            raise click.UsageError("--create rents the machines named with @NODE.")
+        if away and not home:
+            raise click.ClickException("@NODE needs the relay: join one with `one-conv live join`.")
+        try:
+            commit, dirty = spawn_remote.commit_of(cwd) if away else ("", 0)
+        except ValueError as error:
+            raise click.UsageError(str(error)) from None
+        # Across machines every address carries its machine, the initiator's included.
+        by = (spawn_remote.qualify(sender.address) if away else sender.address) if sender else ""
+        initiator = by if sender and not sender.id.startswith("?") else None
+        swarm_id, boxes = swarm.new_id(), _rentable(bool(away))
+        plans = [(index, member, swarm.tmux_name(swarm_id, index, member)) for index, member in enumerate(members, 1)]
+
+        def brief_of(index, folder):
+            return swarm.brief(prompt, text.strip(), swarm_id, index, members, initiator, folder, lead, mode, home, boxes)
+        for index, member, _ in plans:
             try:
-                command = spawn.launch(member.harness, brief, cwd, member.harness_args(), mode)
+                # The refusals of a harness are the same on every machine.
+                spawn.launch(member.harness, "brief", cwd, member.harness_args(), mode)
             except ValueError as error:
                 raise click.UsageError(f"member {index} ({member.label}): {error}") from None
-            plans.append((index, member, command, swarm.tmux_name(swarm_id, index, member), brief))
         if not yes:
             click.echo(f"would start swarm {swarm_id} in {cwd}, reporting to {swarm.report_target(initiator)}:")
-            for index, member, command, name, brief in plans:
-                argv = ["BRIEF" if part == brief else part for part in command.argv]
+            for index, member, name in plans:
                 lead_mark = "  (lead)" if index == lead else ""
+                if member.node:
+                    click.echo(f"  {index}. {member.label:<20} tmux {name}{lead_mark}\n"
+                               f"     on {member.node}, in a checkout of commit {commit[:12]}")
+                    continue
+                brief = brief_of(index, cwd)
+                command = spawn.launch(member.harness, brief, cwd, member.harness_args(), mode)
+                argv = ["BRIEF" if part == brief else part for part in command.argv]
                 click.echo(f"  {index}. {member.label:<20} tmux {name}{lead_mark}\n     {shlex.join(argv)}"
                            + ("  (BRIEF through its inbox)" if command.inbox_brief else ""))
-            click.echo(f"\nBRIEF of member {lead}:\n{plans[lead - 1][4]}")
+            for node in away:
+                click.echo(f"  {_machine_plan(node, create)}")
+            if dirty:
+                click.echo(f"  {_left_behind(dirty)}")
+            lead_node = members[lead - 1].node
+            click.echo(f"\nBRIEF of member {lead}:\n"
+                       + brief_of(lead, f"a checkout of commit {commit[:12]} on {lead_node}" if lead_node else cwd))
             click.echo("\nRe-run with --yes to start it.")
             return
-        started, failed = [], []
-        for index, member, command, name, _ in plans:
+        if dirty:
+            click.echo(_left_behind(dirty), err=True)
+        harnesses = {member.node: member.harness for _, member, _ in reversed(plans) if member.node}
+        folders = spawn_remote.prepare(away, cwd, create, harnesses, lambda line: click.echo(line, err=True)) if away else {}
+
+        def start_one(index, member, name):
+            """(index, member, address, recorded name), or the failure of one member."""
             try:
-                session = _start_agent(member.harness, command, cwd, name, timeout, sender, swarm_id)
+                if not member.node:
+                    command = spawn.launch(member.harness, brief_of(index, cwd), cwd, member.harness_args(), mode)
+                    row, session = _start_agent(member.harness, command, cwd, name, timeout, by, swarm_id)
+                    address = spawn_remote.qualify(session.address) if away else session.address
+                else:
+                    folder = folders[member.node]
+                    if isinstance(folder, Exception):
+                        raise click.ClickException(f"{member.node} is not ready: {folder}")
+                    row = _start_on(member.node, member.harness, member.harness_args(), brief_of(index, folder), folder,
+                                    mode, by, swarm_id, name, timeout)
+                    address = row.address
             except click.ClickException as error:
-                failed.append({"index": index, "member": member.label, "tmux": name, "error": error.message})
                 if not as_json:
                     click.echo(f"member {index} ({member.label}) failed: {error.message}", err=True)
-                continue
-            started.append((index, member, session.address, name))
+                return {"index": index, "member": member.label, "tmux": name, "error": error.message}
             if not as_json:
-                click.echo(f"started member {index} ({member.label}) {session.address} in tmux {name}")
+                click.echo(f"started member {index} ({member.label}) {address} in tmux {name}")
+            return index, member, address, row.tmux
+        # One after another on a machine, the machines side by side.
+        groups = {node: [plan for plan in plans if plan[1].node == node] for node in ["", *away]}
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            outcomes = [outcome for group in pool.map(lambda group: [start_one(*plan) for plan in group], groups.values())
+                        for outcome in group]
+        started = sorted(outcome for outcome in outcomes if isinstance(outcome, tuple))
+        failed = sorted((outcome for outcome in outcomes if isinstance(outcome, dict)), key=lambda item: item["index"])
         if not started:
             raise click.ClickException(f"no member of swarm {swarm_id} registered.")
         # A lead that never registered hands the role to the first member that did.
@@ -617,7 +693,8 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             click.echo(json.dumps({"swarm": swarm_id, "topic": swarm.topic(swarm_id), "lead": acting_lead,
                                    "report_to": swarm.report_target(initiator),
                                    "members": [{"index": index, "member": member.label, "address": address,
-                                                "tmux": name} for index, member, address, name in started],
+                                                "node": member.node or home, "tmux": name}
+                                               for index, member, address, name in started],
                                    "failed": failed, "roster_undelivered": undelivered}))
         else:
             click.echo(f"swarm {swarm_id}: {len(started)} of {len(plans)} members, lead {acting_lead}, "
@@ -638,6 +715,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                   epilog=examples("one-conv live spawn codex --cwd ../review --brief-file brief.md --yes",
                                   "one-conv live spawn cursor --cwd ../review --brief 'review PR 632' --yes --json",
                                   "one-conv live spawn claude --mode auto --brief-file brief.md --yes",
+                                  "one-conv live spawn claude --on box-1 --create --brief-file brief.md --yes",
                                   "one-conv live spawn claude --brief-file - --yes -- --model opus < brief.md"))
     @click.argument("harness", type=click.Choice(spawn.SPAWNABLE))
     @click.argument("harness_args", nargs=-1, type=click.UNPROCESSED)
@@ -650,10 +728,14 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                        "auto mode), yolo (no prompts).")
     @click.option("--session", "tmux_session", help="tmux session name. Default: <harness>-<folder>.")
     @click.option("--swarm", "swarm_id", help="Swarm to hire the agent into. Default: the swarm you are a member of, if any.")
+    @click.option("--on", "node", metavar="NODE",
+                  help="Start it on another machine of the relay (`one-conv live nodes`), in a checkout of --cwd's commit.")
+    @click.option("--create", is_flag=True, help="With --on: rent NODE as a new box when it is not on the relay.")
     @click.option("--timeout", default=120.0, show_default=True, help="Seconds to wait for the agent to register.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Start it. Without it, only prints the command.")
-    def spawn_command(harness, harness_args, cwd, brief, brief_file, mode, tmux_session, swarm_id, timeout, as_json, yes):
+    def spawn_command(harness, harness_args, cwd, brief, brief_file, mode, tmux_session, swarm_id, node, create, timeout,
+                      as_json, yes):
         """Start an agent in a detached tmux session and return its live address.
 
         The brief is its first prompt, headed by your address so it reports back with
@@ -661,12 +743,23 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         follow --mode. Arguments after `--` go to the harness unchanged.
         Exits non-zero, showing the agent's screen, when it does not register in time,
         for example while it waits on a prompt: answer it with `tmux attach -t <session>`.
+
+        With --on, the agent starts on that machine, through its bridge: it gets the commit
+        checked out in --cwd, uncommitted changes excepted, and answers at NODE/HARNESS:ID.
         """
         text = brief if brief is not None else (brief_file.read() if brief_file else "")
         if not text.strip():
             raise click.UsageError("Give the agent a brief with --brief or --brief-file: it starts working on it.")
         refuse_subagent()
         sender = router.whoami()
+        if node == spawn_remote.own_node():
+            node = None
+        if create and not node:
+            raise click.UsageError("--create rents the machine named by --on.")
+        if node:
+            _spawn_on(node, create, harness, list(harness_args), cwd, text, mode, tmux_session, swarm_id, timeout,
+                      as_json, yes, sender)
+            return
         text = spawn.with_reply_path(text, sender)
         try:
             command = spawn.launch(harness, text, cwd, list(harness_args), mode)
@@ -681,20 +774,61 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             return
         if swarm_id is None:
             swarm_id = swarm.swarm_of(sender.address, spawn.load_registry()) if sender else ""
-        session = _start_agent(harness, command, cwd, name, timeout, sender, swarm_id)
+        row, session = _start_agent(harness, command, cwd, name, timeout, sender.address if sender else "", swarm_id,
+                                    bool(tmux_session))
+        name = row.tmux
         if as_json:
             click.echo(json.dumps({**session.to_json(), "tmux": name}))
             return
         click.echo(f"started {session.address} in tmux session {name} (attach: tmux attach -t {name}, "
                    f"stop: one-conv live stop {session.address} --yes)")
 
+    def _spawn_on(node, create, harness, harness_args, cwd, text, mode, tmux_session, swarm_id, timeout, as_json, yes,
+                  sender):
+        """`live spawn --on NODE`: the machine made ready, the commit sent, the agent started there."""
+        if not spawn_remote.own_node():
+            raise click.ClickException("--on needs the relay: join one with `one-conv live join`.")
+        if not router.NODE_NAME.fullmatch(node):
+            raise click.UsageError(f"{node!r} is no machine name: see `one-conv live nodes`.")
+        if tmux_session and not spawn_remote.TMUX_NAME.fullmatch(tmux_session):
+            raise click.UsageError("--session takes letters, digits, - and _ only.")
+        # The agent answers from another machine, so it needs this one's name in the address.
+        by = spawn_remote.qualify(sender.address) if sender else ""
+        text = spawn.with_reply_path(text, sender, by)
+        try:
+            spawn.launch(harness, text, cwd, harness_args, mode)
+            commit, dirty = spawn_remote.commit_of(cwd)
+        except ValueError as error:
+            raise click.UsageError(str(error)) from None
+        name = tmux_session or spawn_remote.session_name(harness, cwd)
+        if not yes:
+            click.echo(f"would start {harness} on {node} in tmux session {name}, in a checkout of commit {commit[:12]} "
+                       f"of {cwd}\n  {_machine_plan(node, create)}")
+            if dirty:
+                click.echo(f"  {_left_behind(dirty)}")
+            click.echo("Re-run with --yes to start it.")
+            return
+        if dirty:
+            click.echo(_left_behind(dirty), err=True)
+        if swarm_id is None:
+            swarm_id = swarm.swarm_of(sender.address, spawn.load_registry()) if sender else ""
+        there = spawn_remote.prepare([node], cwd, create, {node: harness}, lambda line: click.echo(line, err=True))[node]
+        if isinstance(there, Exception):
+            raise click.ClickException(str(there))
+        row = _start_on(node, harness, harness_args, text, there, mode, by, swarm_id, name, timeout)
+        if as_json:
+            click.echo(json.dumps({"harness": harness, "address": row.address, "node": node, "cwd": there, "tmux": row.tmux}))
+            return
+        click.echo(f"started {row.address} on {node} in {there}, tmux session {name} "
+                   f"(stop: one-conv live stop {row.address} --yes)")
+
     @live.command("stop", context_settings=HELP,
                   epilog=examples("one-conv live stop", "one-conv live stop codex:019a0c5e --yes",
                                   "one-conv live stop @reviewer --yes", "one-conv live stop codex-review --yes",
                                   "one-conv live stop --swarm 3f9a1c --yes", "one-conv live stop --all --yes"))
     @click.argument("targets", nargs=-1)
-    @click.option("--all", "stop_all", is_flag=True, help="Every agent `live spawn` started on this machine.")
-    @click.option("--swarm", "swarm_id", help="Every member of this swarm, hired ones included.")
+    @click.option("--all", "stop_all", is_flag=True, help="Every agent `live spawn` started from this machine.")
+    @click.option("--swarm", "swarm_id", help="Every member of this swarm, hired ones included, on every machine.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Stop them. Without it, only lists what would stop.")
     def stop_command(targets, stop_all, swarm_id, as_json, yes):
@@ -703,33 +837,49 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         Kills the agent's tmux session; its conversation stays readable with `one-conv local`.
         Without a target, lists the spawned agents. Sessions `live spawn` did not start
         are refused: stop those yourself.
+
+        An agent started on another machine (`live spawn --on`) is stopped there, by that
+        machine's bridge; `--swarm` stops the swarm's members on every machine it reached.
+        A machine that does not answer keeps its agents recorded: run the command again.
         """
         registry = spawn.load_registry()
         spawn.claim_addresses(registry, router.list_all)
+        own = spawn_remote.own_node()
         if not targets and not stop_all and not swarm_id:
-            rows = [{**vars(row), "running": spawn.tmux_taken(row.tmux)} for row in registry.values()]
+            running = spawn_remote.states(registry)
+            rows = [{**vars(row), "running": running[row.tmux]} for row in registry.values()]
             if as_json:
                 click.echo(json.dumps(rows))
                 return
             if not rows:
                 click.echo("No agent started with `live spawn` on this machine.")
             for row in rows:
-                state = "running" if row["running"] else "ended"
+                state = {True: "running", False: "ended", None: "unreachable"}[row["running"]]
                 click.echo(f"  {row['tmux']:<28} {row['address'] or '(never registered)':<52} {state}  {row['cwd']}")
             return
         chosen: dict[str, spawn.Spawned] = dict(registry) if stop_all else {}
+        # Machines asked to stop the swarm's members there, and agents of other machines this one holds no row for.
+        far, asked = set(), []
         if swarm_id:
             members = swarm.members_of(swarm_id, registry)
+            # The machine a swarm started from knows every machine it reached.
+            far = ({spawn_remote.split(row.tmux)[0] for row in members}
+                   | {row.by.partition("/")[0] for row in members if "/" in row.by}) - {"", own}
             if not members:
                 raise click.ClickException(f"No member of swarm {swarm_id} was started on this machine. "
                                            "Run `one-conv live stop` to list the agents it can stop.")
-            chosen.update({row.tmux: row for row in members})
+            chosen.update({row.tmux: row for row in members if not spawn_remote.split(row.tmux)[0]})
+            chosen = {name: row for name, row in chosen.items() if not (spawn_remote.split(name)[0] and row.swarm == swarm_id)}
         for target in targets:
+            target = spawn_remote.local_address(target)
             try:
                 resolved = router.resolve(target).address
             except router.LiveError:
                 resolved = None
             matches = spawn.find(target, registry, resolved)
+            if not matches and router.remote_address(target)[0]:
+                asked.append(target)
+                continue
             if not matches:
                 raise click.ClickException(f"{target} was not started by `live spawn` on this machine: stop it yourself. "
                                            "Run `one-conv live stop` to list the agents it can stop.")
@@ -739,20 +889,55 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             chosen[matches[0].tmux] = matches[0]
         if not yes:
             for row in chosen.values():
-                click.echo(f"would stop {row.address or '(never registered)'} (tmux session {row.tmux})")
+                node, session = spawn_remote.split(row.tmux)
+                click.echo(f"would stop {row.address or '(never registered)'} (tmux session {session}"
+                           + (f" on {node})" if node else ")"))
+            for address in asked:
+                click.echo(f"would ask {address.partition('/')[0]} to stop {address}")
+            if far:
+                click.echo(f"would ask {', '.join(sorted(far))} to stop the members of swarm {swarm_id} there")
             click.echo("Re-run with --yes to stop them.")
             return
-        results = []
+        results, unstopped = [], {}
         for row in chosen.values():
+            node, session = spawn_remote.split(row.tmux)
             try:
-                was_running = spawn.stop(row)
+                was_running = spawn_remote.stop(row) if node else spawn.stop(row)
+            except (remote.Unreachable, remote.Refused) as error:
+                unstopped[row.address or row.tmux] = str(error)
+                continue
             except RuntimeError as error:
                 raise click.ClickException(str(error)) from None
             results.append({**vars(row), "was_running": was_running})
             if not as_json:
-                click.echo(f"{'stopped' if was_running else 'already ended'} {row.address or row.tmux} (tmux session {row.tmux})")
+                click.echo(f"{'stopped' if was_running else 'already ended'} {row.address or row.tmux} (tmux session {session}"
+                           + (f" on {node})" if node else ")"))
+        for address in asked:
+            try:
+                if not spawn_remote.stop_address(address):
+                    unstopped[address] = f"{address.partition('/')[0]} has no agent started by `live spawn` at that address"
+                    continue
+            except (remote.Unreachable, remote.Refused) as error:
+                unstopped[address] = str(error)
+                continue
+            results.append({"address": address, "was_running": True})
+            if not as_json:
+                click.echo(f"stopped {address}")
+        if far:
+            stopped, failed = spawn_remote.stop_swarm(swarm_id, far)
+            unstopped.update({f"swarm {swarm_id} on {node}": why for node, why in failed.items()})
+            results += stopped
+            if not as_json:
+                for item in stopped:
+                    click.echo(f"{'stopped' if item.get('was_running') else 'already ended'} "
+                               f"{item.get('address') or item['tmux']} (tmux session {spawn_remote.split(item['tmux'])[1]} "
+                               f"on {item['node']})")
         if as_json:
             click.echo(json.dumps(results))
+        for what, why in unstopped.items():
+            click.echo(f"not stopped: {what}: {why}", err=True)
+        if unstopped:
+            raise SystemExit(1)
 
     @live.command("teleport", context_settings=HELP,
                   epilog=examples("one-conv live teleport studio --check",
@@ -891,7 +1076,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
     from .expose_cli import add_expose_command
     add_expose_command(live)
     from .box_cli import add_box_commands
-    add_box_commands(live)
+    add_box_commands(live, launcher)
     from .check_cli import add_check_commands
     add_check_commands(live)
     from .code_cli import add_code_commands

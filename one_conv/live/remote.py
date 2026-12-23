@@ -113,6 +113,9 @@ def _dispatch(request: dict, sender: str, node: str, settings: dict) -> dict:
 
     kind = request["kind"]
     if kind == "box-probe":
+        # A saved opt-in can outlive the login. Let another broker answer in that case.
+        if not box_create.logged_in():
+            raise Refused(f"{node} needs a Coder login: run `coder login` there")
         return {"boxes": [name for name, item in box.load().items() if item.provider == "coder"]}
     if kind in BROKER:
         return box_create.handle_remote(request, sender)

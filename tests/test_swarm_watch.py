@@ -8,7 +8,7 @@ import uuid
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import router, spawn, swarm, swarm_watch
+from one_conv.live import router, spawn, spawn_remote, swarm, swarm_watch
 from one_conv.live.cli import build_live_group
 from one_conv.live.model import LiveSession
 
@@ -19,20 +19,20 @@ IDLE = "✻ Baked for 19s\n❯ \n⏵⏵ auto mode on (shift+tab to cycle)"
 
 
 class StubTerminal:
+    """Members by tmux name: `screens` of those that run, `cut` for those whose machine does not answer."""
+
     def __init__(self):
-        self.screens, self.pressed, self.attachments = {}, [], set()
+        self.screens, self.pressed, self.attachments, self.cut, self.active = {}, [], set(), set(), []
 
-    def running(self, name):
-        return name in self.screens
+    def survey(self, swarm_id, active):
+        self.active.append(active)
+        rows = swarm.members_of(swarm_id, spawn.load_registry())
+        return rows, {row.tmux: None if row.tmux in self.cut else spawn_remote.Look(
+            row.tmux in self.screens, row.tmux in self.attachments, self.screens.get(row.tmux, "")) for row in rows}
 
-    def screen(self, name):
-        return self.screens[name]
-
-    def attached(self, name):
-        return name in self.attachments
-
-    def refuse(self, name):
-        self.pressed.append(name)
+    def refuse(self, row):
+        self.pressed.append(row.tmux)
+        return row.tmux not in self.cut
 
 
 @pytest.fixture
@@ -204,7 +204,7 @@ def test_escape_reaches_a_real_terminal(tmp_path):
     script = "read -rsn1 key; printf %s \"$key\" | od -An -tx1 > " + str(answer)
     subprocess.run(["tmux", "new-session", "-d", "-s", name, "--", "bash", "-c", script], check=True)
     try:
-        swarm_watch.Terminal().refuse(name)
+        swarm_watch.Terminal().refuse(spawn.Spawned(name, "claude", "/w"))
         deadline = time.monotonic() + 10
         while not (answer.exists() and answer.read_text().strip()) and time.monotonic() < deadline:
             time.sleep(0.05)

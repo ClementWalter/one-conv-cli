@@ -98,8 +98,9 @@ class Stub:
         sender, word = found
         try:
             self.send(sender, answer(word), self.session, reply="none")
-        except router.LiveError as error:
-            self.write("assistant", f"could not answer {sender}: {error}")
+        except Exception as error:  # A failed answer is evidence for the check; the session must stay to show it.
+            logger.exception("could not answer %s", sender)
+            self.write("assistant", f"could not answer {sender}: {type(error).__name__}: {error}")
             return
         self.write("assistant", answer(word))
 

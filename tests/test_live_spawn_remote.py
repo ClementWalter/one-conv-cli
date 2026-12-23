@@ -1,0 +1,596 @@
+"""Agents on other machines: what a machine's bridge does for a request, and what the asking machine records."""
+
+import subprocess
+
+import pytest
+
+from one_conv.live import remote, router, spawn, spawn_remote
+from one_conv.live.model import LiveSession
+
+
+@pytest.fixture
+def box(monkeypatch, tmp_path):
+    """This machine as node `box-1`, with a tmux whose sessions and screens the test sets."""
+    monkeypatch.setattr(router, "node_name", lambda: "box-1")
+    monkeypatch.setattr(router, "list_all", lambda harness=None: [])
+    monkeypatch.setattr(spawn_remote.shutil, "which", lambda program: f"/bin/{program}")
+
+    class Tmux:
+        def __init__(self):
+            self.screens, self.killed, self.pressed, self.started = {}, [], [], []
+
+        def run(self, *args):
+            if args[0] == "kill-session":
+                self.killed.append(args[-1].lstrip("="))
+                self.screens.pop(args[-1].lstrip("="), None)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def start(self, name, cwd, command):
+            self.started.append((name, cwd, command))
+            self.screens[name] = "starting"
+    tmux = Tmux()
+    monkeypatch.setattr(spawn, "_tmux", tmux.run)
+    monkeypatch.setattr(spawn, "start", tmux.start)
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: name in tmux.screens)
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: "\n".join(tmux.screens[name].splitlines()[-lines:]))
+    monkeypatch.setattr(spawn, "attached", lambda name: False)
+    monkeypatch.setattr(spawn, "press", lambda name, key: tmux.pressed.append((name, key)))
+    tmux.cwd = str(tmp_path)
+    return tmux
+
+
+def _registers(monkeypatch, box, harness="cursor", ident="k9"):
+    monkeypatch.setattr(router.ADAPTERS[harness], "list_sessions",
+                        lambda: [LiveSession(harness, ident, box.cwd)] if box.started else [])
+
+
+def _start(box, **fields):
+    return spawn_remote.handle({"kind": "agent-start", "harness": "cursor", "brief": "review", "cwd": box.cwd,
+                                "wait": 0, **fields}, "mac/claude:c1")
+
+
+def test_a_started_agent_answers_with_the_address_other_machines_write_to(monkeypatch, box):
+    _registers(monkeypatch, box)
+    assert _start(box)["address"] == "box-1/cursor:k9"
+
+
+def test_a_started_agent_is_recorded_on_its_machine_with_its_swarm(monkeypatch, box):
+    _registers(monkeypatch, box)
+    _start(box, swarm="ab12cd", tmux="swarm-ab12cd-2-cursor")
+    assert spawn.load_registry()["swarm-ab12cd-2-cursor"].swarm == "ab12cd"
+
+
+def test_a_started_agent_is_recorded_with_the_address_that_asked(monkeypatch, box):
+    _registers(monkeypatch, box)
+    answer = _start(box)
+    assert spawn.load_registry()[answer["tmux"]].by == "mac/claude:c1"
+
+
+def test_a_started_agent_is_recorded_with_the_start_time_the_asker_knows_it_by(monkeypatch, box):
+    _registers(monkeypatch, box)
+    answer = _start(box, started=1234.5)
+    assert spawn.load_registry()[answer["tmux"]].started == 1234.5
+
+
+def test_an_agent_is_started_in_the_folder_the_request_names(monkeypatch, box):
+    _registers(monkeypatch, box)
+    _start(box)
+    assert box.started[0][1] == box.cwd
+
+
+def test_an_agent_that_does_not_register_is_an_answer_with_its_screen(monkeypatch, box):
+    monkeypatch.setattr(router.ADAPTERS["cursor"], "list_sessions", lambda: [])
+    assert _start(box)["screen"] == "starting"
+
+
+def test_an_agent_that_does_not_register_stays_recorded_on_its_machine(monkeypatch, box):
+    monkeypatch.setattr(router.ADAPTERS["cursor"], "list_sessions", lambda: [])
+    assert _start(box)["tmux"] in spawn.load_registry()
+
+
+def test_an_agent_that_does_not_register_says_on_which_machine(monkeypatch, box):
+    monkeypatch.setattr(router.ADAPTERS["cursor"], "list_sessions", lambda: [])
+    assert "is still running on box-1 but did not register" in _start(box)["error"]
+
+
+def test_a_start_waits_no_longer_than_it_is_asked_to(monkeypatch, box):
+    waits = []
+    monkeypatch.setattr(spawn, "start_agent", lambda harness, command, cwd, name, wait, *a, **kw: waits.append(wait) or (
+        spawn.Spawned(name, harness, cwd), LiveSession(harness, "k9", cwd)))
+    _start(box, wait=0)
+    assert waits == [0.0]
+
+
+@pytest.mark.parametrize(("fields", "reason"), [
+    ({"harness": "vim"}, "cannot start 'vim' sessions"),
+    ({"cwd": "/no/such/folder"}, "is not a folder on box-1"),
+    ({"harness": "omp", "mode": "auto"}, "omp has no auto mode"),
+], ids=["unknown-harness", "missing-folder", "mode-the-harness-lacks"])
+def test_a_start_that_cannot_work_is_refused(box, fields, reason):
+    with pytest.raises(remote.Refused, match=reason):
+        _start(box, **fields)
+
+
+def test_a_missing_harness_is_refused_with_the_command_that_installs_it(monkeypatch, box):
+    monkeypatch.setattr(spawn_remote.shutil, "which", lambda program: None if program == "agent" else "/bin/tmux")
+    with pytest.raises(remote.Refused, match="`agent` is not installed on box-1: `one-conv live box check box-1 --repair`"):
+        _start(box)
+
+
+@pytest.mark.parametrize("fields", [{"brief": ""}, {"args": "--model x"}, {"tmux": "a:b"}, {"tmux": "../x"}],
+                         ids=["no-brief", "args-not-a-list", "pointer-name", "path"])
+def test_a_start_that_cannot_be_read_is_an_error(box, fields):
+    with pytest.raises(ValueError):
+        _start(box, **fields)
+
+
+def test_an_agent_without_a_login_is_refused_with_its_machine(monkeypatch, box):
+    monkeypatch.setattr(spawn, "start_agent", lambda *a, **kw: (_ for _ in ()).throw(
+        spawn.NoLogin("claude has no login on this machine, so the agent was stopped: log it in with `claude auth login`")))
+    with pytest.raises(remote.Refused, match="claude has no login on box-1"):
+        _start(box, harness="claude")
+
+
+def test_an_unknown_request_is_an_error(box):
+    with pytest.raises(ValueError):
+        spawn_remote.handle({"kind": "agent-shell"}, "mac/user")
+
+
+@pytest.fixture
+def members(box):
+    """Two members of swarm ab12cd and one other agent run here; one more member was hired onto box-2."""
+    for name, swarm_id in (("swarm-ab12cd-2-claude", "ab12cd"), ("claude-hired", "ab12cd"), ("codex-other", "")):
+        spawn.record(spawn.Spawned(name, "claude", "/w", f"claude:{name}", "mac/claude:c1", swarm=swarm_id, started=1.0))
+        box.screens[name] = "\n".join(f"line {n}" for n in range(1, 31))
+    spawn.record(spawn.Spawned("box-2:claude-far", "claude", "/w", "box-2/claude:far", swarm="ab12cd", started=2.0))
+    box.screens["users-own-session"] = "private"
+    return box
+
+
+def test_stop_ends_the_named_agent(members):
+    spawn_remote.handle({"kind": "agent-stop", "tmux": "claude-hired"}, "mac/user")
+    assert members.killed == ["claude-hired"]
+
+
+def test_stop_says_the_agent_was_running(members):
+    answer = spawn_remote.handle({"kind": "agent-stop", "tmux": "claude-hired"}, "mac/user")
+    assert answer["stopped"] == [{"tmux": "claude-hired", "started": 1.0, "address": "box-1/claude:claude-hired",
+                                  "was_running": True}]
+
+
+@pytest.mark.parametrize("name", ["users-own-session", "box-2:claude-far", ""],
+                         ids=["session-spawn-did-not-start", "agent-of-another-machine", "no-name"])
+def test_stop_never_kills_a_session_spawn_did_not_record_here(members, name):
+    spawn_remote.handle({"kind": "agent-stop", "tmux": name}, "mac/user")
+    assert members.killed == []
+
+
+def test_stop_leaves_the_agent_that_took_the_session_name_since(members):
+    spawn_remote.handle({"kind": "agent-stop", "tmux": "claude-hired", "started": 0.5}, "mac/user")
+    assert members.killed == []
+
+
+def test_press_refuses_a_pointer_to_the_agent_that_had_the_name_before(members):
+    with pytest.raises(remote.Refused, match="is another agent now"):
+        spawn_remote.handle({"kind": "agent-press", "tmux": "claude-hired", "started": 0.5, "key": "Escape"}, "mac/user")
+
+
+def test_stop_of_a_swarm_ends_its_members_here_only(members):
+    spawn_remote.handle({"kind": "agent-stop", "swarm": "ab12cd"}, "mac/user")
+    assert sorted(members.killed) == ["claude-hired", "swarm-ab12cd-2-claude"]
+
+
+def test_stop_of_a_swarm_names_the_machines_it_hired_onto(members):
+    assert spawn_remote.handle({"kind": "agent-stop", "swarm": "ab12cd"}, "mac/user")["elsewhere"] == ["box-2"]
+
+
+@pytest.mark.parametrize("kind", ["agent-screen", "agent-press"])
+@pytest.mark.parametrize("name", ["users-own-session", "box-2:claude-far", ""],
+                         ids=["session-spawn-did-not-start", "agent-of-another-machine", "no-name"])
+def test_a_session_spawn_did_not_record_here_is_refused(members, kind, name):
+    with pytest.raises(remote.Refused, match="was not started by `live spawn` on box-1"):
+        spawn_remote.handle({"kind": kind, "tmux": name, "key": "Escape"}, "mac/user")
+
+
+def test_screen_shows_what_the_agent_shows(members):
+    answer = spawn_remote.handle({"kind": "agent-screen", "tmux": "claude-hired", "lines": 2}, "mac/user")
+    assert answer["screen"] == "line 29\nline 30"
+
+
+@pytest.mark.parametrize("key", ["Enter", "y", "C-c", None])
+def test_press_takes_no_key_that_could_approve_or_type(members, key):
+    with pytest.raises(remote.Refused, match="only Escape"):
+        spawn_remote.handle({"kind": "agent-press", "tmux": "claude-hired", "key": key}, "mac/user")
+
+
+def test_press_refuses_a_prompt_with_escape(members):
+    spawn_remote.handle({"kind": "agent-press", "tmux": "claude-hired", "key": "Escape"}, "mac/user")
+    assert members.pressed == [("claude-hired", "Escape")]
+
+
+def test_press_holds_the_registry_so_the_session_cannot_change_hands_first(members, monkeypatch):
+    held = []
+
+    def press(name, key):
+        with spawn.registry_path().with_name("spawned.lock").open("a") as other:
+            try:
+                spawn.fcntl.flock(other, spawn.fcntl.LOCK_EX | spawn.fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+    monkeypatch.setattr(spawn, "press", press)
+    spawn_remote.handle({"kind": "agent-press", "tmux": "claude-hired", "key": "Escape"}, "mac/user")
+    assert held == [True]
+
+
+def _listed(**fields):
+    return spawn_remote.handle({"kind": "agents", **fields}, "mac/user")
+
+
+def test_agents_lists_the_swarms_members_on_this_machine(members):
+    rows = _listed(swarm="ab12cd")["rows"]
+    assert sorted(row["tmux"] for row in rows if row["node"] == "box-1") == ["claude-hired", "swarm-ab12cd-2-claude"]
+
+
+def test_agents_lists_every_recorded_agent_without_a_swarm(members):
+    assert len(_listed()["rows"]) == 4
+
+
+def test_agents_gives_addresses_other_machines_write_to(members):
+    assert _listed(swarm="ab12cd")["rows"][0]["address"] == "box-1/claude:swarm-ab12cd-2-claude"
+
+
+def test_agents_names_the_machine_of_a_member_hired_elsewhere_and_nothing_else(members):
+    assert [row for row in _listed(swarm="ab12cd")["rows"] if row["node"] != "box-1"] == [
+        {"tmux": "box-2:claude-far", "node": "box-2", "swarm": "ab12cd"}]
+
+
+def test_agents_never_lists_a_session_spawn_did_not_record(members):
+    assert "users-own-session" not in [row["tmux"] for row in _listed()["rows"]]
+
+
+def test_agents_says_an_ended_agent_is_not_running(members):
+    del members.screens["claude-hired"]
+    assert {row["tmux"]: row.get("running") for row in _listed(swarm="ab12cd")["rows"]}["claude-hired"] is False
+
+
+def test_agents_carries_no_screen_unless_asked(members):
+    assert _listed(swarm="ab12cd")["rows"][0]["screen"] == ""
+
+
+def test_agents_carries_the_foot_of_each_screen(members):
+    assert _listed(swarm="ab12cd", lines=500)["rows"][0]["screen"].splitlines()[0] == "line 19"
+
+
+def test_agents_marks_a_screen_that_changed_above_the_lines_it_carries(members):
+    before = _listed(swarm="ab12cd", lines=2)["rows"][0]["mark"]
+    members.screens["swarm-ab12cd-2-claude"] = "changed\n" + members.screens["swarm-ab12cd-2-claude"]
+    assert _listed(swarm="ab12cd", lines=2)["rows"][0]["mark"] != before
+
+
+def test_a_machine_nobody_watches_has_no_active_time(members):
+    assert _listed(swarm="ab12cd")["active_ago"] is None
+
+
+def test_a_watcher_that_says_the_swarm_works_is_remembered(members):
+    _listed(swarm="ab12cd", active=True)
+    assert spawn_remote.active_ago() < 5
+
+
+@pytest.mark.parametrize(("address", "node", "full"), [
+    ("claude:c1", "mac", "mac/claude:c1"), ("box-1/claude:c1", "mac", "box-1/claude:c1"), ("claude:c1", "", "claude:c1"),
+    ("", "mac", "")], ids=["local", "already-full", "no-relay", "none"])
+def test_qualify(address, node, full):
+    assert spawn_remote.qualify(address, node) == full
+
+
+@pytest.mark.parametrize(("address", "local"), [("box-1/claude:c1", "claude:c1"), ("box-2/claude:c1", "box-2/claude:c1"),
+                                                ("claude:c1", "claude:c1")], ids=["own-node", "other-node", "plain"])
+def test_local_address(box, address, local):
+    assert spawn_remote.local_address(address) == local
+
+
+# --- the machine that asks ---
+
+
+@pytest.fixture
+def mac(monkeypatch):
+    """This machine as node `mac`; `asked` are the requests it sent, `answers[(node, kind)]` what comes back."""
+    monkeypatch.setattr(router, "node_name", lambda: "mac")
+    monkeypatch.setattr(router, "list_all", lambda harness=None: [])
+
+    class Relay:
+        def __init__(self):
+            self.asked, self.answers = [], {}
+
+        def call(self, node, kind, timeout=60, **fields):
+            self.asked.append((node, kind, fields))
+            answer = self.answers.get((node, kind), {})
+            if isinstance(answer, Exception):
+                raise answer
+            return answer(fields) if callable(answer) else answer
+    relay = Relay()
+    monkeypatch.setattr(remote, "call", relay.call)
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: False)
+    return relay
+
+
+def _ask_start(swarm_id=""):
+    return spawn_remote.start("box-1", "claude", [], "brief", "/w", "yolo", "mac/claude:c1", swarm_id, "claude-w-1a2b", 60)
+
+
+REGISTERED = {"node": "box-1", "tmux": "claude-w-1a2b", "address": "box-1/claude:new", "state": "registered", "screen": ""}
+
+
+def test_start_tells_the_other_machine_the_start_time_it_records(mac):
+    mac.answers[("box-1", "agent-start")] = REGISTERED
+    _ask_start()
+    assert mac.asked[0][2]["started"] == spawn.load_registry()["box-1:claude-w-1a2b"].started
+
+
+def test_start_refuses_a_name_this_machine_already_points_at(mac):
+    spawn.record(spawn.Spawned("box-1:claude-w-1a2b", "claude", "/w", "box-1/claude:first", started=1.0))
+    with pytest.raises(spawn.NameTaken):
+        _ask_start()
+    assert mac.asked == []
+
+
+def test_a_refused_name_keeps_the_agent_that_has_it(mac):
+    spawn.record(spawn.Spawned("box-1:claude-w-1a2b", "claude", "/w", "box-1/claude:first", started=1.0))
+    with pytest.raises(spawn.NameTaken):
+        _ask_start()
+    assert spawn.load_registry()["box-1:claude-w-1a2b"].address == "box-1/claude:first"
+
+
+def test_a_start_answered_after_a_listing_dropped_its_row_is_recorded_again(mac):
+    mac.answers[("box-1", "agent-start")] = lambda fields: spawn_remote.forget(
+        {"box-1:claude-w-1a2b": fields["started"]}) or REGISTERED
+    _ask_start()
+    assert "box-1:claude-w-1a2b" in spawn.load_registry()
+
+
+def test_start_asks_the_other_machine_under_the_name_this_one_chose(mac):
+    mac.answers[("box-1", "agent-start")] = REGISTERED
+    _ask_start()
+    assert mac.asked[0][2]["tmux"] == "claude-w-1a2b"
+
+
+def test_start_records_a_pointer_with_the_agents_address(mac):
+    mac.answers[("box-1", "agent-start")] = REGISTERED
+    _ask_start()
+    assert spawn.load_registry()["box-1:claude-w-1a2b"].address == "box-1/claude:new"
+
+
+def test_a_refused_start_leaves_no_pointer(mac):
+    mac.answers[("box-1", "agent-start")] = remote.Refused("claude has no login on box-1")
+    with pytest.raises(remote.Refused):
+        _ask_start()
+    assert spawn.load_registry() == {}
+
+
+def test_a_late_answer_does_not_overwrite_the_agent_that_took_the_name_since(mac):
+    def answer(fields):
+        with spawn.changing() as registry:
+            registry["box-1:claude-w-1a2b"] = spawn.Spawned("box-1:claude-w-1a2b", "claude", "/w", "box-1/claude:later",
+                                                            started=fields["started"] + 10)
+        return REGISTERED
+    mac.answers[("box-1", "agent-start")] = answer
+    _ask_start()
+    assert spawn.load_registry()["box-1:claude-w-1a2b"].address == "box-1/claude:later"
+
+
+def test_an_unanswered_start_keeps_its_pointer_since_the_agent_may_run(mac):
+    mac.answers[("box-1", "agent-start")] = remote.Unreachable("box-1 did not answer")
+    with pytest.raises(remote.Unreachable):
+        _ask_start()
+    assert "box-1:claude-w-1a2b" in spawn.load_registry()
+
+
+def test_an_agent_that_did_not_register_there_raises_with_its_screen(mac):
+    mac.answers[("box-1", "agent-start")] = {**REGISTERED, "address": "", "state": "running", "screen": "Trust this folder?"}
+    with pytest.raises(spawn.NotRegistered) as raised:
+        _ask_start()
+    assert raised.value.screen == "Trust this folder?"
+
+
+def test_an_agent_that_did_not_register_there_says_where(mac):
+    mac.answers[("box-1", "agent-start")] = {**REGISTERED, "address": "", "state": "exited"}
+    with pytest.raises(spawn.NotRegistered, match="claude exited on box-1 but did not register"):
+        _ask_start()
+
+
+@pytest.fixture
+def pointers(mac):
+    """A swarm with one member here, two on box-1 and one on box-2."""
+    for name, address in (("swarm-ab12cd-1-claude", "claude:lead"), ("box-1:swarm-ab12cd-2-claude", "box-1/claude:m2"),
+                          ("box-1:swarm-ab12cd-3-codex", "box-1/codex:m3"), ("box-2:swarm-ab12cd-4-claude", "box-2/claude:m4")):
+        spawn.record(spawn.Spawned(name, "claude", "/w", address, "claude:boss", 5.0, None, "ab12cd"))
+    return mac
+
+
+def test_stop_asks_the_agents_machine_by_its_session_there(pointers):
+    spawn_remote.stop(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"])
+    assert pointers.asked == [("box-1", "agent-stop", {"tmux": "swarm-ab12cd-2-claude", "started": 5.0})]
+
+
+def test_stop_forgets_the_pointer(pointers):
+    spawn_remote.stop(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"])
+    assert "box-1:swarm-ab12cd-2-claude" not in spawn.load_registry()
+
+
+def test_stop_says_whether_the_agent_was_running(pointers):
+    pointers.answers[("box-1", "agent-stop")] = {"stopped": [{"tmux": "swarm-ab12cd-2-claude", "was_running": True}]}
+    assert spawn_remote.stop(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"]) is True
+
+
+def test_stop_forgets_an_agent_whose_machine_left_the_relay(pointers):
+    pointers.answers[("box-1", "agent-stop")] = remote.Gone("box-1 is no longer on the relay")
+    spawn_remote.stop(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"])
+    assert "box-1:swarm-ab12cd-2-claude" not in spawn.load_registry()
+
+
+@pytest.mark.parametrize("error", [remote.Unreachable("no answer"), remote.Refused("box-1 does not accept this request")],
+                         ids=["no-answer", "refused"])
+def test_stop_keeps_the_pointer_of_an_agent_that_may_still_run(pointers, error):
+    pointers.answers[("box-1", "agent-stop")] = error
+    with pytest.raises(type(error)):
+        spawn_remote.stop(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"])
+    assert "box-1:swarm-ab12cd-2-claude" in spawn.load_registry()
+
+
+def test_stop_swarm_asks_each_machine_once(pointers):
+    spawn_remote.stop_swarm("ab12cd", {"box-1", "box-2"})
+    assert sorted(node for node, _, _ in pointers.asked) == ["box-1", "box-2"]
+
+
+def test_stop_swarm_follows_the_machines_a_member_hired_onto(pointers):
+    pointers.answers[("box-1", "agent-stop")] = {"stopped": [], "elsewhere": ["box-3", "mac"]}
+    spawn_remote.stop_swarm("ab12cd", {"box-1"})
+    assert [node for node, _, _ in pointers.asked] == ["box-1", "box-3"]
+
+
+def test_stop_swarm_returns_what_each_machine_stopped(pointers):
+    pointers.answers[("box-2", "agent-stop")] = {"stopped": [{"tmux": "swarm-ab12cd-4-claude", "address": "box-2/claude:m4",
+                                                              "was_running": True}]}
+    assert spawn_remote.stop_swarm("ab12cd", {"box-2"})[0] == [{"tmux": "box-2:swarm-ab12cd-4-claude", "node": "box-2",
+                                                                 "address": "box-2/claude:m4", "was_running": True}]
+
+
+def test_stop_swarm_forgets_an_agent_the_machine_stopped_that_this_one_did_not_know(pointers):
+    spawn.record(spawn.Spawned("box-2:claude-hired", "claude", "/w", "", started=7.0, swarm=""))
+    pointers.answers[("box-2", "agent-stop")] = {"stopped": [{"tmux": "claude-hired", "started": 7.0, "was_running": True}]}
+    spawn_remote.stop_swarm("ab12cd", {"box-2"})
+    assert "box-2:claude-hired" not in spawn.load_registry()
+
+
+def test_stop_swarm_forgets_the_pointers_of_a_machine_that_stopped(pointers):
+    spawn_remote.stop_swarm("ab12cd", {"box-1"})
+    assert sorted(spawn.load_registry()) == ["box-2:swarm-ab12cd-4-claude", "swarm-ab12cd-1-claude"]
+
+
+def test_stop_swarm_keeps_the_pointer_of_an_agent_started_while_it_asked(pointers):
+    pointers.answers[("box-1", "agent-stop")] = lambda fields: spawn.record(spawn.Spawned(
+        "box-1:claude-late", "claude", "/w", "", started=9.0, swarm="ab12cd")) or {"stopped": []}
+    spawn_remote.stop_swarm("ab12cd", {"box-1"})
+    assert "box-1:claude-late" in spawn.load_registry()
+
+
+def test_stop_swarm_names_the_machines_it_did_not_ask(pointers, monkeypatch):
+    monkeypatch.setattr(spawn_remote, "MAX_NODES", 1)
+    assert "more than 1 machines" in list(spawn_remote.stop_swarm("ab12cd", {"box-1", "box-2"})[1].values())[0]
+
+
+def test_stop_swarm_names_a_machine_that_did_not_answer(pointers):
+    pointers.answers[("box-1", "agent-stop")] = remote.Unreachable("box-1 did not answer within 20s")
+    assert spawn_remote.stop_swarm("ab12cd", {"box-1", "box-2"})[1] == {"box-1": "box-1 did not answer within 20s"}
+
+
+def test_stop_swarm_keeps_the_pointers_of_a_machine_that_did_not_answer(pointers):
+    pointers.answers[("box-1", "agent-stop")] = remote.Unreachable("no answer")
+    spawn_remote.stop_swarm("ab12cd", {"box-1"})
+    assert "box-1:swarm-ab12cd-2-claude" in spawn.load_registry()
+
+
+def _there(name, node="box-1", **fields):
+    return {"tmux": name, "node": node, "harness": "claude", "cwd": "/w", "address": f"{node}/claude:{name}", "by": "",
+            "started": 5.0, "swarm": "ab12cd", "running": True, "attached": False, "screen": "❯ ", "mark": "m1", **fields}
+
+
+BOX1 = {"node": "box-1", "rows": [_there("swarm-ab12cd-2-claude"), _there("swarm-ab12cd-3-codex")]}
+BOX2 = {"node": "box-2", "rows": [_there("swarm-ab12cd-4-claude", "box-2")]}
+
+
+def test_survey_lists_every_member_on_every_machine(pointers):
+    pointers.answers.update({("box-1", "agents"): BOX1, ("box-2", "agents"): BOX2})
+    assert len(spawn_remote.survey("ab12cd")[0]) == 4
+
+
+def test_survey_shows_what_a_member_on_another_machine_shows(pointers):
+    pointers.answers.update({("box-1", "agents"): BOX1, ("box-2", "agents"): BOX2})
+    assert spawn_remote.survey("ab12cd")[1]["box-1:swarm-ab12cd-2-claude"] == spawn_remote.Look(True, False, "❯ ", "m1")
+
+
+def test_survey_looks_at_a_member_on_this_machine_in_tmux(pointers):
+    pointers.answers.update({("box-1", "agents"): BOX1, ("box-2", "agents"): BOX2})
+    assert spawn_remote.survey("ab12cd")[1]["swarm-ab12cd-1-claude"] == spawn_remote.Look(False)
+
+
+def test_survey_knows_nothing_of_members_whose_machine_did_not_answer(pointers):
+    pointers.answers.update({("box-1", "agents"): remote.Unreachable("cut"), ("box-2", "agents"): BOX2})
+    assert spawn_remote.survey("ab12cd")[1]["box-1:swarm-ab12cd-2-claude"] is None
+
+
+def test_survey_keeps_the_members_of_a_machine_that_did_not_answer(pointers):
+    pointers.answers.update({("box-1", "agents"): remote.Unreachable("cut"), ("box-2", "agents"): BOX2})
+    spawn_remote.survey("ab12cd")
+    assert "box-1:swarm-ab12cd-2-claude" in spawn.load_registry()
+
+
+def test_survey_says_members_of_a_machine_that_left_the_relay_do_not_run(pointers):
+    pointers.answers.update({("box-1", "agents"): remote.Gone("gone"), ("box-2", "agents"): BOX2})
+    assert spawn_remote.survey("ab12cd")[1]["box-1:swarm-ab12cd-2-claude"] == spawn_remote.Look(False)
+
+
+def test_survey_records_an_agent_a_member_hired_on_its_machine(pointers):
+    pointers.answers.update({("box-1", "agents"): {"node": "box-1", "rows": [*BOX1["rows"], _there("claude-hired")]},
+                             ("box-2", "agents"): BOX2})
+    spawn_remote.survey("ab12cd")
+    assert spawn.load_registry()["box-1:claude-hired"].swarm == "ab12cd"
+
+
+def test_survey_forgets_a_member_that_was_stopped_on_its_machine(pointers):
+    pointers.answers.update({("box-1", "agents"): {"node": "box-1", "rows": [_there("swarm-ab12cd-2-claude")]},
+                             ("box-2", "agents"): BOX2})
+    spawn_remote.survey("ab12cd")
+    assert "box-1:swarm-ab12cd-3-codex" not in spawn.load_registry()
+
+
+def test_survey_takes_the_address_a_member_registered_under_since(pointers):
+    with spawn.changing() as registry:
+        registry["box-1:swarm-ab12cd-2-claude"].address = ""
+    pointers.answers.update({("box-1", "agents"): BOX1, ("box-2", "agents"): BOX2})
+    spawn_remote.survey("ab12cd")
+    assert spawn.load_registry()["box-1:swarm-ab12cd-2-claude"].address == "box-1/claude:swarm-ab12cd-2-claude"
+
+
+def test_survey_takes_the_agent_that_replaced_a_member_under_its_name(pointers):
+    pointers.answers.update({("box-2", "agents"): BOX2, ("box-1", "agents"): {"node": "box-1", "rows": [
+        _there("swarm-ab12cd-2-claude", started=8.0, address="box-1/claude:second"), _there("swarm-ab12cd-3-codex")]}})
+    spawn_remote.survey("ab12cd")
+    assert spawn.load_registry()["box-1:swarm-ab12cd-2-claude"].address == "box-1/claude:second"
+
+
+def test_survey_follows_a_machine_a_member_hired_onto(pointers):
+    far = {"tmux": "box-3:claude-far", "node": "box-3", "swarm": "ab12cd"}
+    pointers.answers.update({("box-1", "agents"): {"node": "box-1", "rows": [*BOX1["rows"], far]}, ("box-2", "agents"): BOX2,
+                             ("box-3", "agents"): {"node": "box-3", "rows": [_there("claude-far", "box-3")]}})
+    spawn_remote.survey("ab12cd")
+    assert "box-3:claude-far" in spawn.load_registry()
+
+
+def test_survey_does_not_ask_this_machine_about_itself(pointers):
+    back = {"tmux": "mac:claude-back", "node": "mac", "swarm": "ab12cd"}
+    pointers.answers.update({("box-1", "agents"): {"node": "box-1", "rows": [*BOX1["rows"], back]}, ("box-2", "agents"): BOX2})
+    spawn_remote.survey("ab12cd")
+    assert "mac" not in [node for node, _, _ in pointers.asked]
+
+
+def test_survey_tells_each_machine_whether_the_swarm_still_works(pointers):
+    spawn_remote.survey("ab12cd", active=True)
+    assert all(fields["active"] is True for _, _, fields in pointers.asked)
+
+
+def test_survey_keeps_a_member_whose_start_is_still_on_its_way(pointers):
+    pointers.answers.update({("box-2", "agents"): BOX2, ("box-1", "agents"): lambda fields: spawn.record(spawn.Spawned(
+        "box-1:claude-starting", "claude", "/w", "", swarm="ab12cd", started=9.0)) or BOX1})
+    assert spawn_remote.survey("ab12cd")[1]["box-1:claude-starting"] is None
+
+
+def test_press_reaches_an_agent_on_another_machine(pointers):
+    spawn_remote.press(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"])
+    assert pointers.asked == [("box-1", "agent-press", {"tmux": "swarm-ab12cd-2-claude", "started": 5.0, "key": "Escape"})]
+
+
+def test_press_reports_a_machine_that_did_not_take_it(pointers):
+    pointers.answers[("box-1", "agent-press")] = remote.Unreachable("cut")
+    assert spawn_remote.press(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"]) is False

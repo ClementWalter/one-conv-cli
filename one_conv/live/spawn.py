@@ -19,23 +19,38 @@ answers "Continue without trusting": those hooks stay off for the agent and noth
 Codex's only flag for it, `--dangerously-bypass-hook-trust`, would run hooks nobody vetted.
 
 Every spawned agent is recorded in `spawned.json` under the live folder, keyed by its tmux session,
-so `live stop` can end it later and refuses to touch sessions it did not start.
+so `live stop` can end it later and refuses to touch sessions it did not start. Agents start side by
+side: tmux itself hands out the session name, the file changes under a lock, and a new session
+that runs in another spawn's pane is left to that spawn.
+
+An agent on another machine is recorded here as `NODE:session`, a name tmux cannot hold; that
+machine's own `spawned.json` is the truth about it (see spawn_remote.py).
 """
 
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
 
 from . import agy
 from .model import LiveSession, live_home
 
+try:
+    import fcntl
+except ImportError:  # No file locks on Windows, and no tmux either.
+    fcntl = None
+
 SPAWNABLE = ("claude", "codex", "cursor", "omp", "agy")
+# The command each harness runs as; cursor's agent CLI is `agent`.
+HARNESS_CLI = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "omp", "agy": "agy"}
 # The tools an agent needs to report, ask, follow its peers and share notes; the cloud account tools stay gated.
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
          "pack_conversations", "find_conversations", "board_topics", "board_read", "board_post", "board_search")
@@ -93,12 +108,16 @@ def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "as
     raise ValueError(f"cannot spawn {harness!r}")
 
 
-def with_reply_path(brief: str, sender: LiveSession | None) -> str:
-    """The brief, headed by who started the agent and where its reports go."""
+def with_reply_path(brief: str, sender: LiveSession | None, address: str = "") -> str:
+    """The brief, headed by who started the agent and where its reports go.
+
+    `address` is the sender's address as the agent must write it, when the agent runs on another machine.
+    """
     if sender is None or sender.id.startswith("?"):
         return brief
-    return (f"You were started by {sender.address} with `one-conv live spawn`. Send your reports and "
-            f"questions with the one-conv `send_message` tool to `{sender.address}`.\n\n{brief}")
+    address = address or sender.address
+    return (f"You were started by {address} with `one-conv live spawn`. Send your reports and "
+            f"questions with the one-conv `send_message` tool to `{address}`.\n\n{brief}")
 
 
 _STARTED_BY = re.compile(r"\s*You were started by (\S+) with `one-conv live spawn`\.")
@@ -177,14 +196,38 @@ def prepare_claude(cwd: str, path: Path | None = None) -> bool:
     return True
 
 
+class NameTaken(RuntimeError):
+    """tmux already runs a session of that name."""
+
+
 def start(name: str, cwd: str, command: Launch) -> None:
-    if command.argv[0] == "claude":
+    if Path(command.argv[0]).name == "claude":
         prepare_claude(cwd)
     env_flags = [part for key, value in command.env.items() for part in ("-e", f"{key}={value}")]
+    # tmux looks a command up on its server's PATH, which can be older than this process's: name the file itself.
+    program = shutil.which(command.argv[0], path=command.env.get("PATH")) or command.argv[0]
     # Several arguments after the options make tmux exec the command without a shell, so the brief needs no quoting.
-    result = _tmux("new-session", "-d", "-s", name, "-c", cwd, *env_flags, "--", *command.argv)
+    result = _tmux("new-session", "-d", "-s", name, "-c", cwd, *env_flags, "--", program, *command.argv[1:])
+    if result.returncode and "duplicate session" in result.stderr:
+        raise NameTaken(f"tmux session {name} exists already: pick another name")
     if result.returncode:
         raise RuntimeError(f"tmux could not start {shlex.join(command.argv[:1])}: {result.stderr.strip()}")
+
+
+def start_free(base: str, cwd: str, command: Launch) -> str:
+    """Start `command` in tmux session `base`, or `base-2`, `base-3`... when taken; returns the name it got.
+
+    tmux refuses a second session of one name, so two spawns that picked the same name both start.
+    """
+    name, suffix = base, 2
+    while True:
+        try:
+            start(name, cwd, command)
+            return name
+        except NameTaken:
+            if suffix > 99:
+                raise
+            name, suffix = f"{base}-{suffix}", suffix + 1
 
 
 def start_detached(name: str, argv: list[str]) -> None:
@@ -227,15 +270,36 @@ def _same_dir(left: str, right: str) -> bool:
     return bool(left) and os.path.realpath(left) == os.path.realpath(right)
 
 
+def other_pane(session: LiveSession, name: str) -> bool:
+    """Whether the session's process runs in a tmux session other than `name`: another spawn started it.
+
+    False when it runs in `name` or nothing tells: a session without a process id, or one outside tmux.
+    """
+    if not session.pid:
+        return False
+    panes = dict(line.split(" ", 1) for line in _tmux("list-panes", "-a", "-F", "#{pane_pid} #{session_name}")
+                 .stdout.splitlines() if " " in line)
+    pid = session.pid
+    for _ in range(16):
+        if str(pid) in panes:
+            return panes[str(pid)] != name
+        parent = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], check=False, capture_output=True,
+                                text=True).stdout.strip()
+        if not parent.isdigit() or int(parent) <= 1:
+            return False
+        pid = int(parent)
+    return False
+
+
 def wait_for(list_sessions: Callable[[], list[LiveSession]], before: set[str], cwd: str, timeout: float,
              alive: Callable[[], bool], poll: float = 1.0, sleep: Callable[[float], None] = time.sleep,
-             clock: Callable[[], float] = time.monotonic,
-             on_poll: Callable[[], None] = lambda: None) -> LiveSession | None:
-    """The first session that was not running before and works in `cwd`; None at timeout or once the pane is gone."""
+             clock: Callable[[], float] = time.monotonic, on_poll: Callable[[], None] = lambda: None,
+             accept: Callable[[LiveSession], bool] = lambda session: True) -> LiveSession | None:
+    """The first session that was not running before, works in `cwd` and is accepted; None at timeout or once the pane is gone."""
     deadline = clock() + timeout
     while True:
         for session in list_sessions():
-            if session.id not in before and _same_dir(session.cwd, cwd):
+            if session.id not in before and _same_dir(session.cwd, cwd) and accept(session):
                 return session
         if clock() >= deadline or not alive():
             return None
@@ -276,15 +340,37 @@ def load_registry() -> dict[str, Spawned]:
 def save_registry(registry: dict[str, Spawned]) -> None:
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f".spawned.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps({name: vars(row) for name, row in registry.items()}, indent=1))
     tmp.replace(path)
 
 
+@contextmanager
+def changing() -> Iterator[dict[str, Spawned]]:
+    """The registry as it is now, held locked while the caller changes it, then saved.
+
+    Every change goes through here: agents start and stop side by side, and a change made on a
+    copy read earlier would undo the others'.
+    """
+    path = registry_path().with_name("spawned.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = load_registry()
+        yield registry
+        save_registry(registry)
+
+
 def record(row: Spawned) -> None:
-    registry = load_registry()
-    registry[row.tmux] = row
-    save_registry(registry)
+    with changing() as registry:
+        registry[row.tmux] = row
+
+
+def node_of(name: str) -> str:
+    """The machine a recorded agent runs on, from its `NODE:session` name; empty for this one."""
+    node, sep, _ = name.partition(":")
+    return node if sep else ""
 
 
 def claim_addresses(registry: dict[str, Spawned], sessions: Callable[[str], list[LiveSession]]) -> None:
@@ -292,21 +378,25 @@ def claim_addresses(registry: dict[str, Spawned], sessions: Callable[[str], list
 
     An agent held on a prompt past the timeout registers once someone answers it; it is the
     session spawn did not see before the start, working in its folder and not yet claimed.
+    `registry` is brought up to date with the file.
     """
-    claimed = {row.address for row in registry.values() if row.address}
-    changed = False
-    for row in sorted(registry.values(), key=lambda row: row.started):
-        if row.address or row.before is None or not tmux_taken(row.tmux):
-            continue
-        seen = set(row.before)
-        session = next((session for session in sessions(row.harness) if session.id not in seen
-                        and session.address not in claimed and _same_dir(session.cwd, row.cwd)), None)
-        if session:
-            row.address = session.address
-            claimed.add(session.address)
-            changed = True
-    if changed:
-        save_registry(registry)
+    waiting = [row for row in registry.values() if not row.address and row.before is not None and not node_of(row.tmux)]
+    if not any(tmux_taken(row.tmux) for row in waiting):
+        return
+    with changing() as fresh:
+        claimed = {row.address for row in fresh.values() if row.address}
+        for row in sorted(fresh.values(), key=lambda row: row.started):
+            if row.address or row.before is None or node_of(row.tmux) or not tmux_taken(row.tmux):
+                continue
+            seen = set(row.before)
+            session = next((session for session in sessions(row.harness) if session.id not in seen
+                            and session.address not in claimed and _same_dir(session.cwd, row.cwd)
+                            and not other_pane(session, row.tmux)), None)
+            if session:
+                row.address = session.address
+                claimed.add(session.address)
+        registry.clear()
+        registry.update(fresh)
 
 
 def find(target: str, registry: dict[str, Spawned], resolved: str | None) -> list[Spawned]:
@@ -321,13 +411,120 @@ def find(target: str, registry: dict[str, Spawned], resolved: str | None) -> lis
 
 
 def stop(row: Spawned) -> bool:
-    """Kill the agent's tmux session and forget it; False when the session had already ended."""
-    running = tmux_taken(row.tmux)
-    if running:
-        result = _tmux("kill-session", "-t", f"={row.tmux}")
-        if result.returncode:
-            raise RuntimeError(f"tmux could not stop {row.tmux}: {result.stderr.strip()}")
-    registry = load_registry()
-    registry.pop(row.tmux, None)
-    save_registry(registry)
+    """Kill the agent's tmux session and forget it; False when the session had already ended.
+
+    A row that is no longer recorded was stopped already: a session of its name now is another agent's.
+    """
+    with changing() as registry:
+        current = registry.get(row.tmux)
+        if current is None or current.started != row.started:
+            return False
+        running = tmux_taken(row.tmux)
+        if running:
+            result = _tmux("kill-session", "-t", f"={row.tmux}")
+            if result.returncode:
+                raise RuntimeError(f"tmux could not stop {row.tmux}: {result.stderr.strip()}")
+        del registry[row.tmux]
     return running
+
+
+class NotRegistered(RuntimeError):
+    """An agent that started but is not a live session yet; `row` stays recorded so it can be stopped."""
+
+    def __init__(self, row: Spawned, timeout: float, running: bool, screen_text: str, where: str = ""):
+        self.row, self.running, self.screen = row, running, screen_text
+        state = "is still running" if running else "exited"
+        login = no_login(row.harness, screen_text)
+        super().__init__(f"{row.harness} {state}{where} but did not register within {timeout:g}s"
+                         + (f": it has no login{where} ({login})" if login else ""))
+
+
+class NoLogin(RuntimeError):
+    """An agent that registered but cannot take a turn: its harness is not logged in. It was stopped."""
+
+
+# Per harness: the lines of its own interface that say it has no login, and the command that logs it in.
+# Claude Code's status line ends on the notice; Codex shows its sign-in menu instead of a prompt.
+NO_LOGIN = {"claude": (re.compile(r"Not logged in · run /login\s*$", re.MULTILINE), "claude auth login"),
+            "codex": (re.compile(r"^\s*>?\s*1\. Sign in with ChatGPT\s*$(?s:.*)^\s*>?\s*2\. Sign in with Device Code\s*$",
+                                 re.MULTILINE), "codex login --device-auth")}
+# Lines at the bottom of a screen that are the harness's interface; a brief shows higher up.
+INTERFACE_LINES = 12
+# How long a registered agent gets to show that its first turn runs, or that it has no login.
+FIRST_TURN_SECONDS = 6.0
+_TURN_RUNS = re.compile(r"\besc to interrupt\b", re.IGNORECASE)
+
+
+def no_login(harness: str, text: str) -> str:
+    """The command that logs `harness` in when the bottom of screen `text` says it has no login; empty otherwise."""
+    marker = NO_LOGIN.get(harness)
+    bottom = "\n".join([line for line in text.splitlines() if line.strip()][-INTERFACE_LINES:])
+    return marker[1] if marker and not _TURN_RUNS.search(bottom) and marker[0].search(bottom) else ""
+
+
+def first_turn_login(name: str, harness: str, wait: float = FIRST_TURN_SECONDS,
+                     sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> str:
+    """The login command once a registered agent's screen says it has no login; empty once its turn runs or `wait` passed.
+
+    A session registers and takes messages without a login, and answers each with the login notice.
+    """
+    if harness not in NO_LOGIN:
+        return ""
+    deadline = clock() + wait
+    while True:
+        text = screen(name, lines=40)
+        if login := no_login(harness, text):
+            return login
+        if _TURN_RUNS.search(text) or clock() >= deadline:
+            return ""
+        sleep(0.5)
+
+
+def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: float, by: str = "", swarm_id: str = "",
+                exact_name: bool = False, started: float | None = None) -> tuple[Spawned, LiveSession]:
+    """Start `command` in tmux, record it for `live stop`, and wait for its live session.
+
+    The tmux session is `name`, numbered when taken unless `exact_name`. `started` is the time the
+    row is recorded with: with the name, it tells this agent from a later one of the same name.
+    RuntimeError when tmux cannot start it, NotRegistered when it does not register within
+    `timeout` seconds, NoLogin when it registers without a login.
+    """
+    from . import router
+    adapter = router.ADAPTERS[harness]
+    before = {session.id for session in adapter.list_sessions()}
+    # Started and recorded under one lock: a `live stop` of an older agent of that name never meets this session.
+    with changing() as registry:
+        if exact_name:
+            start(name, cwd, command)
+        else:
+            name = start_free(name, cwd, command)
+        # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
+        row = registry[name] = Spawned(name, harness, cwd, "", by, started or time.time(), sorted(before), swarm_id)
+
+    def claim(session: LiveSession) -> bool:
+        """Take the session for this agent, unless an agent started at the same time owns it."""
+        if other_pane(session, name):
+            return False
+        with changing() as registry:
+            current = registry.get(name)
+            # A `live stop` during the wait removed the row, and the name may be another agent's since.
+            if current is None or current.started != row.started:
+                return False
+            # `claim_addresses` may have given this row its session already.
+            if current.address not in ("", session.address):
+                return False
+            if any(other.address == session.address for key, other in registry.items() if key != name):
+                return False
+            row.address = session.address
+            registry[name] = row
+        return True
+
+    session = wait_for(adapter.list_sessions, before, cwd, timeout, lambda: tmux_taken(name),
+                       on_poll=prompt_answerer(name, harness), accept=claim)
+    if session is None:
+        raise NotRegistered(row, timeout, tmux_taken(name), screen(name))
+    if login := first_turn_login(name, harness):
+        stop(row)
+        raise NoLogin(f"{harness} has no login on this machine, so the agent was stopped: log it in with `{login}`")
+    send_inbox_brief(command, session, adapter.deliver)
+    return row, session

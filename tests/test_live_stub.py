@@ -83,6 +83,27 @@ def test_a_question_in_a_spawn_brief_is_answered_to_the_spawner():
     assert stub.asked(spawn.with_reply_path(stub.question(WORD), ASKER)) == ("claude:asker", WORD)
 
 
+def test_the_program_itself_answers_its_brief(running, tmp_path):
+    """Run as `claude`, in its own environment: the answer reaches the session that started it."""
+    brief = spawn.with_reply_path(stub.question(WORD), running.session)
+    program = subprocess.Popen([str(stub.BINARY), "--", brief], cwd=tmp_path, stdout=subprocess.DEVNULL)
+    try:
+        assert until(lambda: f"\\n{stub.answer(WORD)}\\n" in claude.stored_transcript("stub-1").read_text())
+    finally:
+        program.terminate()
+        program.wait(timeout=20)
+
+
+def test_a_failed_answer_leaves_the_session_running(tmp_path):
+    def broken(*_, **__):
+        raise ModuleNotFoundError("click")
+    session = stub.Stub("stub-1", str(tmp_path), send=broken)
+    session.receive(envelope(stub.question(WORD), ASKER))
+    text = session.transcript.read_text()
+    session.close()
+    assert "could not answer claude:asker: ModuleNotFoundError" in text
+
+
 def test_a_closed_stub_is_no_longer_listed(tmp_path):
     stub.Stub("stub-1", str(tmp_path)).close()
     assert claude.list_sessions() == []

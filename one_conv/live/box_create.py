@@ -1,58 +1,163 @@
-"""New boxes on demand: rent a Coder workspace, install what agents need, join it to the relay, send it code.
+"""New boxes on demand: rent a Coder workspace, install what agents need, join it to the relay.
 
 `live box create` goes from nothing to a node `live spawn --on NODE` can use. Every step can be run
-again: a box whose setup stopped halfway is finished by creating it once more. Logins stay a person's
-job, unless the box gets them as `op://` references (`box.Box.env`).
+again: a box whose setup stopped halfway is finished by creating it once more. The box runs the very
+one-conv of the machine that creates it, uncommitted changes included. Logins stay a person's job,
+unless the box gets them as `op://` references (`box.Box.env`).
+
+A machine without a Coder login asks one that has it, over the relay (`remote.broker`); `handle_remote`
+is that machine's side. A request names a box and nothing else: template, variables and folders are
+the renting machine's own.
 """
 
+import dataclasses
+import fcntl
+import logging
 import re
+import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
-from . import box, box_setup, bridge, invite
+from .. import update_check
+from . import box, box_setup, bridge, check, hubclient, invite, nodes, service, snapshot
+
+logger = logging.getLogger(__name__)
 
 SETUP_TIMEOUT = 1200.0
 JOIN_TIMEOUT = 300.0
-SEND_TIMEOUT = 1200.0
+# A bridge polls within seconds of its start; a VM boots in about a minute.
+ONLINE_SECONDS = 180.0
+# A poll this recent says the bridge runs now; the relay calls a node online for 60 s after its last one.
+FRESH_SECONDS = 30.0
+# The relay refuses to revoke a node until its last poll is this old.
+LEASE_SECONDS = 60.0
+CREATE_SECONDS = 1200.0
+CHECK_SECONDS = 1200.0
+# What `live box check` exits with; UNPROVEN is a box with no other one online to message.
+READY, FAILED, UNPROVEN = 0, 1, 3
 # A name both the relay (a node) and Coder (a workspace) accept.
 NAME = re.compile(r"[a-z0-9](?:-?[a-z0-9]){0,31}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
 # Per harness: the check that it is logged in, how a person logs it in, and the variables that replace a login.
 LOGINS = {
     "claude": ("claude auth status", "claude auth login", ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")),
-    "codex": ("codex login status", "codex login --device-auth", ()),
+    "codex": ("codex login status", "codex login --device-auth", ("CODEX_ACCESS_TOKEN",)),
 }
+Say = Callable[[str], None]
 
 
-def rent(name: str, template: str, parameters: tuple[str, ...], run=subprocess.run) -> box.Box:
-    """Create Coder workspace `name`; BoxError when one of that name exists already."""
+def _quiet(line: str) -> None:
+    """Drops progress nobody reads."""
+
+
+def check_name(name: str) -> None:
     if not NAME.fullmatch(name) or len(name) > 32:
         raise box.BoxError(f"{name!r} is not a box name: use lowercase letters, digits and single dashes, 32 at most")
-    owned = lambda: [server for server in box.workspaces(run) if server.endswith(f"/{name}")]
-    if owned():
+
+
+def owned(name: str, run=subprocess.run) -> str:
+    """`owner/name` of this login's workspace called `name`; empty when there is none."""
+    return next((server for server in box.workspaces(run) if server.endswith(f"/{name}")), "")
+
+
+def rent(name: str, defaults: box.Defaults, by: str = "", run=subprocess.run) -> box.Box:
+    """Create Coder workspace `name` and register it; BoxError when one of that name exists already."""
+    check_name(name)
+    client = relay()
+    if any(row["node"] == name for row in relay_nodes(client)):
+        raise box.BoxError(f"{name} is already a node on the relay: pick another name")
+    if server := owned(name, run):
+        if box.workspaces(run).get(server) != box.RUNNING:
+            raise box.BoxError(f"a Coder workspace named {name} exists already and does not run yet: another machine or "
+                               "session may be creating it. Pick another name")
         raise box.BoxError(f"a Coder workspace named {name} exists already: pick another name, or register it with "
-                           f"`one-conv live box add {name} --coder {owned()[0]}`")
-    values = [part for parameter in parameters for part in ("--parameter", parameter)]
-    box.coder("create", name, "--template", template, "--use-parameter-defaults", *values, "--yes", run=run)
-    servers = owned()
-    if not servers:
+                           f"`one-conv live box add {name} --coder {server} --yes`")
+    try:
+        box.coder("create", name, "--template", defaults.template, "--use-parameter-defaults",
+                  "--stop-after", box.STOP_AFTER, "--yes", run=run)
+    finally:
+        # A build that failed halfway leaves a workspace behind, which only a registered box can delete.
+        if server := owned(name, run):
+            item = box.Box(node=name, provider="coder", server=server, zone="", env=dict(defaults.env),
+                           op_account=defaults.op_account, by=by)
+            with box.editing() as boxes:
+                boxes[name] = item
+    if not server:
         raise box.BoxError(f"coder created {name} but does not list it")
-    return box.Box(node=name, provider="coder", server=servers[0], zone="")
+    return item
+
+
+def own_version() -> str:
+    """The commit of the one-conv that runs here, uncommitted changes included; empty for a copy without git."""
+    if not (update_check.ROOT / ".git").exists():
+        return ""
+    try:
+        return check.from_working_tree(check.repo_at(str(update_check.ROOT))).commit
+    except (check.CheckError, snapshot.SnapshotError) as error:
+        raise box.BoxError(f"this machine's one-conv cannot be packed: {error}") from None
+
+
+def send_one_conv(item: box.Box) -> bool:
+    """Give the box this machine's one-conv; True when it had another version or none."""
+    commit = own_version()
+    if not commit:
+        return False
+    with tempfile.TemporaryFile() as bundle:
+        made = subprocess.run(["git", "-C", str(update_check.ROOT), "bundle", "create", "-", check.REFS + commit[:12]],
+                              check=False, stdout=bundle, stderr=subprocess.PIPE, text=True, timeout=300)
+        if made.returncode:
+            raise box.BoxError(f"git could not bundle one-conv: {made.stderr.strip()[-300:]}")
+        bundle.seek(0)
+        return "changed" in box.checked(item, "installing one-conv", "bash -c " + box.shlex.quote(box_setup.one_conv_script(commit)),
+                                        timeout=SETUP_TIMEOUT, stdin=bundle)
+
+
+def codex_version() -> str:
+    """The Codex version here, for the box to have the same; empty without Codex."""
+    if shutil.which("codex") is None:
+        return ""
+    found = subprocess.run(["codex", "--version"], check=False, capture_output=True, text=True, timeout=30).stdout.split()
+    return found[-1] if found and re.fullmatch(r"\d+\.\d+\.\d+", found[-1]) else ""
 
 
 def install(item: box.Box) -> str:
-    """Install the base tools as the box's user; returns their versions."""
-    box.checked(item, "installing system packages", "sudo -n bash -s", timeout=SETUP_TIMEOUT,
-                stdin=box_setup.packages_script() + box_setup.linger_script())
-    return box.checked(item, "installing the agents", "bash -s", timeout=SETUP_TIMEOUT,
-                       stdin=box_setup.user_script(*box_setup.git_identity()))
+    """Install the base tools as the box's user, with this machine's one-conv; returns their versions."""
+    packages = lambda: box.checked(item, "installing system packages", "sudo -n bash -s", timeout=SETUP_TIMEOUT,
+                                   stdin=box_setup.packages_script() + box_setup.linger_script())
+
+    def tools() -> None:
+        send_one_conv(item)
+        box.checked(item, "installing the agents", "bash -s", timeout=SETUP_TIMEOUT,
+                    stdin=box_setup.tools_script(*box_setup.git_identity()))
+    # The tools need git and curl; an image that has them installs everything at once.
+    if box.run_on(item, "command -v git curl >/dev/null").returncode:
+        packages()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for step in [pool.submit(packages), pool.submit(tools)]:
+            step.result()
+    return box.checked(item, "installing Codex", "bash -s", timeout=SETUP_TIMEOUT, stdin=box_setup.codex_script(codex_version()))
 
 
 def joined(item: box.Box) -> bool:
-    """Whether the box's bridge already runs as its node."""
+    """Whether the box already holds a relay token as its node, its bridge running or not."""
     result = box.run_on(item, "one-conv live serve --status", timeout=60)
-    return result.returncode == 0 and re.search(rf"\b{re.escape(item.node)}\b", result.stdout) is not None
+    return result.returncode == 0 and re.match(rf"(?:not )?running: node {re.escape(item.node)} ", result.stdout) is not None
+
+
+def relay() -> hubclient.HubClient:
+    try:
+        client = hubclient.configured()
+    except hubclient.HubRefused as error:
+        raise box.BoxError(str(error)) from None
+    if client is None:
+        raise box.BoxError("this machine is not on a relay, so no box can join it: run `one-conv live join` first")
+    return client
 
 
 def join(item: box.Box, replace: bool = False) -> None:
@@ -66,29 +171,420 @@ def join(item: box.Box, replace: bool = False) -> None:
             made = invite.create(url, saved["token"], item.node, invite.parse_ttl(invite.DEFAULT_TTL), replace)
     except (invite.InviteError, ValueError, RuntimeError) as error:
         raise box.BoxError(f"no invite for {item.node}: {error}") from None
-    # Over stdin: a command line shows in the box's process list.
+    # Over stdin: a command line shows in the process list of both machines.
     box.checked(item, "joining the relay", timeout=JOIN_TIMEOUT,
-                command=f'IFS= read -r code && one-conv live join "$code" --hub-port {int(port)} --accept-teleport --yes',
+                command=f"one-conv live join - --hub-port {int(port)} --accept-teleport --yes",
                 stdin=invite.format_invite(saved["hub"], made["node"], made["code"]) + "\n")
 
 
+def restart_bridge(item: box.Box) -> None:
+    """Point the box's harnesses and its bridge service at the one-conv installed there now, and restart the bridge."""
+    box.checked(item, "restarting the bridge", timeout=JOIN_TIMEOUT,
+                command="one-conv live install --yes && one-conv live serve --install --yes")
+
+
+class NotPolling(box.BoxError):
+    """The relay answers this machine, but the box's bridge stays silent."""
+
+
+def relay_nodes(client: hubclient.HubClient) -> list[dict]:
+    try:
+        return nodes.listed(client)
+    except (hubclient.HubUnavailable, hubclient.HubRefused) as error:
+        raise box.BoxError(f"the relay does not answer this machine: {error}") from None
+
+
+def last_poll(node: str, client: hubclient.HubClient) -> float:
+    """When the node last polled the relay, on the relay's clock; 0 when it never did."""
+    return next((row.get("seen") or 0 for row in relay_nodes(client) if row["node"] == node), 0)
+
+
+def wait_online(node: str, after: float, client: hubclient.HubClient, sleep: Callable[[float], None] = time.sleep,
+                clock: Callable[[], float] = time.monotonic) -> None:
+    """Wait for a poll newer than `after`: the relay keeps calling a stopped node online for a minute."""
+    deadline = clock() + ONLINE_SECONDS
+    while True:
+        cut = None
+        try:
+            if last_poll(node, client) > after:
+                return
+        except box.BoxError as error:
+            cut = error
+        if clock() >= deadline:
+            # A network cut here says nothing about the box.
+            if cut is not None:
+                raise cut
+            raise NotPolling(f"{node}: its bridge did not poll the relay within {ONLINE_SECONDS:g}s. Read its log with "
+                               f"`one-conv live box ssh {node} -- journalctl --user -u one-conv-bridge -n 50`")
+        sleep(2.0)
+
+
 def missing_logins(item: box.Box) -> dict[str, str]:
-    """Harness -> the command that logs it in, for each installed harness that is not."""
-    return {harness: login for harness, (check, login, variables) in LOGINS.items()
-            if not any(name in item.env for name in variables)
-            and box.run_on(item, f"command -v {harness} >/dev/null && {check} >/dev/null 2>&1").returncode}
+    """Harness -> the command that logs it in, for each installed harness that is not.
+
+    Asked with the tmux server's variables, which the agents get and an ssh shell does not.
+    """
+    names = " ".join(item.env)
+    # A variable absent from tmux prints an error on stderr and leaves nothing to evaluate.
+    take = f'for name in {names}; do eval "$(tmux show-environment -g -s "$name" 2>/dev/null)"; done; ' if names else ""
+    return {harness: login for harness, (status, login, _) in LOGINS.items()
+            if box.run_on(item, f"{take}command -v {harness} >/dev/null && {status} >/dev/null 2>&1", timeout=60).returncode}
 
 
-def set_up(item: box.Box, replace: bool = False, say: Callable[[str], None] = lambda line: None) -> dict[str, str]:
-    """Everything between a running VM and a usable box; returns the logins still missing."""
+def set_up(item: box.Box, replace: bool = False, say: Say = _quiet) -> dict[str, str]:
+    """Everything between a running VM and a usable box; returns the logins still missing.
+
+    With `replace`, for a box this machine registered, a node whose token no longer works gets a new one.
+    """
+    client = relay()
     box.wake(item)
     say(f"{item.node}: the VM runs; installing tools")
     say(f"{item.node}: {install(item)}")
-    if not joined(item):
+    before = last_poll(item.node, client)
+    if joined(item):
+        restart_bridge(item)
+        try:
+            wait_online(item.node, before, client)
+        except NotPolling:
+            # A saved node name says nothing about its token, which the relay may have revoked.
+            if not replace:
+                raise
+            say(f"{item.node}: its bridge runs but does not reach the relay; joining again")
+            join(item, replace)
+            wait_online(item.node, before, client)
+    else:
         join(item, replace)
-        say(f"{item.node}: joined the relay")
+        wait_online(item.node, before, client)
+    say(f"{item.node}: on the relay")
     box.push_env(item)
     return missing_logins(item)
+
+
+@contextmanager
+def sole_creator(name: str) -> Iterator[None]:
+    """Refuse a second creation of `name` on this machine while the first one works."""
+    path = box.registry_path().with_name(f"box-{name}.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise box.BoxError(f"{name} is being created by another command on this machine") from None
+        yield
+
+
+def create(name: str, defaults: box.Defaults | None = None, by: str = "", say: Say = _quiet) -> dict[str, str]:
+    """Rent box `name`, or finish the one whose setup stopped halfway; returns the logins still missing."""
+    check_name(name)
+    defaults = defaults or box.load_defaults()
+    with sole_creator(name):
+        item = box.load().get(name)
+        if item is not None and item.provider != "coder":
+            raise box.BoxError(f"{name} is a {item.provider} box, not one `box create` made")
+        if item is not None and box.state(item) == "deleted":
+            # A workspace deleted outside one-conv leaves its row here and its token on the relay.
+            say(f"{name}: its VM is gone; forgetting it")
+            remove(item)
+            item = None
+        if item is None:
+            if defaults.env:
+                say(f"{name}: reading {', '.join(defaults.env)} from 1Password")
+            box.check_secrets(box.Box(name, "coder", name, "", env=defaults.env, op_account=defaults.op_account))
+            say(f"{name}: renting a VM")
+            return set_up(rent(name, defaults, by), say=say)
+        if defaults.env and (defaults.env, defaults.op_account) != (item.env, item.op_account):
+            item = dataclasses.replace(item, env=defaults.env, op_account=defaults.op_account)
+            with box.editing() as boxes:
+                boxes[name] = item
+        # Only a box this machine registered may get a new token for its node.
+        return set_up(item, replace=True, say=say)
+
+
+def create_all(names: list[str], defaults: box.Defaults | None = None, say: Say = _quiet,
+               broker: str = "") -> dict[str, dict | box.BoxError]:
+    """Create several boxes at once, through `broker` when given; each name's missing logins, or what stopped it."""
+    for name in names:
+        check_name(name)
+
+    def one(name: str) -> dict | box.BoxError:
+        try:
+            return create_through(broker, name, say) if broker else create(name, defaults, say=say)
+        except (box.BoxError, hubclient.HubUnavailable, hubclient.HubRefused, OSError, subprocess.TimeoutExpired) as error:
+            return error if isinstance(error, box.BoxError) else box.BoxError(f"{name}: {error}")
+
+    with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+        return dict(zip(names, pool.map(one, names)))
+
+
+def prove(node: str, cwd: str, peers: list[str] = (), harnesses: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """`live box check` on a box, in a process of its own: a check registers a session under its process id."""
+    options = [part for peer in peers for part in ("--peer", peer)]
+    options += [part for harness in harnesses for part in ("--harness", harness)]
+    return subprocess.run([str(service.LAUNCHER), "live", "box", "check", node, "--cwd", cwd, *options],
+                          check=False, capture_output=True, text=True, timeout=CHECK_SECONDS)
+
+
+def finish(nodes: list[str], cwd: str, say: Say = _quiet, harnesses: tuple[str, ...] = ()) -> dict[str, tuple[int, str]]:
+    """Send `cwd`'s commit to each new box, then prove that it works; each box's exit code and report."""
+    from . import remote
+
+    def one(node: str) -> tuple[int, str]:
+        try:
+            if _git(cwd, "rev-parse", "--verify", "HEAD"):
+                say(f"{node}: the code is in {remote.send_checkout(node, cwd)}")
+            say(f"{node}: checking everything an agent needs")
+            report = prove(node, cwd, [peer for peer in nodes if peer != node], harnesses)
+        except (remote.Refused, remote.Unreachable, OSError, subprocess.TimeoutExpired) as error:
+            return FAILED, str(error)
+        return report.returncode, (report.stdout or report.stderr).strip()
+
+    with ThreadPoolExecutor(max_workers=max(1, len(nodes))) as pool:
+        return dict(zip(nodes, pool.map(one, nodes)))
+
+
+def power_on(item: box.Box, say: Say = _quiet) -> None:
+    """Power the box on if needed, give it its variables, and wait for its bridge."""
+    client = relay()
+    before = last_poll(item.node, client)
+    if box.settled(item) != box.RUNNING:
+        say(f"{item.node}: powering on")
+        box.start(item)
+        # No ssh until the bridge polled: a login would start the services that must start alone.
+        wait_online(item.node, before, client)
+    elif time.time() - before > FRESH_SECONDS:
+        wait_online(item.node, before, client)
+    box.ensure_env(item)
+
+
+def remove(item: box.Box, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> None:
+    """Delete the VM, forget the box, and revoke its token on the relay."""
+    if item.provider != "coder" or box.state(item) != "deleted":
+        box.delete(item)
+    with box.editing() as boxes:
+        boxes.pop(item.node, None)
+    client, deadline = hubclient.configured(), clock() + LEASE_SECONDS + 15
+    if client is None:
+        return
+    while True:
+        try:
+            nodes.revoke(client, item.node)
+            return
+        except (hubclient.HubRefused, hubclient.HubUnavailable) as error:
+            # Already gone, or invited by a machine that alone may revoke it.
+            if getattr(error, "status", None) in (403, 404):
+                return
+            if clock() >= deadline:
+                raise box.BoxError(f"{item.node}'s VM is deleted, but the relay still knows it ({error}): run "
+                                   f"`one-conv live nodes prune {item.node} --yes` later") from None
+        sleep(5.0)
+
+
+# --- From any machine on the relay ------------------------------------------------------------
+
+
+def logged_in() -> bool:
+    """Whether this machine can rent VMs itself."""
+    if shutil.which("coder") is None:
+        return False
+    try:
+        box.coder("whoami")
+    except (box.BoxError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
+def _remote(node: str = "") -> str:
+    """The machine that holds the Coder login, or that manages `node`; empty when none answers."""
+    from . import remote
+    try:
+        return remote.broker(node)
+    except (remote.Refused, remote.Unreachable):
+        return ""
+
+
+def _ask(broker: str, kind: str, timeout: float = 60, **fields) -> dict:
+    from . import remote
+    try:
+        return remote.call(broker, kind, timeout=timeout, **fields)
+    except (remote.Refused, remote.Unreachable) as error:
+        raise box.BoxError(f"{broker}: {error}") from None
+
+
+def owned_here(broker: str = "") -> set[str]:
+    """The Coder boxes this machine rented, itself or through `broker`."""
+    if not broker:
+        return {item.node for item in box.load().values() if item.provider == "coder"}
+    try:
+        return {row["node"] for row in _ask(broker, "box-list")["boxes"] if row["mine"]}
+    except box.BoxError:
+        return set()
+
+
+def can_create() -> bool:
+    """Whether a box can be rented from here, by this machine or by one that accepts to do it."""
+    return logged_in() or bool(_remote())
+
+
+def create_through(broker: str, name: str, say: Say = _quiet, sleep: Callable[[float], None] = time.sleep,
+                   clock: Callable[[], float] = time.monotonic) -> dict[str, str]:
+    """Have `broker` create the box, then give it this machine's one-conv; returns the logins still missing."""
+    commit = own_version()
+    answer = _ask(broker, "box-create", name=name)
+    deadline, step = clock() + CREATE_SECONDS, ""
+    while answer["state"] == "creating":
+        if clock() >= deadline:
+            raise box.BoxError(f"{name}: not ready after {CREATE_SECONDS:g}s, last step: {step}")
+        sleep(5.0)
+        try:
+            answer = _ask(broker, "box-status", name=name)
+        except box.BoxError as error:
+            # The broker keeps working through a network cut; only the deadline ends the wait.
+            logger.debug("%s", error)
+            continue
+        if answer.get("step") and answer["step"] != step:
+            step = answer["step"]
+            say(step)
+    if answer["state"] != "ready":
+        raise box.BoxError(answer.get("error") or f"{name}: {broker} could not create it")
+    if commit and answer.get("commit") != commit:
+        say(f"{name}: installing this machine's one-conv")
+        send_version(broker, name)
+    return answer.get("missing_logins") or {}
+
+
+def send_version(broker: str, name: str) -> None:
+    """Replace the box's one-conv with the commit checked out here."""
+    from . import remote
+    root = str(update_check.ROOT)
+    if _git(root, "status", "--porcelain"):
+        raise box.BoxError(f"{name} runs {broker}'s one-conv and this machine's has uncommitted changes: commit them, "
+                           "then run the command again")
+    try:
+        remote.send_checkout(name, root, name="one-conv-cli")
+    except (remote.Refused, remote.Unreachable) as error:
+        raise box.BoxError(f"{name}: {error}") from None
+    _ask(broker, "box-upgrade", timeout=300, name=name, commit=_git(root, "rev-parse", "HEAD"))
+
+
+def ready(node: str, create_it: bool = False, say: Say = _quiet, cwd: str = "", harness: str = "") -> None:
+    """Return once `node` answers on the relay with its variables in place; BoxError says why it cannot.
+
+    A box that is off is powered on; an unknown one is rented only with `create_it`, gets the commit of
+    `cwd`, and must pass its check for `harness`.
+    """
+    item = box.load().get(node)
+    if item is not None and not (create_it and item.provider == "coder" and box.state(item) == "deleted"):
+        power_on(item, say)
+        return
+    client = relay()
+    if item is None and any(row["node"] == node for row in relay_nodes(client)):
+        if broker := _remote(node):
+            _ask(broker, "box-start", timeout=300, name=node)
+        elif time.time() - last_poll(node, client) > FRESH_SECONDS:
+            raise box.BoxError(f"{node} is not answering, and no machine online can power it on")
+        return
+    if not create_it:
+        raise box.BoxError(f"{node} is not on the relay: rent it with --create, or `one-conv live box create {node} --yes`")
+    if logged_in():
+        create(node, say=say)
+    elif broker := _remote():
+        create_through(broker, node, say)
+    else:
+        raise box.BoxError("no VM can be rented: run `coder login` here, or `one-conv live serve --accept-boxes` on a "
+                           "machine that has the Coder login")
+    code, report = finish([node], cwd or str(Path.cwd()), say, (harness,) if harness else ())[node]
+    if code not in (READY, UNPROVEN):
+        raise box.BoxError(f"{node} is not ready:\n{report}\nRepair it with `one-conv live box check {node} --repair`, or "
+                           f"delete it with `one-conv live box rm {node} --delete-vm --yes`")
+    say(report)
+
+
+# --- On the machine that holds the Coder login ------------------------------------------------
+
+_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+
+
+def _job(name: str, by: str) -> None:
+    def say(line: str) -> None:
+        _jobs[name]["step"] = line
+    try:
+        missing = create(name, by=by, say=say)
+        done = {"state": "ready", "missing_logins": missing, "commit": own_version()}
+    except Exception as error:  # noqa: BLE001 - the asking machine is the only one that can show it
+        logger.warning("box %s for %s: %s", name, by, error)
+        done = {"state": "failed", "error": str(error)[:1500]}
+    _jobs[name] = {**_jobs[name], **done}
+
+
+def _start_job(name: str, by: str) -> dict:
+    with _jobs_lock:
+        known = box.load().get(name)
+        if known is not None and known.by != by:
+            raise box.BoxError(f"{name} belongs to {known.by or 'this machine'}: pick another name")
+        job = _jobs.get(name)
+        if job is not None and job["by"] != by and job["state"] == "creating":
+            raise box.BoxError(f"{name} is being created for another machine: pick another name")
+        if job is None or job["state"] != "creating":
+            _jobs[name] = {"state": "creating", "step": "", "by": by}
+            threading.Thread(target=_job, args=(name, by), daemon=True).start()
+        return dict(_jobs[name])
+
+
+def upgrade(item: box.Box, commit: str) -> None:
+    """Switch the box to the one-conv commit its asker sent there."""
+    from . import remote
+    client, sent = relay(), box.shlex.quote(remote.checkout_path(commit))
+    before = last_poll(item.node, client)
+    box.checked(item, "switching one-conv", f'cd "$HOME"/Documents/one-conv-cli && git fetch -q "$HOME"/{sent} HEAD '
+                f"&& git checkout -q --detach {commit}", timeout=120)
+    restart_bridge(item)
+    wait_online(item.node, before, client)
+
+
+def handle_remote(request: dict, sender: str) -> dict:
+    """Answer a box request from node `sender`, whose identity the relay vouches for.
+
+    Any node on the relay may wake a registered Coder box; everything else is for the node that asked
+    for the box, and no request reaches a workspace that is not registered.
+    """
+    kind, by = request["kind"], sender.partition("/")[0]
+    if kind == "box-list":
+        return {"boxes": [{"node": item.node, "state": box.state(item), "env": sorted(item.env), "mine": item.by == by}
+                          for item in box.load().values() if item.provider == "coder"]}
+    name = str(request.get("name") or "")
+    check_name(name)
+    if kind == "box-create":
+        return _start_job(name, by)
+    item = box.load().get(name)
+    if kind == "box-status":
+        job = _jobs.get(name)
+        if job is not None and job["by"] == by:
+            return dict(job)
+        if item is None or item.by != by:
+            raise box.BoxError(f"no box {name} was created for {by}")
+        return {"state": "failed", "error": f"{name}: its creation was interrupted; ask for it again to finish it"}
+    if kind == "box-start" and item is not None and item.provider == "coder":
+        # An agent on one box may need a teammate's box awake, whoever rented it.
+        power_on(item)
+        return {"node": name}
+    if item is None or item.by != by:
+        raise box.BoxError(f"no box {name} was created for {by}")
+    if kind == "box-stop":
+        box.stop(item)
+    elif kind == "box-delete":
+        remove(item)
+        _jobs.pop(name, None)
+    elif kind == "box-repair":
+        return {"missing_logins": set_up(item, replace=True)}
+    elif kind == "box-upgrade":
+        commit = str(request.get("commit") or "")
+        if not COMMIT.fullmatch(commit):
+            raise box.BoxError("a commit is 40 hexadecimal digits")
+        upgrade(item, commit)
+    else:
+        raise box.BoxError(f"unknown request {kind}")
+    return {"node": name}
 
 
 def _git(cwd: str, *args: str) -> str:
@@ -104,47 +600,3 @@ def remote_folder(cwd: str) -> str:
     # Every worktree of one repository shares one clone on the box.
     root = Path(common).parent if Path(common).name == ".git" else Path(common)
     return f"Documents/{root.name.removesuffix('.git')}"
-
-
-def uncommitted(cwd: str) -> bool:
-    return bool(_git(cwd, "status", "--porcelain"))
-
-
-def send_checkout(item: box.Box, cwd: str, origin: str) -> str:
-    """Put `cwd`'s HEAD on the box and return its folder there.
-
-    A missing clone is made at that commit, with the same remote. An existing one keeps its files: the
-    commit only arrives as `refs/remotes/<origin>/<branch>`. Commits travel over ssh, so an unpushed
-    branch or a private repository needs no login on the box.
-    """
-    folder, commit = remote_folder(cwd), _git(cwd, "rev-parse", "HEAD")
-    if not folder or not commit:
-        raise box.BoxError(f"{cwd} is not a git repository with a commit: give the box's folder with --cwd")
-    branch = _git(cwd, "symbolic-ref", "--short", "HEAD") or "detached"
-    remote = _git(cwd, "remote", "get-url", "origin")
-    quote = box.shlex.quote
-    clone = f'"$HOME"/{quote(folder)}'
-    has = box.run_on(item, f"git -C {clone} cat-file -e {commit}^{{commit}} 2>/dev/null")
-    if has.returncode == box.SSH_FAILED:
-        raise box.BoxError(f"{item.node} cannot be reached: {has.stderr.strip()[-300:]}")
-    if has.returncode:
-        with tempfile.TemporaryFile() as bundle:
-            made = subprocess.run(["git", "-C", cwd, "bundle", "create", "-", "HEAD"], check=False, stdout=bundle,
-                                  stderr=subprocess.PIPE, text=True, timeout=SEND_TIMEOUT)
-            if made.returncode:
-                raise box.BoxError(f"git could not bundle {cwd}: {made.stderr.strip()[-300:]}")
-            bundle.seek(0)
-            tracking = quote(f"refs/remotes/{origin}/{branch}")
-            box.checked(item, "receiving the code", timeout=SEND_TIMEOUT, stdin=bundle, command=f"""set -e
-file=$(mktemp); trap 'rm -f "$file"' EXIT; cat > "$file"
-if [ -d {clone}/.git ]; then git -C {clone} fetch -q "$file" HEAD:{tracking} --force
-else
-  git init -q {clone}; cd {clone}
-  git fetch -q "$file" HEAD:{tracking}
-  {f'git remote add origin {quote(remote)}' if remote else ':'}
-  git checkout -q -B {quote(branch)} {commit}
-fi""")
-            if (Path(_git(cwd, "rev-parse", "--show-toplevel")) / ".gitmodules").exists():
-                box.checked(item, "fetching submodules", f"cd {clone} && git submodule update -q --init --recursive",
-                            timeout=SEND_TIMEOUT)
-    return box.checked(item, "finding the code", f"cd {clone} && pwd")

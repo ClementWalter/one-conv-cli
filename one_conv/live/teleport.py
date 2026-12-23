@@ -70,13 +70,14 @@ def post_request(hub: hubclient.HubClient, node: str, sender: str, request: dict
         try:
             hub.post(message)
             return message["id"]
-        except hubclient.HubRefused as error:
-            if error.status == 403 and UNPUBLISHED in str(error) and unpublished_waited < UNPUBLISHED_WAIT:
+        except (hubclient.HubRefused, hubclient.HubUnavailable) as error:
+            if (isinstance(error, hubclient.HubRefused) and error.status == 403
+                    and UNPUBLISHED in str(error) and unpublished_waited < UNPUBLISHED_WAIT):
                 sleep(UNPUBLISHED_STEP)
                 unpublished_waited += UNPUBLISHED_STEP
                 continue
-            raise TeleportError(f"the relay refused the {request['kind']} request: {error}") from None
-        except hubclient.HubUnavailable as error:
+            if hubclient.classify(error) == "refused":
+                raise TeleportError(f"the relay refused the {request['kind']} request: {error}") from None
             attempt += 1
             if attempt == POST_ATTEMPTS:
                 raise NoAnswer(f"the relay is unreachable: {error}") from None
@@ -91,7 +92,10 @@ def wait_answer(hub: hubclient.HubClient, node: str, message_id: str, timeout: f
         try:
             status = hub.request("GET", f"/v1/messages/{message_id}")
             row = (status.get("recipients") or [{}])[0]
-        except hubclient.HubUnavailable:
+        except (hubclient.HubUnavailable, hubclient.HubRefused) as error:
+            # A failed status lookup says nothing about whether the bridge acted on the post.
+            if hubclient.classify(error) == "refused":
+                raise NoAnswer(f"cannot read {node}'s answer: {error}") from None
             row = {}
         if row.get("outcome") in FINAL:
             return row["outcome"], row.get("result") or {}

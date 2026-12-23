@@ -1,0 +1,548 @@
+"""`live box check NODE`: observe that a box works from end to end, name what does not, and repair it on request.
+
+The caller drives every step through the box's own bridge (box_probe.py answers there). A row is `ok` only
+when its effect was seen: a message counts once its answer came back, because a session without a login is
+listed and accepts messages all the same. A stub session first proves the transport, then one real agent
+per harness proves its login.
+
+Verdicts: `ready` when every row was observed, `failed` when one was not, and `unproven` when nothing failed
+and only the exchange with another box is missing, because no other box is online.
+
+Killing the bridge leaves agents running and the relay keeps their messages. A reboot ends every agent, so
+the VM is restarted only when no agent, tmux session or terminal login is on it but this check's. Both are observed once and kept on the
+box as a dated proof. Both hold for one service unit and one boot; the kill, which can be repeated while
+agents work, also shows that the code starts, so new code voids it.
+"""
+
+import logging
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .. import pack
+from . import box, box_create, box_probe, box_setup, claude, hubclient, router, stub
+# The bridge hands `box-check` requests to this module's on_box.
+from .box_probe import KILL_ROW, PEER_ROW, REBOOT_ROW, CheckError
+from .box_probe import on_box as on_box
+
+logger = logging.getLogger(__name__)
+
+OK, FAILED, MISSING = "ok", "failed", "not observed"
+READY, UNPROVEN = "ready", "unproven"
+EXIT = {READY: 0, FAILED: 1, UNPROVEN: 3}
+NOT_SETUP = "not set up"
+# What each proof holds for.
+BOUND_TO = {PEER_ROW: ("code", "unit"), KILL_ROW: ("code", "unit", "boot"), REBOOT_ROW: ("unit", "boot")}
+# A bridge that starts later than this after boot did not come back by itself.
+BOOT_SECONDS = 180.0
+RETURN_SECONDS = 300.0
+ANSWER_SECONDS = 60.0
+AGENT_SECONDS = 150.0
+# The archive syncs every minute.
+ARCHIVE_SECONDS = 150.0
+
+
+@dataclass
+class Row:
+    name: str
+    state: str
+    detail: str = ""
+    fix: str = ""
+
+    def __post_init__(self):
+        self.detail = pack.redact(self.detail)[0]
+        self.fix = pack.redact(self.fix)[0]
+
+
+def verdict(rows: list[Row]) -> str:
+    missing = [row for row in rows if row.state not in (OK, NOT_SETUP)]
+    if not missing:
+        return READY
+    return UNPROVEN if all(row.name == PEER_ROW and row.state == MISSING for row in missing) else FAILED
+
+
+def new_word() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+# --- what the box's facts say -------------------------------------------------------------------------
+
+def bridge_row(facts: dict, node: str) -> Row:
+    found = facts["bridge"]
+    wrong = [text for bad, text in (
+        (found["node"] != node, f"it runs as node {found['node']}"),
+        (not found["service"], "it does not run from the login service, so nothing restarts it"),
+        (not found["linger"], "lingering is off, so it does not start before someone logs in"),
+        (found["code_changed"] > found["started"], "it runs older one-conv code than the box holds"),
+    ) if bad]
+    return Row("bridge", FAILED if wrong else OK, "; ".join(wrong) or f"node {node}", "--repair" if wrong else "")
+
+
+def version_row(facts: dict, digest: str) -> Row:
+    same = facts["bridge"]["code"] == digest
+    return Row("one-conv version", OK if same else FAILED,
+               digest if same else f"the box runs {facts['bridge']['code']}, this machine {digest}", "" if same else "--repair")
+
+
+def _major(version: str) -> int:
+    digits = version.lstrip("v").split(".")[0]
+    return int(digits) if digits.isdigit() else 0
+
+
+def tools_row(facts: dict) -> Row:
+    found = facts["tools"]
+    wrong = [f"{tool} is missing or does not run" for tool in box_probe.TOOLS if not found.get(tool)]
+    if found.get("node") and _major(found["node"]) < box_setup.NODE_MAJOR:
+        wrong.append(f"node {found['node']} is older than {box_setup.NODE_MAJOR}")
+    versions = ", ".join(version if tool in version.lower() else f"{tool} {version}" for tool, version in found.items() if version)
+    return Row("tools", FAILED if wrong else OK, "; ".join(wrong) or versions, "--repair" if wrong else "")
+
+
+def login_row(facts: dict, harness: str) -> Row:
+    if facts["logins"].get(harness):
+        return Row(f"{harness} login", OK, "accepted by its status command")
+    return Row(f"{harness} login", FAILED, "not logged in where agents run",
+               f"on the box: {box_create.LOGINS[harness][1]}")
+
+
+def git_row(facts: dict, expected: str) -> Row:
+    if facts["git"] == expected:
+        return Row("git identity", OK, expected)
+    return Row("git identity", FAILED, facts.get("git_error") or f"commits as {facts['git']}, not {expected}", "--repair")
+
+
+def repository_row(facts: dict, commit: str) -> Row:
+    if not commit:
+        return Row("repository", MISSING, "no commit in the caller's folder", "use --cwd with a Git checkout")
+    found = facts.get("repository") or {}
+    if found.get("head") != commit:
+        have = f"is at {found['head'][:12]}" if found.get("head") else "is not on the box"
+        return Row("repository", FAILED, f"{found.get('dir') or 'the repository'} {have}, not at {commit[:12]}", "--repair")
+    if found["wrong"]:
+        return Row("repository", FAILED, f"submodules not at their commit: {', '.join(found['wrong'])}", "--repair")
+    return Row("repository", OK, f"{found['dir']} at {commit[:12]}, {found['submodules']} submodules")
+
+
+def _binding(facts: dict) -> dict:
+    return {key: facts["bridge"][key] for key in ("code", "unit", "boot")}
+
+
+def proven(facts: dict, name: str) -> dict | None:
+    """The proof of row `name` while what it is bound to is unchanged."""
+    proof = facts["proofs"].get(name)
+    now = _binding(facts)
+    if not proof or proof.get("at", 0) <= facts["proofs"].get("repaired", 0):
+        return None
+    return proof if all(proof.get(key) == now[key] for key in BOUND_TO[name]) else None
+
+
+def came_back(facts: dict) -> bool:
+    """Whether this boot itself shows the bridge starting alone, with the unit it has now."""
+    found = facts["bridge"]
+    prior = facts["proofs"].get(REBOOT_ROW, {})
+    if not (prior.get("boot") and prior["boot"] != found["boot"] and prior.get("unit") == found["unit"]
+            and prior.get("at", 0) > facts["proofs"].get("repaired", 0) and found["service"] and found["boot"]):
+        return False
+    return bool(found["booted"]) and max(found["unit_changed"], facts["proofs"].get("repaired", 0)) < found["booted"] \
+        and 0 <= found["started"] - found["booted"] < BOOT_SECONDS
+
+
+# --- the check ----------------------------------------------------------------------------------------
+
+class CallerProbe:
+    """One process per check because Claude registers a session by PID."""
+
+    def __init__(self, node: str):
+        ident = box_probe.stub_id()
+        self.address = f"claude:{ident}"
+        self.route = f"{node}/{self.address}"
+        self.process = subprocess.Popen([sys.executable, str(stub.BINARY), "--session-id", ident],
+                                        cwd=box_probe.check_folder(), stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + box_probe.REGISTER_SECONDS
+        while self.process.poll() is None and time.monotonic() < deadline:
+            if session := next((s for s in claude.list_sessions() if s.id == ident and s.pid == self.process.pid), None):
+                self.session = session
+                return
+            time.sleep(0.1)
+        self.close()
+        raise CheckError("the caller's test session did not register")
+
+    def ask(self, to: str, word: str) -> None:
+        router.send(to, stub.question(word), self.session)
+
+    def heard(self, body: str, wait: float = 0) -> list[str]:
+        return box_probe.heard(self.address, body, wait)["from"]
+
+    def close(self) -> None:
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        if path := box_probe.transcript_path(self.address):
+            path.unlink(missing_ok=True)
+
+
+class Checker:
+    """One run against `node`; `link` is remote.py, `item` the registered box when this machine manages it."""
+
+    def __init__(self, node: str, link, caller: CallerProbe, item: box.Box | None = None, peer: str = "",
+                 harnesses: tuple[str, ...] = tuple(box_create.LOGINS), cwd: str = "", commit: str = "",
+                 identity: str = "", digest: str = "", fresh_reboot: bool = False,
+                 read: Callable[[str], str] = lambda address: "", say: Callable[[str], None] = lambda line: None,
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
+        self.node, self.link, self.caller, self.item, self.peer = node, link, caller, item, peer
+        self.harnesses, self.cwd, self.commit, self.identity = harnesses, cwd, commit, identity
+        self.digest, self.fresh_reboot, self.read, self.say = digest, fresh_reboot, read, say
+        self.sleep, self.clock = sleep, clock
+
+    def step(self, step: str, timeout: float = 60, node: str = "", **fields) -> dict:
+        return self.link.call(node or self.node, "box-check", timeout=timeout, step=step, **fields)
+
+    def facts(self, timeout: float = 90) -> dict:
+        folder = ""
+        if self.commit:
+            name = Path(box_create.remote_folder(self.cwd)).name
+            folder = self.link.call(self.node, "code-has", name=name, commit=self.commit).get("dir") or ""
+        return self.step("facts", timeout=timeout, **({"dir": folder} if folder else {}))
+
+    def _answered(self, changed: Callable[[dict], bool]) -> dict | None:
+        """The box's facts once `changed` holds; None when that takes longer than RETURN_SECONDS."""
+        deadline = self.clock() + RETURN_SECONDS
+        while self.clock() < deadline:
+            try:
+                found = self.facts(timeout=30)
+                if changed(found):
+                    return found
+            except self.link.Unreachable:
+                pass
+            self.sleep(3.0)
+        return None
+
+    def attempt(self, name: str, work: Callable[[], Row]) -> Row:
+        """`work`'s row; an error is that row's failure and never hides the other rows."""
+        try:
+            row = work()
+        except (self.link.Unreachable, self.link.Refused, CheckError, router.LiveError, box.BoxError, OSError) as error:
+            row = Row(name, FAILED, str(error))
+        except Exception as error:  # Whatever broke, the box is not proven and the other rows still count
+            logger.warning("%s could not be checked (%s)", name, type(error).__name__)
+            row = Row(name, FAILED, f"the check itself failed: {type(error).__name__}")
+        self.say(f"{row.state:<12} {row.name}: {row.detail}")
+        return row
+
+    @contextmanager
+    def probe(self, node: str = "", harness: str = ""):
+        """End the test session even when the exchange fails."""
+        started = (self.step("probe-agent", timeout=180, harness=harness) if harness
+                   else self.step("probe-start", timeout=90, node=node))
+        try:
+            yield started["address"]
+        finally:
+            try:
+                self.step("probe-stop", node=node, address=started["address"], tmux=started["tmux"])
+            except (self.link.Unreachable, self.link.Refused):
+                raise CheckError(f"could not confirm the end of the test session on {node or self.node}") from None
+
+    # --- rows ---
+
+    def to_box(self, address: str, wait: float = ANSWER_SECONDS, name: str = "message caller -> box") -> Row:
+        word, route = new_word(), f"{self.node}/{address}"
+        self.caller.ask(route, word)
+        senders = self.caller.heard(stub.answer(word), wait)
+        if route in senders:
+            return Row(name, OK, f"{route} answered")
+        return Row(name, FAILED, f"answered by {senders[0]}, not {route}" if senders
+                   else f"delivered or not, no answer came back within {wait:g}s")
+
+    def from_box(self, address: str, to: str, name: str) -> Row:
+        """`address` on the box asks `to`, and must receive the answer in its own session."""
+        word = new_word()
+        self.step("probe-ask", address=address, to=to, word=word)
+        senders = self.step("probe-heard", timeout=ANSWER_SECONDS + 30, address=address, body=stub.answer(word),
+                            wait=ANSWER_SECONDS)["from"]
+        if to in senders:
+            return Row(name, OK, f"{to} answered")
+        return Row(name, FAILED, f"answered by {senders[0]}, not {to}" if senders
+                   else f"{to} did not answer within {ANSWER_SECONDS:g}s")
+
+    def with_peer(self, address: str, facts: dict) -> Row:
+        if not self.peer:
+            if proof := proven(facts, PEER_ROW):
+                return Row(PEER_ROW, OK, f"observed with {proof.get('peer')} {_age(proof)}")
+            return Row(PEER_ROW, MISSING, "no other box is online", "create a second box, or name one with --peer")
+        with self.probe(self.peer) as other:
+            row = self.from_box(address, f"{self.peer}/{other}", PEER_ROW)
+            if row.state == OK:
+                self.save(PEER_ROW, peer=self.peer)
+                self.complete_peer(other, address)
+        return row
+
+    def complete_peer(self, other: str, address: str) -> None:
+        """The same exchange the other way, kept on the peer: a first box has no one to prove it with."""
+        word, to = new_word(), f"{self.node}/{address}"
+        try:
+            self.step("probe-ask", node=self.peer, address=other, to=to, word=word)
+            heard = self.step("probe-heard", timeout=ANSWER_SECONDS + 30, node=self.peer, address=other,
+                              body=stub.answer(word), wait=ANSWER_SECONDS)["from"]
+            if to in heard:
+                self.save(PEER_ROW, node=self.peer, peer=self.node)
+        except (self.link.Unreachable, self.link.Refused) as error:
+            logger.warning("%s keeps no proof of this exchange: %s", self.peer, pack.redact(str(error))[0])
+
+    def board(self) -> Row:
+        there, here = f"check {new_word()}", f"check {new_word()}"
+        posted = self.step("board-post", text=there)["id"]
+        try:
+            if not box_probe.board_has(there):
+                return Row("board", FAILED, "a post written on the box cannot be read here")
+        finally:
+            self.step("board-remove", post=posted)
+        mine = box_probe.board_post(here)["id"]
+        try:
+            found = self.step("board-has", text=here)["found"]
+        finally:
+            box_probe.board_remove(mine)
+        return Row("board", OK if found else FAILED, "read on both sides" if found
+                   else "a post written here cannot be read on the box")
+
+    def transcript(self, address: str) -> Row:
+        route, name = f"{self.node}/{address}", "transcripts"
+        deadline = self.clock() + ARCHIVE_SECONDS
+        while self.clock() < deadline:
+            if stub.TITLE in self.read(route):
+                return Row(name, OK, f"{route} is readable here")
+            self.sleep(5.0)
+        return Row(name, FAILED, f"{route} is not in the archive after {ARCHIVE_SECONDS:g}s")
+
+    def agent(self, harness: str) -> Row:
+        """A real agent started, asked and answering in both directions: the only proof of its login."""
+        name = f"{harness} agent"
+        with self.probe(harness=harness) as address:
+            row = self.to_box(address, AGENT_SECONDS, name)
+            if row.state != OK:
+                return Row(name, FAILED, f"it registered but {row.detail}", f"on the box: {box_create.LOGINS[harness][1]}")
+            return self.from_box(address, self.caller.route, name)
+
+    def kill(self, address: str, facts: dict) -> Row:
+        if proof := proven(facts, KILL_ROW):
+            return Row(KILL_ROW, OK, f"observed {_age(proof)}")
+        killed = self.step("bridge-kill")
+        self.sleep(killed["after"] + 2)
+        word = new_word()
+        # Posted while the bridge is down: it must arrive once, neither lost nor doubled.
+        self.caller.ask(f"{self.node}/{address}", word)
+        back = self._answered(lambda found: found["bridge"]["pid"] != killed["pid"])
+        if back is None:
+            return Row(KILL_ROW, FAILED, f"the bridge did not come back within {RETURN_SECONDS:g}s", "--repair")
+        if bridge_row(back, self.node).state != OK:
+            return Row(KILL_ROW, FAILED, "the replacement bridge is not running under the expected service", "--repair")
+        if self.caller.heard(stub.answer(word), ANSWER_SECONDS) != [f"{self.node}/{address}"]:
+            return Row(KILL_ROW, FAILED, "a message sent while the bridge was down got no answer")
+        received = self.step("probe-heard", address=address, body=f"one-conv check {word}")["from"]
+        times = len(received)
+        if times != 1:
+            return Row(KILL_ROW, FAILED, f"a message sent while the bridge was down arrived {times} times")
+        if received != [self.caller.route]:
+            return Row(KILL_ROW, FAILED, "the queued question came from another session")
+        self.save(KILL_ROW)
+        return Row(KILL_ROW, OK, "it came back and delivered what waited, once")
+
+    def reboot(self, facts: dict) -> tuple[Row, dict]:
+        """The restart row, and the box's facts after it."""
+        if not self.fresh_reboot:
+            if proof := proven(facts, REBOOT_ROW):
+                return Row(REBOOT_ROW, OK, f"observed {_age(proof)}"), facts
+            if came_back(facts):
+                self.save(REBOOT_ROW)
+                return Row(REBOOT_ROW, OK, "the bridge started by itself at this boot"), facts
+        before = facts["bridge"]["boot"]
+        if not before or facts["bridge"]["node"] != self.node:
+            return Row(REBOOT_ROW, FAILED, "cannot verify the VM's node and boot id"), facts
+        deadline = self.clock() + RETURN_SECONDS
+        while True:
+            current = self.step("activity")
+            at_work = current["sessions"] + current["others"]
+            if at_work or not current["probes"]:
+                break
+            if self.clock() >= deadline:
+                return Row(REBOOT_ROW, FAILED, "another box check is still using the VM"), facts
+            self.sleep(2)
+        if at_work:
+            return Row(REBOOT_ROW, FAILED, f"not observed: a restart would end what runs on the box: {', '.join(at_work[:5])}",
+                       "check again once it is done"), facts
+        self.power("stop")
+        self.power("start")
+        # Over the relay only: an ssh login would start the user's services and hide that they do not start alone.
+        back = self._answered(lambda found: found["bridge"]["boot"] != before)
+        if back is None:
+            return Row(REBOOT_ROW, FAILED, f"the bridge did not come back within {RETURN_SECONDS:g}s of the start",
+                       "--repair"), facts
+        if not back["bridge"]["boot"] or bridge_row(back, self.node).state != OK:
+            return Row(REBOOT_ROW, FAILED, "the expected bridge service did not start at boot", "--repair"), back
+        if self.item:
+            box.push_env(self.item)
+            back = self.facts()
+        self.save(REBOOT_ROW)
+        return Row(REBOOT_ROW, OK, "the bridge came back with nobody logged in"), back
+
+    def power(self, action: str) -> None:
+        if self.item:
+            {"stop": box.stop, "start": box.start}[action](self.item)
+        else:
+            self.link.call(self.link.broker(self.node), f"box-{action}", timeout=900, name=self.node)
+
+    def save(self, name: str, node: str = "", **extra) -> None:
+        self.step("proof-save", node=node, row=name, **extra)
+
+    # --- the run ---
+
+    def run(self) -> list[Row]:
+        try:
+            facts = self.facts()
+        except self.link.Refused as error:
+            return [Row("bridge", FAILED, f"it refused the check: {error}", "--repair")]
+        except self.link.Unreachable as error:
+            return [Row("bridge", FAILED, f"no answer: {error}", "--repair")]
+        if "probes" not in facts:
+            return [Row("bridge", FAILED, "the bridge lacks checks for active test sessions", "--repair")]
+        kept = [facts]
+
+        def restarted() -> Row:
+            row, kept[0] = self.reboot(facts)
+            return row
+        # First, so that every later row, the logins included, is observed on the restarted box.
+        rows = [self.attempt(REBOOT_ROW, restarted)]
+        facts = kept[0]
+        rows += [self.attempt(name, work) for name, work in [
+            ("bridge", lambda: bridge_row(facts, self.node)),
+            ("one-conv version", lambda: version_row(facts, self.digest)),
+            ("tools", lambda: tools_row(facts)),
+            ("git identity", lambda: git_row(facts, self.identity)),
+            ("repository", lambda: repository_row(facts, self.commit)),
+            *((f"{harness} login", lambda harness=harness: login_row(facts, harness)) for harness in self.harnesses)]]
+        for harness, (_, login, _) in box_create.LOGINS.items():
+            if harness not in self.harnesses:
+                rows.append(Row(f"{harness} login", NOT_SETUP, "outside this check", f"on the box: {login}"))
+        if not self.harnesses:
+            rows.append(Row("agent login", FAILED, "no harness configured", "set a login reference or name --harness"))
+        try:
+            with self.probe() as address:
+                # Independent of each other, and mostly waiting.
+                jobs = [("message caller -> box", lambda: self.to_box(address)),
+                        ("message box -> caller", lambda: self.from_box(address, self.caller.route, "message box -> caller")),
+                        (PEER_ROW, lambda: self.with_peer(address, facts)),
+                        ("board", self.board), ("transcripts", lambda: self.transcript(address)),
+                        *((f"{harness} agent", lambda harness=harness: self.agent(harness))
+                          for harness in self.harnesses if facts["logins"].get(harness))]
+                with ThreadPoolExecutor(len(jobs)) as pool:
+                    rows += pool.map(lambda job: self.attempt(*job), jobs)
+                rows.append(self.attempt(KILL_ROW, lambda: self.kill(address, facts)))
+        except (self.link.Unreachable, self.link.Refused, CheckError) as error:
+            rows.append(Row("test session", FAILED, str(error), "--repair"))
+        return rows
+
+
+def _age(proof: dict) -> str:
+    return f"on {time.strftime('%Y-%m-%d %H:%M', time.localtime(proof.get('at') or 0))}"
+
+
+def online_peer(node: str, link, hub: hubclient.HubClient | None = None) -> str:
+    """Another registered box that is online, never this machine or a machine nobody registered; '' without one."""
+    hub = hub or hubclient.configured()
+    if not hub:
+        return ""
+    local = box.load()
+    boxes = {key for key, item in local.items() if item.provider == "coder"}
+    rows = hub.request("GET", "/v1/nodes")["nodes"]
+    online = [row["node"] for row in rows if row.get("online") and row["node"] not in (node, hub.node)]
+    if peer := next((name for name in online if name in boxes), ""):
+        return peer
+    try:
+        listed = link.call(link.broker(), "box-list")["boxes"]
+    except (link.Refused, link.Unreachable):
+        return ""
+    remote_boxes = {row["node"] for row in listed} - set(local)
+    return next((name for name in online if name in remote_boxes), "")
+
+
+def repair(node: str, link, item: box.Box | None, cwd: str, commit: str) -> None:
+    """Set the box up again: tools, version, service, relay, git identity and variables, then its code."""
+    if item:
+        box_create.set_up(item, replace=True)
+    else:
+        link.call(link.broker(node), "box-repair", timeout=1500, name=node)
+    link.call(node, "box-check", step="proof-save", row="repaired")
+    if commit:
+        link.send_checkout(node, cwd)
+
+
+def check(node: str, cwd: str, *, peer: str = "", harnesses: tuple[str, ...] = (),
+          repairing: bool = False, fresh_reboot: bool = False, link=None, read: Callable[[str], str] = lambda address: "",
+          say: Callable[[str], None] = lambda line: None) -> dict:
+    """{node, verdict, rows, repaired}: a check, and with `repairing` a repair and a second check when it failed."""
+    if peer == node:
+        raise CheckError(f"{node} cannot be its own peer: name another box with --peer")
+    if link is None:
+        from . import remote as link
+    hub = hubclient.configured()
+    if hub is None:
+        raise CheckError("this machine is not on a relay: run `one-conv live join` first")
+    if hub.node in (node, peer):
+        raise CheckError("the caller cannot be the box or its peer")
+    local = box.load()
+    configured = {key: set(item.env) for key, item in local.items() if item.provider == "coder"}
+    for target in (node, peer):
+        if not target or target in configured:
+            continue
+        if target in local:
+            raise CheckError(f"{target} is not a Coder box")
+        try:
+            listed = link.call(link.broker(target), "box-list")["boxes"]
+        except (link.Refused, link.Unreachable):
+            raise CheckError(f"cannot confirm that {target} is a registered box") from None
+        configured.update({row["node"]: set(row["env"]) for row in listed if row["node"] not in local})
+        if target not in configured:
+            raise CheckError(f"{target} is not a registered box")
+    item, commit = local.get(node), box_create._git(cwd, "rev-parse", "--verify", "HEAD")
+    harnesses = tuple(dict.fromkeys(harnesses)) or tuple(
+        h for h, (_, _, keys) in box_create.LOGINS.items() if configured[node].intersection(keys))
+    name, email = box_setup.git_identity()
+    caller = CallerProbe(hub.node)
+    try:
+        def once(fresh: bool) -> list[Row]:
+            return Checker(node, link, caller, item, peer or online_peer(node, link, hub), harnesses, cwd, commit,
+                           f"{name} <{email}>", box_probe.code_digest(), fresh, read, say, sleep=time.sleep).run()
+        rows, repaired = once(fresh_reboot), False
+        if repairing and verdict(rows) == FAILED:
+            say(f"repairing {node}")
+            try:
+                repair(node, link, item, cwd, commit)
+            except (link.Refused, link.Unreachable, box.BoxError, OSError, subprocess.SubprocessError) as error:
+                raise CheckError(f"{node}: repair failed during setup or checkout ({type(error).__name__})") from None
+            rows, repaired = once(False), True
+    finally:
+        caller.close()
+    return {"node": node, "verdict": verdict(rows), "repaired": repaired, "rows": [asdict(row) for row in rows]}
+
+
+def lines(report: dict) -> list[str]:
+    """The report as text; only a box whose every row was observed is called ready."""
+    out = []
+    for row in report["rows"]:
+        out.append(f"{row['state']:<12} {row['name']}: {row['detail']}")
+        if row["fix"] and row["state"] != OK:
+            fix = f"one-conv live box check {report['node']} --repair" if row["fix"] == "--repair" else row["fix"]
+            out.append(f"{'':<12} fix: {fix}")
+    missing = ", ".join(row["name"] for row in report["rows"] if row["state"] not in (OK, NOT_SETUP))
+    out.append({READY: f"{report['node']} is ready", UNPROVEN: f"{report['node']} works; not observed: {missing}",
+                FAILED: f"{report['node']} failed: {missing}"}[report["verdict"]])
+    return out

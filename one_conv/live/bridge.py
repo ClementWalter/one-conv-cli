@@ -515,7 +515,11 @@ class Bridge:
             self.ingress.finish(delivery, outcome, json.dumps(result))
             try:
                 self.client.request("POST", "/v1/acks", {"delivery": delivery, "outcome": outcome, "result": result})
-            except (hubclient.HubUnavailable, hubclient.HubRefused):
+            except (hubclient.HubUnavailable, hubclient.HubRefused) as error:
+                # An expired delivery must not block every later reply after reconnecting.
+                if hubclient.classify(error) == "refused":
+                    logger.warning("relay rejected the answer to %s: %s", delivery, error)
+                    continue
                 self.requests.put_back(rows[index:])
                 raise
         return len(rows)

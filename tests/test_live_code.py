@@ -11,7 +11,7 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import bridge, code, code_cli, expose, hubclient, remote, transfer
+from one_conv.live import bridge, check, code, code_cli, expose, hubclient, remote, transfer
 
 
 @pytest.fixture
@@ -60,7 +60,8 @@ def test_sent_commit_is_checked_out(repo, checkout):
     assert code.git(checkout, "rev-parse", "HEAD") == code.git(repo, "rev-parse", "HEAD")
 
 
-def test_nested_private_submodules_need_no_origin(repo, local_transfer):
+@pytest.fixture
+def nested(repo, local_transfer):
     child = repo / "child"
     child.mkdir()
     code.git(child, "init")
@@ -75,8 +76,27 @@ def test_nested_private_submodules_need_no_origin(repo, local_transfer):
     code.git(child, "commit", "-am", "link")
     code.git(repo, "submodule", "add", "./child", "child")
     code.git(repo, "commit", "-am", "link")
-    target = Path(code.send("box", str(repo), checkout=True)["dir"])
-    assert (target / "child" / "leaf" / "private").read_text() == "nested"
+    return Path(code.send("box", str(repo), checkout=True)["dir"])
+
+
+def test_nested_private_submodules_need_no_origin(nested):
+    assert (nested / "child" / "leaf" / "private").read_text() == "nested"
+
+
+def test_check_uses_transferred_private_submodules(nested):
+    slot = check.prepare(check.repo_at(str(nested)), code.git(nested, "rev-parse", "HEAD"), 0)
+    assert (slot / "child" / "leaf" / "private").read_text() == "nested"
+
+
+def test_check_restores_only_the_slots_private_submodule(nested):
+    repo = check.repo_at(str(nested))
+    head = code.git(nested, "rev-parse", "HEAD")
+    slot = check.prepare(repo, head, 0)
+    private = Path("child/leaf/private")
+    (slot / private).write_text("left by a previous check")
+    (nested / private).write_text("working")
+    check.prepare(repo, head, 0)
+    assert ((slot / private).read_text(), (nested / private).read_text()) == ("nested", "working")
 
 
 def test_repeated_send_needs_no_objects(checkout, repo):

@@ -8,7 +8,7 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import bridge, bridge_cli, hubclient, provision, remote, teleport
+from one_conv.live import box_create, bridge, bridge_cli, hubclient, provision, remote, teleport
 from test_live_bridge import box, delivered, hub
 
 
@@ -54,6 +54,19 @@ def test_discovery_skips_offline_and_self(monkeypatch):
     assert remote.broker("target") == "provider"
 
 
+def test_discovery_skips_a_broker_whose_login_expired(monkeypatch):
+    def ask(node, kind, timeout):
+        if node == "expired":
+            raise remote.Refused("login expired")
+        return {"boxes": []}
+
+    monkeypatch.setattr(remote, "_relay", lambda: hubclient.HubClient("http://127.0.0.1", "", "source"))
+    monkeypatch.setattr(remote.nodes, "listed", lambda client: [{"node": "expired", "online": True},
+                                                               {"node": "provider", "online": True}])
+    monkeypatch.setattr(remote, "call", ask)
+    assert remote.broker() == "provider"
+
+
 @pytest.fixture
 def answering(hub, box, monkeypatch):
     monkeypatch.setattr(remote, "_relay", lambda: hub.mac)
@@ -70,9 +83,17 @@ def answering(hub, box, monkeypatch):
     worker.join(timeout=5)
 
 
-def test_authenticated_relay_round_trip(answering):
+def test_authenticated_relay_round_trip(answering, monkeypatch):
+    monkeypatch.setattr(box_create, "logged_in", lambda: True)
     bridge.save_preferences(accept_boxes=True)
     assert remote.call("box", "box-probe", timeout=5) == {"boxes": []}
+
+
+def test_opt_in_without_a_coder_login_does_not_advertise_a_broker(answering, monkeypatch):
+    monkeypatch.setattr(box_create, "logged_in", lambda: False)
+    bridge.save_preferences(accept_boxes=True)
+    with pytest.raises(remote.Refused, match="coder login"):
+        remote.call("box", "box-probe", timeout=5)
 
 
 def test_a_refusal_is_distinct_from_a_network_cut(answering):
@@ -100,6 +121,35 @@ def test_a_result_awaiting_ack_is_still_in_flight():
     assert requests.is_running("done")
 
 
+@pytest.mark.parametrize("status", [404, 429, 503])
+def test_failed_status_lookup_cannot_prove_an_agent_did_not_start(hub, monkeypatch, status):
+    request = hubclient.HubClient.request
+
+    def interrupt(client, method, path, body=None):
+        if path.startswith("/v1/messages/"):
+            raise hubclient.HubRefused(status, "status lookup failed")
+        return request(client, method, path, body)
+
+    monkeypatch.setattr(remote, "_relay", lambda: hub.mac)
+    monkeypatch.setattr(hubclient.HubClient, "request", interrupt)
+    with pytest.raises(remote.Unreachable):
+        remote.call("box", "agent-start", timeout=0)
+
+
+def test_expired_delivery_does_not_block_the_next_answer(box, monkeypatch):
+    received = []
+
+    def accept(client, method, path, body):
+        if body["delivery"] == "expired":
+            raise hubclient.HubRefused(404, "no such delivery for this node")
+        received.append(body["delivery"])
+
+    monkeypatch.setattr(hubclient.HubClient, "request", accept)
+    box.requests.put_back([("expired", "accepted", {}), ("next", "accepted", {})])
+    box.ack_finished_requests()
+    assert received == ["next"]
+
+
 def test_a_revoked_node_is_distinct_from_a_network_cut(hub, monkeypatch):
     monkeypatch.setattr(remote, "_relay", lambda: hub.mac)
     with pytest.raises(remote.Gone):
@@ -107,5 +157,6 @@ def test_a_revoked_node_is_distinct_from_a_network_cut(hub, monkeypatch):
 
 
 def test_self_requests_need_no_relay_opt_in(hub, monkeypatch):
+    monkeypatch.setattr(box_create, "logged_in", lambda: True)
     monkeypatch.setattr(remote, "_relay", lambda: hub.mac)
     assert remote.call("mac", "box-probe") == {"boxes": []}

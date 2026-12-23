@@ -1,7 +1,12 @@
 """`one-conv live spawn`: the harness command, the reply header, the tmux name and the wait for registration."""
 
 import json
+import shutil
 import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from click.testing import CliRunner
@@ -206,6 +211,7 @@ def test_no_keys_without_a_known_prompt(monkeypatch, keys, harness, shown):
 def test_tmux_start_runs_the_command_without_a_shell(monkeypatch):
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
+    monkeypatch.setattr(spawn.shutil, "which", lambda name, path=None: None)
     spawn.start("s", "/w", spawn.Launch(["codex", "a b; rm -rf ~"], {}))
     assert calls[0][-3:] == ["--", "codex", "a b; rm -rf ~"]
 
@@ -473,11 +479,278 @@ def _unregistered(before):
 ], ids=["other-folder", "older-spawner-row", "running-before", "already-claimed"])
 def test_claim_leaves_the_address_empty(monkeypatch, registry, sessions):
     monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
+    spawn.save_registry(registry)
     spawn.claim_addresses(registry, lambda harness: sessions)
     assert registry["codex-docs"].address == ""
 
 
 def test_claim_saves_the_claimed_address(monkeypatch):
     monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
-    spawn.claim_addresses({"codex-docs": _unregistered([])}, lambda harness: [LiveSession("codex", "new", "/w/docs")])
+    spawn.record(_unregistered([]))
+    spawn.claim_addresses(spawn.load_registry(), lambda harness: [LiveSession("codex", "new", "/w/docs")])
     assert spawn.load_registry()["codex-docs"].address == "codex:new"
+
+
+def test_claim_keeps_a_row_recorded_since_the_registry_was_read(monkeypatch):
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
+    spawn.record(_unregistered([]))
+    stale = spawn.load_registry()
+    spawn.record(spawn.Spawned("claude-late", "claude", "/w", "claude:late"))
+    spawn.claim_addresses(stale, lambda harness: [LiveSession("codex", "new", "/w/docs")])
+    assert "claude-late" in spawn.load_registry()
+
+
+def test_claim_leaves_a_session_that_runs_in_another_spawns_pane(monkeypatch):
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
+    monkeypatch.setattr(spawn, "other_pane", lambda session, name: True)
+    spawn.record(_unregistered([]))
+    registry = spawn.load_registry()
+    spawn.claim_addresses(registry, lambda harness: [LiveSession("codex", "new", "/w/docs", pid=7)])
+    assert registry["codex-docs"].address == ""
+
+
+def _refusing(taken):
+    """A tmux that refuses to start a session whose name is in `taken`, as tmux does, and starts any other."""
+    def tmux(*args):
+        name = args[args.index("-s") + 1]
+        if name in taken:
+            return subprocess.CompletedProcess(args, 1, "", f"duplicate session: {name}")
+        taken.append(name)
+        return subprocess.CompletedProcess(args, 0, "", "")
+    return tmux
+
+
+def test_start_names_a_session_tmux_already_runs(monkeypatch):
+    monkeypatch.setattr(spawn, "_tmux", _refusing(["codex-docs"]))
+    with pytest.raises(spawn.NameTaken):
+        spawn.start("codex-docs", "/w", spawn.Launch(["codex"], {}))
+
+
+def test_a_spawn_whose_name_was_taken_meanwhile_starts_under_the_next_one(monkeypatch):
+    monkeypatch.setattr(spawn, "_tmux", _refusing(["codex-docs", "codex-docs-2"]))
+    assert spawn.start_free("codex-docs", "/w", spawn.Launch(["codex"], {})) == "codex-docs-3"
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_spawns_started_at_once_under_one_name_all_run(tmp_path):
+    base = f"oneconv-test-{uuid.uuid4().hex[:8]}"
+    command = spawn.Launch(["sleep", "30"], {})
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            names = list(pool.map(lambda _: spawn.start_free(base, str(tmp_path), command), range(4)))
+    finally:
+        for name in [base, *(f"{base}-{n}" for n in range(2, 6))]:
+            subprocess.run(["tmux", "kill-session", "-t", f"={name}"], check=False, capture_output=True)
+    assert sorted(names) == [base, f"{base}-2", f"{base}-3", f"{base}-4"]
+
+
+def test_agents_recorded_at_once_are_all_kept(monkeypatch):
+    load = spawn.load_registry
+
+    def slow_load():
+        rows = load()
+        time.sleep(0.05)  # widens the gap between reading the file and writing it back
+        return rows
+    monkeypatch.setattr(spawn, "load_registry", slow_load)
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda n: spawn.record(spawn.Spawned(f"agent-{n}", "claude", "/w")), range(6)))
+    assert len(load()) == 6
+
+
+def test_spawn_reports_the_name_tmux_gave(monkeypatch, tmp_path):
+    taken = [f"cursor-{tmp_path.name}"]
+    monkeypatch.setattr(spawn, "_tmux", _refusing(taken))
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: False)
+    monkeypatch.setattr(router, "whoami", lambda *a, **kw: SENDER)
+    _sessions(monkeypatch, "cursor", lambda: [LiveSession("cursor", "k9", str(tmp_path))] if len(taken) > 1 else [])
+    result = CliRunner().invoke(build_live_group(["one-conv"]),
+                                ["spawn", "cursor", "--cwd", str(tmp_path), "--brief", "b", "--yes", "--json"])
+    assert json.loads(result.output)["tmux"] == f"cursor-{tmp_path.name}-2"
+
+
+def test_spawn_refuses_a_session_name_that_is_taken(monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "_tmux", _refusing(["review"]))
+    monkeypatch.setattr(router, "whoami", lambda *a, **kw: SENDER)
+    _sessions(monkeypatch, "cursor", lambda: [])
+    result = CliRunner().invoke(build_live_group(["one-conv"]), [
+        "spawn", "cursor", "--cwd", str(tmp_path), "--brief", "b", "--session", "review", "--yes"])
+    assert "tmux session review exists already" in result.output
+
+
+def _panes(monkeypatch, panes, parents):
+    """tmux panes as {pane pid: session name} and the process tree as {pid: parent pid}."""
+    listing = "".join(f"{pid} {name}\n" for pid, name in panes.items())
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, listing, ""))
+    monkeypatch.setattr(spawn.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0, f"{parents.get(int(argv[-1]), 1)}\n", ""))
+
+
+@pytest.mark.parametrize(("pid", "other"), [(20, True), (21, True), (10, False), (99, False), (None, False)],
+                         ids=["another-pane", "child-in-another-pane", "own-pane", "outside-tmux", "no-pid"])
+def test_other_pane(monkeypatch, pid, other):
+    _panes(monkeypatch, {10: "codex-docs", 20: "codex-docs-2"}, {21: 20})
+    assert spawn.other_pane(LiveSession("claude", "s", pid=pid), "codex-docs") is other
+
+
+def test_a_session_another_spawn_recorded_is_not_taken_twice(started, monkeypatch, tmp_path):
+    spawn.record(spawn.Spawned("cursor-first", "cursor", str(tmp_path), "cursor:k9"))
+    _sessions(monkeypatch, "cursor", lambda: [LiveSession("cursor", "k9", str(tmp_path))] if started else [])
+    with pytest.raises(spawn.NotRegistered):
+        spawn.start_agent("cursor", spawn.Launch(["agent"], {}), str(tmp_path), "cursor-second", 0)
+
+
+def test_a_session_in_another_spawns_pane_is_not_taken(started, monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "other_pane", lambda session, name: True)
+    _sessions(monkeypatch, "cursor", lambda: [LiveSession("cursor", "k9", str(tmp_path), pid=5)] if started else [])
+    with pytest.raises(spawn.NotRegistered):
+        spawn.start_agent("cursor", spawn.Launch(["agent"], {}), str(tmp_path), "cursor-second", 0)
+
+
+def test_an_agent_stopped_while_it_registers_is_not_recorded_again(started, monkeypatch, tmp_path):
+    def sessions():
+        if started:
+            spawn.stop(spawn.load_registry()["cursor-gone"])
+        return [LiveSession("cursor", "k9", str(tmp_path))] if started else []
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    _sessions(monkeypatch, "cursor", sessions)
+    with pytest.raises(spawn.NotRegistered):
+        spawn.start_agent("cursor", spawn.Launch(["agent"], {}), str(tmp_path), "cursor-gone", 0, exact_name=True)
+
+
+def test_start_runs_the_harness_this_process_finds_not_the_one_tmux_would(monkeypatch, tmp_path):
+    program = tmp_path / "codex"
+    program.symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    sent = []
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: sent.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
+    spawn.start("codex-docs", "/w", spawn.Launch(["codex", "brief"], {}))
+    assert sent[0][sent[0].index("--") + 1:] == (str(program), "brief")
+
+
+def test_start_prepares_claude_whatever_folder_its_command_is_in(monkeypatch, tmp_path):
+    prepared = []
+    monkeypatch.setattr(spawn, "prepare_claude", prepared.append)
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    spawn.start("claude-docs", "/w", spawn.Launch([str(tmp_path / "claude"), "--", "brief"], {}))
+    assert prepared == ["/w"]
+
+
+def test_an_agent_whose_address_live_stop_filled_in_while_it_registered_still_starts(started, monkeypatch, tmp_path):
+    def sessions():
+        if started:
+            # What `live stop` and the swarm watcher do while this agent registers.
+            spawn.claim_addresses(spawn.load_registry(), lambda harness: [LiveSession("cursor", "k9", str(tmp_path))])
+        return [LiveSession("cursor", "k9", str(tmp_path))] if started else []
+    _sessions(monkeypatch, "cursor", sessions)
+    assert spawn.start_agent("cursor", spawn.Launch(["agent"], {}), str(tmp_path), "cursor-docs", 0)[1].id == "k9"
+
+
+def test_an_agent_given_another_session_meanwhile_does_not_take_a_second_one(started, monkeypatch, tmp_path):
+    def sessions():
+        if started:
+            with spawn.changing() as registry:
+                registry["cursor-docs"].address = "cursor:other"
+        return [LiveSession("cursor", "k9", str(tmp_path))] if started else []
+    _sessions(monkeypatch, "cursor", sessions)
+    with pytest.raises(spawn.NotRegistered):
+        spawn.start_agent("cursor", spawn.Launch(["agent"], {}), str(tmp_path), "cursor-docs", 0)
+
+
+def test_stop_keeps_the_agent_that_took_the_name_since(killed):
+    old = spawn.Spawned("codex-review", "codex", "/w/review", "codex:old", "", 1.0)
+    spawn.record(spawn.Spawned("codex-review", "codex", "/w/review", "codex:new", "", 2.0))
+    spawn.stop(old)
+    assert spawn.load_registry()["codex-review"].address == "codex:new"
+
+
+def test_stop_of_an_agent_stopped_already_leaves_the_session_that_took_its_name(killed):
+    spawn.record(spawn.Spawned("codex-review", "codex", "/w/review", "codex:new", "", 2.0))
+    spawn.stop(spawn.Spawned("codex-review", "codex", "/w/review", "codex:old", "", 1.0))
+    assert killed == []
+
+
+def test_tmux_starts_an_agent_while_the_registry_is_locked(monkeypatch, tmp_path):
+    held = []
+
+    def tmux(*args):
+        if args[0] == "new-session":
+            with spawn.registry_path().with_name("spawned.lock").open("a") as other:
+                try:
+                    spawn.fcntl.flock(other, spawn.fcntl.LOCK_EX | spawn.fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+        return subprocess.CompletedProcess(args, 0, "", "")
+    monkeypatch.setattr(spawn, "_tmux", tmux)
+    monkeypatch.setattr(spawn, "tmux_taken", lambda name: True)
+    _sessions(monkeypatch, "cursor", lambda: [LiveSession("cursor", "k9", str(tmp_path))])
+    with pytest.raises(spawn.NotRegistered):
+        spawn.start_agent("cursor", spawn.Launch(["agent"], {}), str(tmp_path), "cursor-docs", 0, exact_name=True)
+    assert held == [True]
+
+
+CLAUDE_NO_LOGIN = """❯ say hi
+  ⎿  Not logged in · Please run /login
+
+────────────────────────────────────────
+❯ Once fixed, send a message
+────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents              Not logged in · run /login
+                                                                        ◐ medium · /effort"""
+CODEX_NO_LOGIN = """  Welcome to Codex, OpenAI's command-line coding agent
+
+  Choose how you want to use Codex.
+
+> 1. Sign in with ChatGPT
+     Usage included with Plus, Pro, Business, and Enterprise plans
+
+  2. Sign in with Device Code
+     Sign in from another device with a one-time code
+
+  Press enter to continue"""
+CLAUDE_WORKING_ON_LOGIN_WORDS = """❯ Fix the page that says Not logged in · run /login
+  and the menu 1. Sign in with ChatGPT
+
+✢ Forming… (3s)
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"""
+
+
+@pytest.mark.parametrize(("harness", "text", "login"), [
+    ("claude", CLAUDE_NO_LOGIN, "claude auth login"),
+    ("codex", CODEX_NO_LOGIN, "codex login --device-auth"),
+    ("claude", CLAUDE_WORKING_ON_LOGIN_WORDS, ""),
+    ("claude", "❯ explain the notice Not logged in · run /login to me\n" + "\n".join(f"line {n}" for n in range(14)), ""),
+    ("codex", "› Fix 1. Sign in with ChatGPT\n\n  gpt-6 · 100% left", ""),
+    ("cursor", CLAUDE_NO_LOGIN, ""),
+], ids=["claude-status-line", "codex-sign-in-menu", "brief-with-the-words-while-working", "brief-above-the-interface",
+        "codex-brief-with-the-words", "harness-without-a-notice"])
+def test_no_login(harness, text, login):
+    assert spawn.no_login(harness, text) == login
+
+
+def test_an_agent_without_a_login_is_stopped_and_named(started, monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CLAUDE_NO_LOGIN)
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    _sessions(monkeypatch, "claude", lambda: [LiveSession("claude", "k9", str(tmp_path))] if started else [])
+    with pytest.raises(spawn.NoLogin, match="claude auth login"):
+        spawn.start_agent("claude", spawn.Launch(["claude"], {}), str(tmp_path), "claude-docs", 0)
+
+
+def test_an_agent_without_a_login_does_not_stay_recorded(started, monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CLAUDE_NO_LOGIN)
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    _sessions(monkeypatch, "claude", lambda: [LiveSession("claude", "k9", str(tmp_path))] if started else [])
+    with pytest.raises(spawn.NoLogin):
+        spawn.start_agent("claude", spawn.Launch(["claude"], {}), str(tmp_path), "claude-docs", 0)
+    assert spawn.load_registry() == {}
+
+
+def test_spawn_names_the_missing_login_of_an_agent_that_never_registers(started, monkeypatch, tmp_path):
+    _sessions(monkeypatch, "codex", lambda: [])
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CODEX_NO_LOGIN)
+    result = CliRunner().invoke(build_live_group(["one-conv"]),
+                                ["spawn", "codex", "--cwd", str(tmp_path), "--brief", "b", "--timeout", "0", "--yes"])
+    assert "it has no login (codex login --device-auth)" in result.output

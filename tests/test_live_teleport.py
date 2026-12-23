@@ -756,6 +756,18 @@ def test_post_retries_under_one_message_id():
     assert len({message["id"] for message in hub.posts}) == 1
 
 
+def test_retry_after_a_gateway_error_preserves_the_request_id():
+    hub = RefusingHub(1, hubclient.HubRefused(502, "bad gateway"))
+    ident = teleport.post_request(hub, "box", "unknown", {"kind": "agent-start"}, sleep=lambda _: None)
+    assert [message["id"] for message in hub.posts] == [ident, ident]
+
+
+def test_a_gateway_error_cannot_prove_an_agent_did_not_start():
+    hub = RefusingHub(teleport.POST_ATTEMPTS, hubclient.HubRefused(503, "not available"))
+    with pytest.raises(teleport.NoAnswer):
+        teleport.post_request(hub, "box", "unknown", {"kind": "agent-start"}, sleep=lambda _: None)
+
+
 def test_post_gives_up_on_a_sender_never_published():
     hub = RefusingHub(10_000, UNPUBLISHED_SENDER)
     with pytest.raises(teleport.TeleportError, match="this node published"):

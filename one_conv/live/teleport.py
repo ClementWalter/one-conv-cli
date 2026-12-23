@@ -40,7 +40,6 @@ POST_ATTEMPTS = 3
 # The bridge publishes its sessions every PUBLISH_SECONDS; a session started moments ago (e.g. by
 # `live spawn`) is not yet a sender the relay accepts, so the first post waits up to two rounds.
 UNPUBLISHED_WAIT = 2 * bridge.PUBLISH_SECONDS + 5.0
-UNPUBLISHED = "this node published"
 UNPUBLISHED_STEP = 2.0
 # Histories `archive-sync.py --source` names for each harness.
 ARCHIVE_SOURCE = {"claude": "claude", "codex": "codex", "omp": "omp", "cursor": "cursor-cli", "agy": "agy"}
@@ -71,8 +70,7 @@ def post_request(hub: hubclient.HubClient, node: str, sender: str, request: dict
             hub.post(message)
             return message["id"]
         except (hubclient.HubRefused, hubclient.HubUnavailable) as error:
-            if (isinstance(error, hubclient.HubRefused) and error.status == 403
-                    and UNPUBLISHED in str(error) and unpublished_waited < UNPUBLISHED_WAIT):
+            if hubclient.unpublished(error) and unpublished_waited < UNPUBLISHED_WAIT:
                 sleep(UNPUBLISHED_STEP)
                 unpublished_waited += UNPUBLISHED_STEP
                 continue

@@ -17,7 +17,7 @@ def add_check_command(box_group: click.Group, launcher: list[str]) -> None:
         "  one-conv live box check cloud-box --harness claude --peer other-box --json"))
     @click.argument("node")
     @click.option("--repair", is_flag=True, help="Set the box up again when a row fails, then check once more.")
-    @click.option("--peer", default="", help="The other box to exchange a message with. Default: a registered one that is online.")
+    @click.option("--peer", default="", help="The other box to exchange a message with. Default: try online managed boxes until one answers.")
     @click.option("--harness", "harnesses", multiple=True, type=click.Choice(sorted(box_create.LOGINS)),
                   help="Check this agent's login and answers. Repeatable. Defaults to configured agents.")
     @click.option("--cwd", default=".", type=click.Path(exists=True, file_okay=False),
@@ -33,7 +33,7 @@ def add_check_command(box_group: click.Group, launcher: list[str]) -> None:
         kept as a dated proof: new code repeats the kill, a new service definition both.
 
         Exit code: 0 ready, 1 failed, 3 when only the exchange with another box is missing because no other
-        box is online.
+        box answers.
         """
         def read(address: str) -> str:
             result = subprocess.run([*launcher, "local", "thread", address], check=False, capture_output=True, text=True,

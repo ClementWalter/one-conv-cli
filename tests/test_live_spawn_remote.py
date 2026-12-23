@@ -1,5 +1,6 @@
 """Agents on other machines: what a machine's bridge does for a request, and what the asking machine records."""
 
+import json
 import subprocess
 
 import pytest
@@ -258,6 +259,17 @@ def test_agents_carries_no_screen_unless_asked(members):
     assert _listed(swarm="ab12cd")["rows"][0]["screen"] == ""
 
 
+def test_agents_says_an_agent_waits_on_a_prompt_without_showing_its_screen(members):
+    members.screens["swarm-ab12cd-2-claude"] = "token=canary-9f2c\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"
+    row = _listed(swarm="ab12cd")["rows"][0]
+    assert (row["prompt"], "canary" in json.dumps(row)) == (True, False)
+
+
+def test_agents_says_why_an_agent_cannot_take_a_turn(members):
+    members.screens["swarm-ab12cd-2-claude"] = "❯ say hi\n  ⎿  Not logged in · Please run /login\n❯ \n  Not logged in · run /login"
+    assert _listed(swarm="ab12cd")["rows"][0]["trouble"] == "claude has no login on box-1: log it in with `claude auth login`"
+
+
 def test_agents_carries_the_foot_of_each_screen(members):
     assert _listed(swarm="ab12cd", lines=500)["rows"][0]["screen"].splitlines()[0] == "line 19"
 
@@ -493,7 +505,8 @@ def test_stop_swarm_keeps_the_pointers_of_a_machine_that_did_not_answer(pointers
 
 def _there(name, node="box-1", **fields):
     return {"tmux": name, "node": node, "harness": "claude", "cwd": "/w", "address": f"{node}/claude:{name}", "by": "",
-            "started": 5.0, "swarm": "ab12cd", "running": True, "attached": False, "screen": "❯ ", "mark": "m1", **fields}
+            "started": 5.0, "swarm": "ab12cd", "running": True, "attached": False, "screen": "", "mark": "m1", "prompt": True,
+            **fields}
 
 
 BOX1 = {"node": "box-1", "rows": [_there("swarm-ab12cd-2-claude"), _there("swarm-ab12cd-3-codex")]}
@@ -507,7 +520,12 @@ def test_survey_lists_every_member_on_every_machine(pointers):
 
 def test_survey_shows_what_a_member_on_another_machine_shows(pointers):
     pointers.answers.update({("box-1", "agents"): BOX1, ("box-2", "agents"): BOX2})
-    assert spawn_remote.survey("ab12cd")[1]["box-1:swarm-ab12cd-2-claude"] == spawn_remote.Look(True, False, "❯ ", "m1")
+    assert spawn_remote.survey("ab12cd")[1]["box-1:swarm-ab12cd-2-claude"] == spawn_remote.Look(True, False, "", "m1", True)
+
+
+def test_survey_asks_for_no_screen_text(pointers):
+    spawn_remote.survey("ab12cd")
+    assert {fields["lines"] for _, _, fields in pointers.asked} == {0}
 
 
 def test_survey_looks_at_a_member_on_this_machine_in_tmux(pointers):
@@ -594,3 +612,298 @@ def test_press_reaches_an_agent_on_another_machine(pointers):
 def test_press_reports_a_machine_that_did_not_take_it(pointers):
     pointers.answers[("box-1", "agent-press")] = remote.Unreachable("cut")
     assert spawn_remote.press(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"]) is False
+
+
+# --- a login the machine refuses ---
+
+
+@pytest.fixture
+def registered_box(monkeypatch):
+    """This machine registered box-1 and gives it Claude's token from a 1Password reference."""
+    from types import SimpleNamespace
+
+    from one_conv.live import box
+    monkeypatch.setattr(box, "load", lambda: {"box-1": SimpleNamespace(
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "op://Vault/boxes/claude"}, op_account="team.example")})
+    # The box still has every variable: nothing is given again.
+    monkeypatch.setattr(box, "ensure_env", lambda item: False)
+
+
+def test_renewal_names_the_variable_its_reference_and_its_account(registered_box):
+    assert spawn_remote.renewal("box-1", "claude").startswith(
+        "box-1 gets CLAUDE_CODE_OAUTH_TOKEN from op://Vault/boxes/claude in 1Password account team.example:")
+
+
+def test_renewal_names_the_command_that_gives_the_box_the_value_again(registered_box):
+    assert "`one-conv live box check box-1 --repair` gives the box its value again" in spawn_remote.renewal("box-1", "claude")
+
+
+def test_renewal_of_a_harness_the_box_has_no_reference_for_says_where_to_look(registered_box):
+    assert spawn_remote.renewal("box-1", "codex").startswith(
+        "A box gets CODEX_ACCESS_TOKEN from a 1Password reference kept by the machine that registered it")
+
+
+def test_renewal_on_a_machine_that_did_not_register_the_box_says_where_to_look(mac):
+    assert "`one-conv live box ls` there" in spawn_remote.renewal("box-1", "claude")
+
+
+@pytest.mark.parametrize("refusal", [
+    "claude has no login on box-1: log it in with `claude auth login`. The agent was stopped.",
+    "claude's login was refused on box-1 (API Error: 401): its token is invalid, expired or revoked.",
+], ids=["no-login", "refused-login"])
+def test_a_start_refused_for_its_login_says_what_to_renew(mac, registered_box, refusal):
+    mac.answers[("box-1", "agent-start")] = remote.Refused(refusal)
+    with pytest.raises(remote.Refused, match="box-1 gets CLAUDE_CODE_OAUTH_TOKEN from op://Vault/boxes/claude"):
+        _ask_start()
+
+
+def test_a_start_refused_for_another_reason_is_left_as_it_is(mac, registered_box):
+    mac.answers[("box-1", "agent-start")] = remote.Refused("/w is not a folder on box-1")
+    with pytest.raises(remote.Refused, match=r"^/w is not a folder on box-1$"):
+        _ask_start()
+
+
+def test_a_refused_login_reaches_the_asker_with_its_machine(monkeypatch, box):
+    monkeypatch.setattr(spawn, "start_agent", lambda *a, **kw: (_ for _ in ()).throw(spawn.NoLogin(
+        spawn.login_trouble("claude", "∷ Please run /login · API Error: 401 OAuth access token is invalid.\n❯ "))))
+    with pytest.raises(remote.Refused, match=r"claude's login was refused on box-1 \(API Error: 401"):
+        _start(box, harness="claude")
+
+
+def test_stop_by_address_ends_the_agent_that_holds_it(members):
+    spawn_remote.handle({"kind": "agent-stop", "address": "box-1/claude:claude-hired"}, "mac/user")
+    assert members.killed == ["claude-hired"]
+
+
+def test_stop_by_an_address_nobody_holds_here_ends_nothing(members):
+    assert spawn_remote.handle({"kind": "agent-stop", "address": "box-1/claude:nobody"}, "mac/user")["stopped"] == []
+
+
+def test_stop_by_address_never_reaches_a_session_spawn_did_not_record(members):
+    spawn_remote.handle({"kind": "agent-stop", "address": "box-1/claude:users-own-session"}, "mac/user")
+    assert members.killed == []
+
+
+def test_stop_address_says_whether_the_machine_stopped_an_agent(mac):
+    mac.answers[("box-3", "agent-stop")] = {"stopped": [{"tmux": "x", "was_running": True}]}
+    assert spawn_remote.stop_address("box-3/claude:9f2c") is True
+
+
+def test_stop_address_asks_the_machine_in_the_address(mac):
+    spawn_remote.stop_address("box-3/claude:9f2c")
+    assert mac.asked == [("box-3", "agent-stop", {"address": "box-3/claude:9f2c"})]
+
+
+def test_survey_says_why_a_member_elsewhere_cannot_take_a_turn(pointers):
+    pointers.answers[("box-1", "agents")] = {"node": "box-1", "rows": [_there("swarm-ab12cd-2-claude", trouble="no login")]}
+    assert spawn_remote.survey("ab12cd")[1]["box-1:swarm-ab12cd-2-claude"].trouble == "no login"
+
+
+# --- a machine that restarted between its check and the start ---
+
+CODEX_SIGN_IN = """  Welcome to Codex, OpenAI's command-line coding agent
+
+> 1. Sign in with ChatGPT
+     Usage included with Plus, Pro, Business, and Enterprise plans
+
+  2. Sign in with Device Code
+
+  Press enter to continue"""
+
+
+def test_a_start_is_refused_when_the_machine_lost_a_variable_it_needs(monkeypatch, box):
+    monkeypatch.setattr(spawn_remote, "server_variables", lambda: {"OTHER"})
+    with pytest.raises(remote.Refused, match="box-1 lost the variables A_TOKEN, B_TOKEN: its tmux server restarted"):
+        _start(box, needs=["B_TOKEN", "A_TOKEN", "OTHER"])
+
+
+def test_a_start_refused_for_lost_variables_starts_no_session(monkeypatch, box):
+    monkeypatch.setattr(spawn_remote, "server_variables", set)
+    with pytest.raises(remote.Refused):
+        _start(box, needs=["A_TOKEN"])
+    assert box.started == []
+
+
+def test_a_start_goes_ahead_on_a_machine_that_has_the_variables_it_needs(monkeypatch, box):
+    monkeypatch.setattr(spawn_remote, "server_variables", lambda: {"A_TOKEN"})
+    _registers(monkeypatch, box)
+    assert _start(box, needs=["A_TOKEN"])["state"] == "registered"
+
+
+def test_a_start_that_needs_no_variable_does_not_ask_tmux_for_them(monkeypatch, box):
+    monkeypatch.setattr(spawn_remote, "server_variables", lambda: pytest.fail("asked"))
+    _registers(monkeypatch, box)
+    assert _start(box)["state"] == "registered"
+
+
+@pytest.mark.parametrize("needs", ["A_TOKEN", ["two words"], ["A=b"], [7], [f"N{n}" for n in range(17)]],
+                         ids=["not-a-list", "a-space", "a-value", "not-text", "too-many"])
+def test_a_start_takes_only_variable_names_as_needs(box, needs):
+    with pytest.raises(ValueError, match="needs as a list of variable names"):
+        _start(box, needs=needs)
+
+
+def test_the_variables_of_tmux_are_listed_without_their_values(monkeypatch):
+    asked = []
+    monkeypatch.setattr(spawn_remote.subprocess, "run", lambda command, **kw: asked.append(command) or subprocess.CompletedProcess(
+        command, 0, "A_TOKEN\n", ""))
+    spawn_remote.server_variables()
+    assert asked == ["tmux show-environment -g 2>/dev/null | cut -d= -f1"]
+
+
+def test_a_variable_tmux_was_told_to_remove_is_not_one_it_gives(monkeypatch):
+    monkeypatch.setattr(spawn_remote.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(
+        command, 0, "A_TOKEN\n-B_TOKEN\n", ""))
+    assert spawn_remote.server_variables() == {"A_TOKEN", "-B_TOKEN"}
+
+
+def _asks_for_its_login(monkeypatch, box):
+    monkeypatch.setattr(router.ADAPTERS["codex"], "list_sessions", lambda: [])
+    monkeypatch.setattr(spawn, "start", lambda name, cwd, command: box.screens.__setitem__(name, CODEX_SIGN_IN))
+
+
+def test_an_agent_that_asks_for_its_login_before_it_registers_is_refused(monkeypatch, box):
+    _asks_for_its_login(monkeypatch, box)
+    with pytest.raises(remote.Refused, match=r"codex has no login on box-1: log it in with `codex login --device-auth`\. The "
+                                             r"agent was stopped\."):
+        _start(box, harness="codex")
+
+
+def test_an_agent_that_asks_for_its_login_before_it_registers_is_not_left_running(monkeypatch, box):
+    _asks_for_its_login(monkeypatch, box)
+    with pytest.raises(remote.Refused):
+        _start(box, harness="codex", tmux="codex-w-1a2b")
+    assert (box.killed, spawn.load_registry()) == (["codex-w-1a2b"], {})
+
+
+@pytest.fixture
+def given(mac, registered_box, monkeypatch):
+    """box-1 is this machine's box: `pushed` counts how often it was given its variables again, `replies` its answers."""
+    from one_conv.live import box
+    mac.pushed, mac.replies = [], []
+    monkeypatch.setattr(box, "ensure_env", lambda item: mac.pushed.append(1) or True)
+
+    def answer(fields):
+        reply = mac.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+    mac.answers[("box-1", "agent-start")] = answer
+    return mac
+
+
+LOST = "box-1 lost the variables CLAUDE_CODE_OAUTH_TOKEN: its tmux server restarted since it was given them. `one-conv live box check box-1 --repair` gives them again."
+NO_LOGIN = "claude has no login on box-1: log it in with `claude auth login`. The agent was stopped."
+
+
+def test_start_names_the_variables_this_machine_gave_the_box(mac, registered_box):
+    mac.answers[("box-1", "agent-start")] = REGISTERED
+    _ask_start()
+    assert mac.asked[0][2]["needs"] == ["CLAUDE_CODE_OAUTH_TOKEN"]
+
+
+def test_start_names_no_variable_for_a_machine_it_did_not_register(mac):
+    mac.answers[("box-1", "agent-start")] = REGISTERED
+    _ask_start()
+    assert mac.asked[0][2]["needs"] == []
+
+
+@pytest.mark.parametrize("refusal", [LOST, NO_LOGIN], ids=["variables-lost", "no-login"])
+def test_a_box_that_lost_its_variables_is_given_them_and_asked_once_more(given, refusal):
+    given.replies += [remote.Refused(refusal), REGISTERED]
+    assert _ask_start().address == "box-1/claude:new"
+
+
+def test_a_box_that_lost_its_variables_is_given_them_once(given):
+    given.replies += [remote.Refused(LOST), REGISTERED]
+    _ask_start()
+    assert given.pushed == [1]
+
+
+def test_a_box_refused_twice_for_its_login_says_what_to_renew(given):
+    given.replies += [remote.Refused(NO_LOGIN), remote.Refused(NO_LOGIN)]
+    with pytest.raises(remote.Refused, match="box-1 gets CLAUDE_CODE_OAUTH_TOKEN from op://Vault/boxes/claude"):
+        _ask_start()
+
+
+def test_a_box_is_asked_twice_at_most(given):
+    given.replies += [remote.Refused(NO_LOGIN), remote.Refused(NO_LOGIN), REGISTERED]
+    with pytest.raises(remote.Refused):
+        _ask_start()
+    assert given.replies == [REGISTERED]
+
+
+def test_a_box_that_loses_its_variables_again_says_so_as_it_is(given):
+    given.replies += [remote.Refused(LOST), remote.Refused(LOST)]
+    with pytest.raises(remote.Refused, match=r"gives them again\.$"):
+        _ask_start()
+
+
+def test_a_box_that_has_all_its_variables_is_not_asked_again(mac, registered_box):
+    mac.answers[("box-1", "agent-start")] = remote.Refused(NO_LOGIN)
+    with pytest.raises(remote.Refused):
+        _ask_start()
+    assert len(mac.asked) == 1
+
+
+def test_a_value_that_cannot_be_read_is_named_with_the_refusal(given, monkeypatch):
+    from one_conv.live import box
+    monkeypatch.setattr(box, "ensure_env", lambda item: (_ for _ in ()).throw(box.BoxError(
+        "CLAUDE_CODE_OAUTH_TOKEN for box-1: 1Password is locked")))
+    given.replies += [remote.Refused(LOST)]
+    with pytest.raises(remote.Refused, match="They could not be given again: CLAUDE_CODE_OAUTH_TOKEN for box-1: 1Password is locked"):
+        _ask_start()
+
+
+def test_a_box_of_another_machine_is_given_its_variables_by_that_machine(mac, monkeypatch):
+    monkeypatch.setattr(remote, "broker", lambda node="": "keeper")
+    replies = [remote.Refused(NO_LOGIN), REGISTERED]
+    mac.answers[("box-1", "agent-start")] = lambda fields: replies.pop(0) if len(replies) == 1 else (_ for _ in ()).throw(replies.pop(0))
+    _ask_start()
+    assert [(node, kind) for node, kind, _ in mac.asked] == [("box-1", "agent-start"), ("keeper", "box-start"),
+                                                             ("box-1", "agent-start")]
+
+
+def test_a_box_nobody_manages_is_not_asked_again(mac, monkeypatch):
+    monkeypatch.setattr(remote, "broker", lambda node="": (_ for _ in ()).throw(remote.Refused("no online broker managing box-1")))
+    mac.answers[("box-1", "agent-start")] = remote.Refused(NO_LOGIN)
+    with pytest.raises(remote.Refused):
+        _ask_start()
+    assert len(mac.asked) == 1
+
+
+@pytest.fixture
+def kept_elsewhere(mac, monkeypatch):
+    """box-1 was registered by node `keeper`, which names the variable it gave it."""
+    from one_conv.live import box_create
+    monkeypatch.setattr(spawn_remote, "_given", {})
+    monkeypatch.setattr(box_create, "ready", lambda node, *a: ["CODEX_ACCESS_TOKEN"])
+    monkeypatch.setattr(remote, "send_checkout", lambda node, cwd: "/srv/code/w")
+    monkeypatch.setattr(remote, "broker", lambda node="": "keeper")
+    mac.answers[("keeper", "box-start")] = {"node": "box-1", "env": ["CODEX_ACCESS_TOKEN", "GH_TOKEN"]}
+    return mac
+
+
+def test_a_start_on_a_box_of_another_machine_names_the_variables_its_keeper_gave_it(kept_elsewhere):
+    kept_elsewhere.answers[("box-1", "agent-start")] = REGISTERED
+    spawn_remote.prepare(["box-1"], "/w", False, {}, lambda line: None)
+    _ask_start()
+    assert kept_elsewhere.asked[0][2]["needs"] == ["CODEX_ACCESS_TOKEN"]
+
+
+def test_a_box_given_its_variables_again_by_its_keeper_is_asked_with_the_names_the_keeper_says(kept_elsewhere):
+    replies = [remote.Refused(NO_LOGIN), REGISTERED]
+    kept_elsewhere.answers[("box-1", "agent-start")] = lambda fields: replies.pop(0) if len(replies) == 1 else (
+        _ for _ in ()).throw(replies.pop(0))
+    _ask_start()
+    assert kept_elsewhere.asked[-1][2]["needs"] == ["CODEX_ACCESS_TOKEN", "GH_TOKEN"]
+
+
+def test_names_a_keeper_sends_that_are_no_variable_names_are_left_out(kept_elsewhere, monkeypatch):
+    monkeypatch.setattr(spawn_remote, "_given", {"box-1": ["GOOD_ONE", "two words", 7, "A=b"]})
+    assert spawn_remote.needed("box-1") == ["GOOD_ONE"]
+
+
+def test_no_more_names_are_sent_than_a_machine_takes(kept_elsewhere, monkeypatch):
+    monkeypatch.setattr(spawn_remote, "_given", {"box-1": [f"N{n}" for n in range(40)]})
+    assert len(spawn_remote.needed("box-1")) == spawn_remote.MAX_NEEDS

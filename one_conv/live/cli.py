@@ -365,7 +365,8 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         unconfirmed), held while the agent is busy, queued while a Claude Code session is not
         running, or stored while it has not been handed over yet. A message held on this
         machine shows `held until ... is idle` or `queued until ... runs again`, then
-        delivered, unconfirmed or expired.
+        delivered, unconfirmed or expired. A message still queued here or refused by the
+        relay shows its local status and reason.
         """
         if not HUB_MESSAGE_ID.fullmatch(message_id):
             raise click.UsageError("MESSAGE_ID is the 32-character id a held send or a send through the relay printed.")
@@ -377,6 +378,16 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                 click.echo(f"{kept['detail']}")
             else:
                 click.echo(f"{kept['status']}: {kept['target']} ({kept['detail']})")
+            return
+        local = hubclient.local_status(message_id)
+        if local:
+            if as_json:
+                click.echo(json.dumps(local))
+            elif local["status"] == "queued":
+                since = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(local["since"]))
+                click.echo(f"queued here since {since}, {local['reason']}")
+            else:
+                click.echo(f"refused: {local['reason']}")
             return
         try:
             hub = hubclient.configured()
@@ -670,6 +681,12 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         started = sorted(outcome for outcome in outcomes if isinstance(outcome, tuple))
         failed = sorted((outcome for outcome in outcomes if isinstance(outcome, dict)), key=lambda item: item["index"])
         if not started:
+            if as_json:
+                # Each failure says what to repair or renew; the error alone would drop them.
+                click.echo(json.dumps({"swarm": swarm_id, "topic": swarm.topic(swarm_id), "lead": None,
+                                       "report_to": swarm.report_target(initiator), "members": [], "failed": failed,
+                                       "roster_undelivered": []}))
+                raise SystemExit(1)
             raise click.ClickException(f"no member of swarm {swarm_id} registered.")
         # A lead that never registered hands the role to the first member that did.
         acting_lead = lead if any(index == lead for index, *_ in started) else started[0][0]

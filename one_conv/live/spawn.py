@@ -440,7 +440,18 @@ class NotRegistered(RuntimeError):
 
 
 class NoLogin(RuntimeError):
-    """An agent that registered but cannot take a turn: its harness is not logged in. It was stopped."""
+    """An agent that registered but cannot take a turn: its harness has no login, or its login was refused. It was stopped."""
+
+
+# Footer lines a prompt can take; text higher on the screen is conversation.
+FOOTER_LINES = 6
+_PROMPT = re.compile(r"\besc to (?:cancel|skip|go back|dismiss)\b|\(esc or ", re.IGNORECASE)
+
+
+def waits_on_prompt(text: str) -> bool:
+    """Whether screen `text` ends on a prompt that Escape refuses, rather than on a turn Escape would interrupt."""
+    footer = "\n".join(text.splitlines()[-FOOTER_LINES:])
+    return bool(_PROMPT.search(footer)) and not _TURN_RUNS.search(footer)
 
 
 # Per harness: the lines of its own interface that say it has no login, and the command that logs it in.
@@ -448,10 +459,19 @@ class NoLogin(RuntimeError):
 NO_LOGIN = {"claude": (re.compile(r"Not logged in · run /login\s*$", re.MULTILINE), "claude auth login"),
             "codex": (re.compile(r"^\s*>?\s*1\. Sign in with ChatGPT\s*$(?s:.*)^\s*>?\s*2\. Sign in with Device Code\s*$",
                                  re.MULTILINE), "codex login --device-auth")}
+# Per harness: the line its interface answers a turn with when the service refuses its login. Only the
+# status is taken from it: the rest of the line is the service's text, which a message must not carry on.
+REFUSED_LOGIN = {"claude": re.compile(r"^\W*(?:Please run /login · )?(API Error: 40[13])\b", re.MULTILINE)}
+# The variables a harness reads its token from, in the order it prefers them.
+LOGIN_VARIABLES = {"claude": ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"), "codex": ("CODEX_ACCESS_TOKEN",)}
 # Lines at the bottom of a screen that are the harness's interface; a brief shows higher up.
 INTERFACE_LINES = 12
-# How long a registered agent gets to show that its first turn runs, or that it has no login.
-FIRST_TURN_SECONDS = 6.0
+# How long a registered agent gets to show that its login works; a machine that just booted is slow.
+FIRST_TURN_SECONDS = 30.0
+# A turn still running after this long got past its login: a refused one ends at the service's first answer.
+ACCEPTED_SECONDS = 6.0
+# An interface that shows no notice and stays as it is for this long has ended its turn, or waits for the person.
+SETTLED_SECONDS = 3.0
 _TURN_RUNS = re.compile(r"\besc to interrupt\b", re.IGNORECASE)
 
 
@@ -462,20 +482,47 @@ def no_login(harness: str, text: str) -> str:
     return marker[1] if marker and not _TURN_RUNS.search(bottom) and marker[0].search(bottom) else ""
 
 
-def first_turn_login(name: str, harness: str, wait: float = FIRST_TURN_SECONDS,
-                     sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> str:
-    """The login command once a registered agent's screen says it has no login; empty once its turn runs or `wait` passed.
+def refused_login(harness: str, text: str) -> str:
+    """The error status when the bottom of screen `text` shows the service refused the harness's login; empty otherwise."""
+    marker = REFUSED_LOGIN.get(harness)
+    bottom = "\n".join([line for line in text.splitlines() if line.strip()][-INTERFACE_LINES:])
+    found = marker.search(bottom) if marker and not _TURN_RUNS.search(bottom) else None
+    return found[1] if found else ""
 
-    A session registers and takes messages without a login, and answers each with the login notice.
+
+def login_trouble(harness: str, text: str) -> str:
+    """Why the agent whose screen is `text` cannot take a turn, and what renews its login; empty when it can."""
+    if login := no_login(harness, text):
+        return f"{harness} has no login on this machine: log it in with `{login}`"
+    if words := refused_login(harness, text):
+        return (f"{harness}'s login was refused on this machine ({words}): its token is invalid, expired or revoked. "
+                f"Renew it with `{NO_LOGIN[harness][1]}`, or renew the token it reads from "
+                f"{' or '.join(LOGIN_VARIABLES[harness])}")
+    return ""
+
+
+def first_turn_trouble(name: str, harness: str, wait: float = FIRST_TURN_SECONDS,
+                       sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> str:
+    """`login_trouble` of a registered agent once its screen shows one; empty once its login is seen to work.
+
+    A session registers and takes messages without a working login, and answers each with a notice.
+    Its first turn shows as running until the service answers, and a machine that just booted draws
+    its interface late: only a turn that keeps running counts, or an interface that stays as it is.
     """
     if harness not in NO_LOGIN:
         return ""
-    deadline = clock() + wait
+    deadline, running_since, settled_since, last = clock() + wait, None, None, ""
     while True:
-        text = screen(name, lines=40)
-        if login := no_login(harness, text):
-            return login
-        if _TURN_RUNS.search(text) or clock() >= deadline:
+        text, now = screen(name, lines=40), clock()
+        if trouble := login_trouble(harness, text):
+            return trouble
+        running = bool(_TURN_RUNS.search(text))
+        running_since = (now if running_since is None else running_since) if running else None
+        # An empty pane is an interface not drawn yet: nothing can be read from it.
+        settled_since = None if running or not text else settled_since if text == last and settled_since is not None else now
+        last = text
+        if (now >= deadline or (running_since is not None and now - running_since >= ACCEPTED_SECONDS)
+                or (settled_since is not None and now - settled_since >= SETTLED_SECONDS)):
             return ""
         sleep(0.5)
 
@@ -487,7 +534,7 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
     The tmux session is `name`, numbered when taken unless `exact_name`. `started` is the time the
     row is recorded with: with the name, it tells this agent from a later one of the same name.
     RuntimeError when tmux cannot start it, NotRegistered when it does not register within
-    `timeout` seconds, NoLogin when it registers without a login.
+    `timeout` seconds, NoLogin when it registers without a login that works.
     """
     from . import router
     adapter = router.ADAPTERS[harness]
@@ -523,8 +570,8 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
                        on_poll=prompt_answerer(name, harness), accept=claim)
     if session is None:
         raise NotRegistered(row, timeout, tmux_taken(name), screen(name))
-    if login := first_turn_login(name, harness):
+    if trouble := first_turn_trouble(name, harness):
         stop(row)
-        raise NoLogin(f"{harness} has no login on this machine, so the agent was stopped: log it in with `{login}`")
+        raise NoLogin(f"{trouble}. The agent was stopped.")
     send_inbox_brief(command, session, adapter.deliver)
     return row, session

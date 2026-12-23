@@ -280,6 +280,114 @@ def test_a_box_proven_by_a_later_one_needs_no_peer(world):
     assert rows(world, peer="")[PEER_ROW].state == OK
 
 
+@pytest.fixture
+def vanished_peer(world, monkeypatch):
+    call = world.call
+
+    def disappearing(node, kind, **fields):
+        if node == "vanished" and fields.get("step") == "probe-start":
+            raise Unreachable("lease expired")
+        return call(node, kind, **fields)
+
+    monkeypatch.setattr(world, "call", disappearing)
+    return world
+
+
+def test_a_peer_that_disappears_leaves_the_exchange_unproven(vanished_peer):
+    report = rows(vanished_peer, peer="vanished")
+    assert box_check.EXIT[box_check.verdict(list(report.values()))] == 3
+
+
+def test_a_missing_peer_is_named(vanished_peer):
+    assert "vanished" in rows(vanished_peer, peer="vanished")[PEER_ROW].detail
+
+
+def test_the_next_online_peer_can_prove_the_exchange(vanished_peer):
+    report = rows(vanished_peer, peer="", peers=lambda: ("vanished", "spare"))
+    assert report[PEER_ROW].state == OK
+
+
+def test_an_exchange_names_every_peer_tried(vanished_peer):
+    detail = rows(vanished_peer, peer="", peers=lambda: ("vanished", "spare"))[PEER_ROW].detail
+    assert ("vanished" in detail, "spare/" in detail) == (True, True)
+
+
+@pytest.fixture
+def dropped_route(world, monkeypatch):
+    call = world.call
+
+    def dropping(node, kind, **fields):
+        if fields.get("step") == "probe-ask" and fields["to"].startswith("other/"):
+            return {"from": []}
+        return call(node, kind, **fields)
+    monkeypatch.setattr(world, "call", dropping)
+    return world
+
+
+def test_a_peer_that_answers_the_caller_exposes_a_broken_route(dropped_route):
+    assert rows(dropped_route)[PEER_ROW].state == FAILED
+
+
+def test_a_peer_silent_to_both_machines_cannot_disprove_the_route(dropped_route):
+    dropped_route.silent.add("claude:stub-other")
+    assert rows(dropped_route)[PEER_ROW].state == MISSING
+
+
+def test_a_broken_route_is_not_hidden_by_another_working_peer(dropped_route):
+    assert rows(dropped_route, peer="", peers=lambda: ("other", "spare"))[PEER_ROW].state == FAILED
+
+
+def test_a_successful_fallback_reports_the_first_peers_cleanup_failure(dropped_route, monkeypatch):
+    dropped_route.silent.add("claude:stub-other")
+    call = dropped_route.call
+
+    def refuse_stop(node, kind, **fields):
+        if node == "other" and fields.get("step") == "probe-stop":
+            raise Refused("could not stop")
+        return call(node, kind, **fields)
+    monkeypatch.setattr(dropped_route, "call", refuse_stop)
+    row = rows(dropped_route, peer="", peers=lambda: ("other", "spare"))[PEER_ROW]
+    report = {"node": "cloud", "verdict": box_check.verdict([row]), "rows": [vars(row)]}
+    assert (row.state, box_check.lines(report)[1].strip()) == (
+        OK, "warning: could not confirm cleanup of check-stub-other on other")
+
+
+def test_agents_finish_before_the_kill_and_restart(world):
+    rows(world)
+    last_agent = max(i for i, (_, step, fields) in enumerate(world.calls)
+                     if step == "probe-stop" and fields["address"].endswith(":agent"))
+    assert last_agent < world.steps().index("bridge-kill") < world.steps().index("box-stop")
+
+
+def test_a_broker_is_discovered_only_once(repairable, tmp_path, monkeypatch):
+    requests = []
+    monkeypatch.setattr(repairable, "broker", lambda node="": requests.append(node) or "broker")
+    box_check.check("cloud", str(tmp_path), link=repairable, read=lambda _: stub.TITLE)
+    assert requests == ["cloud"]
+
+
+def test_the_text_report_shows_each_rows_time():
+    report = {"node": "cloud", "verdict": "ready", "rows": [vars(Row("tools", OK, "found", seconds=2.5))]}
+    assert "2.5s" in box_check.lines(report)[0]
+
+
+def test_elapsed_time_uses_the_checks_clock(world):
+    ticks = iter([1.5, 5.0])
+    checker = box_check.Checker("cloud", world, world, clock=lambda: next(ticks))
+    assert checker.attempt("board", lambda: Row("board", OK)).seconds == 3.5
+
+
+def test_a_failed_login_after_restart_prevents_readiness(world, monkeypatch):
+    call = world.call
+
+    def changed(node, kind, **fields):
+        if kind == "box-start":
+            world.facts["logins"]["claude"] = False
+        return call(node, kind, **fields)
+    monkeypatch.setattr(world, "call", changed)
+    assert rows(world)["claude login"].state == FAILED
+
+
 class Hub:
     node = "mac"
 
@@ -289,13 +397,13 @@ class Hub:
 
 def test_the_peer_is_a_registered_box_that_is_online(world):
     box.save({name: box.Box(name, "coder", f"me/{name}", "") for name in ("cloud", "off", "spare")})
-    assert box_check.online_peer("cloud", world, Hub()) == "spare"
+    assert list(box_check.online_peers("cloud", world, Hub())) == ["spare"]
 
 
 def test_a_legacy_box_does_not_hide_a_broker_peer(world, monkeypatch):
     box.save({"spare": box.Box("spare", "scaleway", "legacy", "")})
     monkeypatch.setattr(world, "call", lambda *args: {"boxes": [{"node": "stranger"}]})
-    assert box_check.online_peer("cloud", world, Hub()) == "stranger"
+    assert list(box_check.online_peers("cloud", world, Hub())) == ["stranger"]
 
 
 @pytest.mark.parametrize("target", ["cloud", "other"])
@@ -307,7 +415,7 @@ def test_a_legacy_vm_cannot_be_a_target_or_peer(repairable, tmp_path, target):
 
 def test_a_machine_nobody_registered_as_a_box_is_never_the_peer(world):
     box.save({"cloud": box.Box("cloud", "coder", "me/cloud", "")})
-    assert box_check.online_peer("cloud", world, Hub()) == ""
+    assert list(box_check.online_peers("cloud", world, Hub())) == []
 
 
 # --- the bridge killed ---

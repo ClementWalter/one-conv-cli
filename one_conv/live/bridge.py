@@ -232,7 +232,7 @@ def with_attachments(text: str, attachments, fetch) -> str:
     return text + ("\n\n" + "\n".join(lines) if lines else "")
 
 
-def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=None) -> tuple[str, str]:
+def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=None, *, live_only=False) -> tuple[str, str]:
     """Hand one relay delivery to the session here it is addressed to; returns (outcome, detail).
 
     A session listed live on this machine receives it. A Claude Code session no process runs
@@ -247,7 +247,7 @@ def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=
     if harness is None:
         return "refused", f"{target!r} is not a session address"
     session = next((s for s in router.list_all(harness) if s.address == target), None)
-    if session is None and harness == "claude":
+    if session is None and harness == "claude" and not live_only:
         session = claude.stored_session(target.partition(":")[2])
     if session is None:
         return "refused", f"{target} is not live on this machine"
@@ -334,6 +334,9 @@ def publish_sessions(client: hubclient.HubClient, rows: list[dict] | None = None
     session that just started here yet.
     """
     rows = session_rows() if rows is None else rows
+    # A final report can outlive its sender during a cut. The relay authenticates it by publication.
+    missing = hubclient.pending_senders() - {row["address"] for row in rows}
+    rows = rows + [{"address": address, "status": claude.NOT_RUNNING} for address in sorted(missing)]
     try:
         return client.request("PUT", "/v1/sessions", {"sessions": rows})["published"], []
     except hubclient.HubRefused as error:
@@ -436,6 +439,7 @@ class Bridge:
         self.requests = requests or Requests(node)
         self.directory: dict[str, dict] = {}
         self.published_at = 0.0
+        self.first_publication = None
         self.notes: list[str] = []
 
     def renew(self) -> None:
@@ -451,13 +455,19 @@ class Bridge:
         count, self.notes = publish_sessions(self.client, rows)
         self.directory = {row["address"]: row for row in self.client.request("GET", "/v1/sessions")["sessions"]}
         self.published_at = time.monotonic()
+        if self.first_publication is None:
+            self.first_publication = time.time()
         return count
 
-    def drain_outbox(self) -> int:
+    def drain_outbox(self, published: float | None = 0) -> int:
         """Post what live send queued, under hubclient.drain's policy; returns how many left the outbox."""
-        result = hubclient.drain(self.client)
+        result = hubclient.drain(self.client, published)
         for row in result["refused"]:
             logger.warning("the hub refused queued message %s: %s", row["id"], row["error"])
+            # Only the bridge that moved this record to refused gets to notify the sender.
+            deliver_inbound({"to": row["sender"], "from": "one-conv", "reply": "none",
+                             "text": f"The relay refused your queued message {row['id']}: {row['error']}."},
+                            live_only=True)
         return len(result["sent"]) + len(result["refused"])
 
     def fetch_attachment(self, attachment: dict) -> Path:
@@ -571,7 +581,7 @@ class Bridge:
         wait = POLL_SECONDS if wait is None else wait
         if time.monotonic() - self.published_at >= PUBLISH_SECONDS:
             self.renew()
-        self.drain_outbox()
+        self.drain_outbox(self.first_publication)
         self.ack_finished_held()
         self.ack_finished_requests()
         # A long inbox poll delays a reply even after the worker finishes.

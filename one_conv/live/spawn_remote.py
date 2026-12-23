@@ -13,6 +13,7 @@ the node is gone, ends one.
 """
 
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -28,6 +29,8 @@ from pathlib import Path
 from . import remote, router, spawn
 from .model import live_home
 
+logger = logging.getLogger(__name__)
+
 # A listing, a stop or a key press is answered in seconds; longer means the machine is cut off.
 ASK_SECONDS = 20.0
 # What a start takes on top of the wait for registration: the relay's round trip and the first-turn check.
@@ -42,6 +45,13 @@ KEYS = ("Escape",)
 TMUX_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # Machines a swarm may spread over before following its hires stops.
 MAX_NODES = 16
+# Variables an agent's start may be made to depend on, and what a name looks like.
+MAX_NEEDS = 16
+VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# How long the machine that registered a box gets to wake it and give it its variables again.
+RESTORE_SECONDS = 300.0
+# A machine's own words about an agent's login are built from fixed text; anything longer is not that.
+TROUBLE_CHARS = 400
 
 
 def own_node() -> str:
@@ -73,21 +83,34 @@ class Look:
 
     running: bool
     attached: bool = False
+    # Empty for an agent on another machine unless asked for: a screen may show what must not travel.
     screen: str = ""
-    # Changes whenever the pane does, also above the lines `screen` carries.
+    # Changes whenever the pane does.
     mark: str = ""
+    # The screen ends on a prompt that Escape refuses.
+    prompt: bool = False
+    # `spawn.login_trouble` of the screen: why the agent cannot take a turn.
+    trouble: str = ""
 
 
-def look(name: str, lines: int = SCREEN_LINES) -> Look:
-    """What tmux session `name` of this machine shows now."""
+def look(name: str, lines: int = SCREEN_LINES, harness: str = "") -> Look:
+    """What tmux session `name` of this machine, running `harness`, shows now."""
     if not spawn.tmux_taken(name):
         return Look(False)
     text = spawn.screen(name, lines=SCREEN_LINES)
     shown = "\n".join(line[:LINE_CHARS] for line in text.splitlines()[-lines:]) if lines else ""
-    return Look(True, spawn.attached(name), shown, hashlib.sha1(text.encode()).hexdigest())
+    return Look(True, spawn.attached(name), shown, hashlib.sha1(text.encode()).hexdigest(), spawn.waits_on_prompt(text),
+                spawn.login_trouble(harness, text))
 
 
 # --- on the machine the agents run on -------------------------------------------------------------
+
+
+def server_variables() -> set[str]:
+    """The names of the variables this machine's tmux server gives a new session; no value is read."""
+    listed = subprocess.run("tmux show-environment -g 2>/dev/null | cut -d= -f1", shell=True, capture_output=True,
+                            text=True, check=False)
+    return set(listed.stdout.split())
 
 
 def _active_path() -> Path:
@@ -152,6 +175,14 @@ def _start(request: dict, sender: str) -> dict:
     cwd = os.path.expanduser(str(request.get("cwd") or "~"))
     if not os.path.isdir(cwd):
         raise remote.Refused(f"{cwd} is not a folder on {node}")
+    needs = request.get("needs") or []
+    if not isinstance(needs, list) or len(needs) > MAX_NEEDS or not all(
+            isinstance(name, str) and VARIABLE.fullmatch(name) for name in needs):
+        raise ValueError("agent-start takes needs as a list of variable names")
+    if needs and (lost := sorted(set(needs) - server_variables())):
+        # A request can wait on the relay across a restart of this machine, which empties its tmux server.
+        raise remote.Refused(f"{node} lost the variables {', '.join(lost)}: its tmux server restarted since it was given "
+                             f"them. `one-conv live box check {node} --repair` gives them again.")
     try:
         command = spawn.launch(harness, brief, cwd, args, str(request.get("mode") or "ask"))
     except (ValueError, KeyError) as error:
@@ -166,6 +197,10 @@ def _start(request: dict, sender: str) -> dict:
                                          wait, str(request.get("by") or sender), str(request.get("swarm") or ""),
                                          exact_name=bool(name), started=started)
     except spawn.NotRegistered as error:
+        if trouble := spawn.login_trouble(harness, error.screen):
+            # A harness that asks for its login before it registers never will: nothing is left running.
+            spawn.stop(error.row)
+            raise remote.Refused(f"{trouble.replace('on this machine', f'on {node}')}. The agent was stopped.") from None
         # The agent stays recorded here: whoever asked can stop it, or take it once it registers.
         return {"node": node, "tmux": error.row.tmux, "started": error.row.started, "address": "",
                 "state": "running" if error.running else "exited", "screen": error.screen[-4000:],
@@ -206,10 +241,11 @@ def _describe(row: spawn.Spawned, node: str, lines: int) -> dict:
     there = split(row.tmux)[0]
     if there:
         return {"tmux": row.tmux, "node": there, "swarm": row.swarm}
-    seen = look(row.tmux, lines)
+    seen = look(row.tmux, lines, row.harness)
     return {"tmux": row.tmux, "node": node, "harness": row.harness, "cwd": row.cwd, "address": qualify(row.address, node),
             "by": row.by, "started": row.started, "swarm": row.swarm, "running": seen.running, "attached": seen.attached,
-            "screen": seen.screen, "mark": seen.mark}
+            "screen": seen.screen, "mark": seen.mark, "prompt": seen.prompt,
+            "trouble": seen.trouble.replace("on this machine", f"on {node}")}
 
 
 def _list(request: dict, sender: str) -> dict:
@@ -267,15 +303,93 @@ def forget(pointers: dict[str, float]) -> None:
                 del registry[name]
 
 
+# What a machine's refusal says when the harness's login is the reason.
+LOGIN_REFUSAL = re.compile(r"has no login on|login was refused on")
+VARIABLES_LOST = re.compile(r" lost the variables ")
+
+
+def renewal(node: str, harness: str) -> str:
+    """Where the login `harness` uses on `node` comes from, and what brings a working one back.
+
+    A box gets its tokens from 1Password references kept by the machine that registered it: this one
+    names the variable and its reference, another machine says where to look.
+    """
+    from . import box
+    item, names = box.load().get(node), spawn.LOGIN_VARIABLES.get(harness, ())
+    name = next((name for name in names if item is not None and name in item.env), "")
+    repair = f"`one-conv live box check {node} --repair`"
+    if name:
+        account = f" in 1Password account {item.op_account}" if item.op_account else ""
+        return (f"{node} gets {name} from {item.env[name]}{account}: if that secret expired or was revoked, renew it "
+                f"there; then {repair} gives the box its value again.")
+    return (f"A box gets {' or '.join(names) or 'its token'} from a 1Password reference kept by the machine that "
+            f"registered it (`one-conv live box ls` there): renew that secret if it expired or was revoked, then run "
+            f"{repair} on that machine.")
+
+
+# Per machine registered elsewhere: the variable names its keeper last said it was given.
+_given: dict[str, list[str]] = {}
+
+
+def needed(node: str) -> list[str]:
+    """The variables `node` was given, which an agent there must find; none when nobody said which."""
+    from . import box
+    item = box.load().get(node)
+    names = sorted(item.env) if item is not None else _given.get(node, [])
+    return [name for name in names if isinstance(name, str) and VARIABLE.fullmatch(name)][:MAX_NEEDS]
+
+
+def restore(node: str) -> bool:
+    """Give `node` the variables it lost; False when nothing changed there, so asking again is no use.
+
+    A box of this machine is given them here. For any other one the machine that registered it is
+    asked, and True says only that it took the request. `box.BoxError` when a value cannot be read.
+    """
+    from . import box
+    item = box.load().get(node)
+    if item is not None:
+        return box.ensure_env(item)
+    try:
+        answer = remote.call(remote.broker(node), "box-start", timeout=RESTORE_SECONDS, name=node)
+    except (remote.Unreachable, remote.Refused):
+        return False
+    _given[node] = list(answer.get("env") or [])
+    return True
+
+
 def start(node: str, harness: str, args: list[str], brief: str, cwd: str, mode: str, by: str, swarm_id: str,
           name: str, timeout: float) -> spawn.Spawned:
     """Start an agent in tmux session `name` on `node` and record its pointer row.
 
-    `spawn.NameTaken` when this machine already points at an agent of that name there;
-    `spawn.NotRegistered` when it runs there but did not register; `remote.Refused` when the
-    machine said no (nothing runs); `remote.Unreachable` when it did not answer: the row is kept,
+    A machine that lost its variables, or whose agent came up without its login, is given them
+    again and asked once more. `spawn.NameTaken` when this machine already points at an agent of
+    that name there; `spawn.NotRegistered` when it runs there but did not register;
+    `remote.Refused` when the machine said no (nothing runs), with what to renew when the
+    harness's login is the reason; `remote.Unreachable` when it did not answer: the row is kept,
     since the agent may have started, and the next listing of that machine settles it.
     """
+    from . import box
+    try:
+        return _start_once(node, harness, args, brief, cwd, mode, by, swarm_id, name, timeout)
+    except remote.Refused as error:
+        refusal = str(error)
+        lost, login = VARIABLES_LOST.search(refusal), LOGIN_REFUSAL.search(refusal)
+        if not lost and not login:
+            raise
+    try:
+        if restore(node):
+            logger.info("%s was given its variables again; starting %s there once more", node, harness)
+            return _start_once(node, harness, args, brief, cwd, mode, by, swarm_id, name, timeout)
+    except box.BoxError as error:
+        raise remote.Refused(f"{refusal} They could not be given again: {error}") from None
+    except remote.Refused as error:
+        refusal = str(error)
+        login = LOGIN_REFUSAL.search(refusal)
+    raise remote.Refused(f"{refusal} {renewal(node, harness)}" if login else refusal)
+
+
+def _start_once(node: str, harness: str, args: list[str], brief: str, cwd: str, mode: str, by: str, swarm_id: str,
+                name: str, timeout: float) -> spawn.Spawned:
     row = spawn.Spawned(f"{node}:{name}", harness, cwd, "", by, time.time(), None, swarm_id)
     with spawn.changing() as registry:
         if row.tmux in registry:
@@ -283,7 +397,8 @@ def start(node: str, harness: str, args: list[str], brief: str, cwd: str, mode: 
         registry[row.tmux] = row
     try:
         answer = remote.call(node, "agent-start", timeout=timeout + START_MARGIN, harness=harness, args=args, brief=brief,
-                             cwd=cwd, mode=mode, by=by, swarm=swarm_id, tmux=name, wait=timeout, started=row.started)
+                             cwd=cwd, mode=mode, by=by, swarm=swarm_id, tmux=name, wait=timeout, started=row.started,
+                             needs=needed(node))
     except remote.Unreachable:
         raise
     except Exception:
@@ -369,9 +484,12 @@ def _reconcile(node: str, known: dict[str, float], listed: list[dict]) -> None:
                 del registry[name]
 
 
-def survey(swarm_id: str, lines: int = LISTED_LINES, active: bool = False,
+def survey(swarm_id: str, lines: int = 0, active: bool = False,
            timeout: float = ASK_SECONDS) -> tuple[list[spawn.Spawned], dict[str, Look | None]]:
     """Every member of the swarm on every machine, each with what it shows now.
+
+    Of a member on another machine only `mark` and `prompt` are known unless `lines` asks for the
+    foot of its screen: what a watcher needs every minute is whether it moved and whether it waits.
 
     A member whose machine did not answer has None: nothing is known of it. One whose machine left
     the relay is not running. Asking a machine also brings this one's pointer rows up to date: an
@@ -401,14 +519,15 @@ def survey(swarm_id: str, lines: int = LISTED_LINES, active: bool = False,
         _reconcile(node, known, there)
         for item in there:
             seen_there[f"{node}:{item['tmux']}", float(item.get("started") or 0.0)] = Look(
-                bool(item.get("running")), bool(item.get("attached")), str(item.get("screen") or ""), str(item.get("mark") or ""))
+                bool(item.get("running")), bool(item.get("attached")), str(item.get("screen") or ""),
+                str(item.get("mark") or ""), bool(item.get("prompt")), str(item.get("trouble") or "")[:TROUBLE_CHARS])
         pending |= {str(item.get("node")) for item in rows if item.get("node") != node} - asked - {own, ""}
     members = sorted(swarm.members_of(swarm_id, spawn.load_registry()), key=lambda row: row.started)
     looks: dict[str, Look | None] = {}
     for row in members:
         node = split(row.tmux)[0]
         if not node:
-            looks[row.tmux] = look(row.tmux, SCREEN_LINES)
+            looks[row.tmux] = look(row.tmux, SCREEN_LINES, row.harness)
         elif node in gone:
             looks[row.tmux] = Look(False)
         else:
@@ -511,7 +630,7 @@ def prepare(nodes: list[str], cwd: str, create: bool, harnesses: dict[str, str],
 
     def one(node: str) -> str | Exception:
         try:
-            box_create.ready(node, create, say, cwd, harnesses.get(node, ""))
+            _given[node] = box_create.ready(node, create, say, cwd, harnesses.get(node, "")) or []
             return remote.send_checkout(node, cwd)
         except (box.BoxError, remote.Refused, remote.Unreachable, hubclient.HubUnavailable, hubclient.HubRefused,
                 OSError, subprocess.TimeoutExpired) as error:

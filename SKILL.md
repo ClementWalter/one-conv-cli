@@ -193,6 +193,14 @@ If `live spawn` reports that the agent did not register, it prints the agent's s
 
 A Claude Code subagent (started with the Agent tool) cannot act as a live peer. It has no address of its own, and replies to its parent's address land in the parent's conversation. `live whoami`, `live send`, and `live spawn` refuse to run from a subagent's Bash tool. To lead peers, start the lead as its own session with `one-conv live spawn claude`, or share notes through `one-conv board`.
 
+### Starting agents on other machines
+
+`one-conv live spawn TOOL --on NODE --cwd REPO --brief-file BRIEF --yes` starts the agent on another relay machine, in a checkout of REPO's current commit. Commit first, because uncommitted changes stay behind. Add `--create` to rent NODE as a new Coder VM when it does not exist; that takes several minutes, so run it in the background. In a swarm, write members as `--agent HARNESS[:MODEL]@NODE`.
+
+Before renting, look at `one-conv live box ls` and reuse a running box. The agent answers at `NODE/<tool>:<id>` and hands work back as commits: `one-conv live code fetch NODE REF`. If a box does not answer, run `one-conv live box check NODE --repair` before you replace its agents. When a box you created is no longer needed, fetch its commits, stop its agents, and delete it with `one-conv live box rm NODE --delete-vm --yes`. Never stop or delete a box you did not create.
+
+Agents on a box log in with tokens that the user keeps in 1Password (`one-conv live box defaults`). If a command says that a login is missing or refused, give the user the exact command it names. Never ask for a token in chat, and never run `claude setup-token` yourself, because it prints the token.
+
 ### Teleporting a session to another machine
 
 When the user asks you to continue on another machine on the relay, teleport yourself using the MCP `teleport` tool (`node`, `check_only`, `force`, `cwd`, `mode`) or `one-conv live teleport NODE`:

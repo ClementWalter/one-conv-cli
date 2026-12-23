@@ -52,6 +52,8 @@ def swarm_ids(world: World) -> list[str]:
     """Every swarm with a board topic or a tracked member, in no particular order."""
     found = [match[1] for topic in world.topics if (match := TOPIC.fullmatch(topic))]
     found += [match[1] for name in world.registry if (match := TMUX.match(name))]
+    # A member on another machine, or one a member hired, is recorded with its swarm but under another name.
+    found += [row.swarm for row in world.registry.values() if row.swarm]
     return list(dict.fromkeys(found))
 
 
@@ -163,8 +165,10 @@ def _nickname(role: str, label: str, row: spawn.Spawned | None) -> str:
     if role == "member":
         return label
     # A tmux session named by whoever hired the agent says its job; the default `<harness>-<folder>` does not.
-    if row and not row.tmux.startswith(f"{row.harness}-"):
-        return re.sub(r"^swarm-([0-9a-f]{6}-)?", "", row.tmux)
+    # An agent on another machine is recorded as `NODE:session`.
+    session = row.tmux.rpartition(":")[2] if row else ""
+    if session and not session.startswith(f"{row.harness}-"):
+        return re.sub(r"^swarm-([0-9a-f]{6}-)?", "", session)
     return ""
 
 

@@ -194,15 +194,22 @@ def test_a_session_name_starts_like_the_one_this_machine_would_give():
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
+    """A repository with one commit, made by a git that reads no configuration of this machine."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for name in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(name, "test")
+    folder = tmp_path / "project"
+    folder.mkdir()
+
     def git(*args):
-        return subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                               "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True, text=True).stdout.strip()
     git("init", "-q")
-    (tmp_path / "a.txt").write_text("a")
+    (folder / "a.txt").write_text("a")
     git("add", "a.txt")
-    git("commit", "-q", "--no-verify", "-m", "first")
-    return tmp_path, git
+    git("commit", "-q", "-m", "first")
+    return folder, git
 
 
 def test_commit_of_is_the_commit_checked_out(repo):
@@ -300,3 +307,8 @@ def test_prepare_sends_no_commit_to_a_machine_that_is_not_ready(readying):
 
 def test_a_reply_path_can_carry_the_senders_address_as_another_machine_writes_it():
     assert "tool to `mac/claude:c1`" in spawn.with_reply_path("brief", SENDER, "mac/claude:c1")
+
+
+@pytest.mark.parametrize("harness", sorted(box_create.LOGINS))
+def test_the_variables_a_box_is_given_are_the_ones_a_refused_login_names(harness):
+    assert box_create.LOGINS[harness][2] == spawn.LOGIN_VARIABLES[harness]

@@ -520,25 +520,39 @@ def send_version(broker: str, name: str) -> None:
     _ask(broker, "box-upgrade", timeout=300, name=name, commit=_git(root, "rev-parse", "HEAD"))
 
 
-def ready(node: str, create_it: bool = False, say: Say = _quiet, cwd: str = "", harness: str = "") -> None:
+def given(node: str, broker: str = "") -> list[str]:
+    """The names of the variables `node` was given: by this machine, or as `broker`, which registered it, lists them."""
+    item = box.load().get(node)
+    if item is not None:
+        return sorted(item.env)
+    try:
+        rows = _ask(broker, "box-list")["boxes"] if broker else []
+    except box.BoxError:
+        return []
+    return next((list(row.get("env") or []) for row in rows if row["node"] == node), [])
+
+
+def ready(node: str, create_it: bool = False, say: Say = _quiet, cwd: str = "", harness: str = "") -> list[str]:
     """Return once `node` answers on the relay with its variables in place; BoxError says why it cannot.
 
     A box that is off is powered on; an unknown one is rented only with `create_it`, gets the commit of
-    `cwd`, and must pass its check for `harness`.
+    `cwd`, and must pass its check for `harness`. The answer names the variables the box was given,
+    as far as they are known here: an agent started there must find them.
     """
     item = box.load().get(node)
     if item is not None and not (create_it and item.provider == "coder" and box.state(item) == "deleted"):
         power_on(item, say)
-        return
+        return given(node)
     client = relay()
     if item is None and any(row["node"] == node for row in relay_nodes(client)):
         if broker := _remote(node):
-            _ask(broker, "box-start", timeout=300, name=node)
-        elif time.time() - last_poll(node, client) > FRESH_SECONDS:
+            return list(_ask(broker, "box-start", timeout=300, name=node).get("env") or [])
+        if time.time() - last_poll(node, client) > FRESH_SECONDS:
             raise box.BoxError(f"{node} is not answering, and no machine online can power it on")
-        return
+        return []
     if not create_it:
         raise box.BoxError(f"{node} is not on the relay: rent it with --create, or `one-conv live box create {node} --yes`")
+    broker = ""
     if logged_in():
         create(node, say=say)
     elif broker := _remote():
@@ -551,6 +565,7 @@ def ready(node: str, create_it: bool = False, say: Say = _quiet, cwd: str = "", 
         raise box.BoxError(f"{node} is not ready:\n{report}\nRepair it with `one-conv live box check {node} --repair`, or "
                            f"delete it with `one-conv live box rm {node} --delete-vm --yes`")
     say(report)
+    return given(node, broker)
 
 
 # --- On the machine that holds the Coder login ------------------------------------------------
@@ -627,7 +642,8 @@ def handle_remote(request: dict, sender: str) -> dict:
     if kind == "box-start" and item is not None and item.provider == "coder":
         # An agent on one box may need a teammate's box awake, whoever rented it.
         power_on(item, refresh=request.get("refresh") is True)
-        return {"node": name}
+        # Names only: whoever starts an agent there makes the start depend on them.
+        return {"node": name, "env": sorted(item.env)}
     if item is None or item.by != by:
         raise box.BoxError(f"no box {name} was created for {by}")
     if kind == "box-stop":

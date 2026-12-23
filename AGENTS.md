@@ -292,10 +292,11 @@ Cursor's `stop` hook runs in the IDE and interactive `cursor-agent`, not `cursor
 one-conv live spawn codex --cwd ../review --brief-file brief.md --yes
 one-conv live spawn cursor --cwd ../review --brief 'review PR 632' --yes --json
 one-conv live spawn claude --mode auto --brief-file brief.md --yes
+one-conv live spawn claude --on review-1 --create --brief-file brief.md --yes   # on another machine
 one-conv live spawn claude --brief-file - --yes -- --model opus < brief.md
 ```
 
-`live spawn` launches the coding tool's interactive TUI in a detached tmux session (`<tool>-<folder>`), headed by the caller's address so the agent reports back via `send_message`. It returns once the session appears in `live ls`; otherwise it prints the screen and exits non-zero. omp gets its brief through its live inbox once it registers, not on its command line, which it can leave unsent in its editor. Arguments after `--` go to the coding tool.
+`live spawn` launches the coding tool's interactive TUI in a detached tmux session (`<tool>-<folder>`), headed by the caller's address so the agent reports back via `send_message`. With `--on NODE` it does so on another machine (see [Renting boxes for agents](#renting-boxes-for-agents)). It returns once the session appears in `live ls`; otherwise it prints the screen and exits non-zero. omp gets its brief through its live inbox once it registers, not on its command line, which it can leave unsent in its editor. Arguments after `--` go to the coding tool.
 
 Claude Code subagents cannot lead peers because they share their parent's process and environment. `live whoami`, `live send`, and `live spawn` detect the in-flight Bash call in the subagent transcript and refuse; start a lead with `live spawn claude` instead. Subagents calling MCP tools directly have no shell to match and are not detected.
 
@@ -326,7 +327,7 @@ one-conv live stop --swarm 3f9a1c --yes # every member of one swarm
 one-conv live stop --all --yes
 ```
 
-`live stop` kills the tmux session and removes it from `spawned.json` in the live directory while leaving its transcript readable with `one-conv local`. It refuses sessions not started by `live spawn` on this machine. Late registrations (after a user answers a trust prompt) are picked up on the next `live stop`.
+`live stop` kills the tmux session and removes it from `spawned.json` in the live directory while leaving its transcript readable with `one-conv local`. It refuses sessions not started by `live spawn` on this machine. Late registrations (after a user answers a trust prompt) are picked up on the next `live stop`. Agents started with `--on` are stopped by their own machine. If it does not answer, they stay in the list: run the command again later.
 
 ### Starting a swarm
 
@@ -334,15 +335,16 @@ one-conv live stop --all --yes
 one-conv live swarm 'ship the v2 export API' --cwd ../api                 # preview members and the lead's brief
 one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent claude:fable \
   --agent codex:astra-6.3 --agent omp --yes
+one-conv live swarm 'port the parser' --agent claude:opus --agent codex@build-1 --create --yes
 one-conv live swarm --goal-file goal.md --prompt-file rules.md --yes
 one-conv live swarm --show-prompt
 ```
 
-`live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL]` adds one member, so the same tool can join several times with different models (passed as `--model`). `--mode` (default `yolo`, since nobody watches the members' prompts), `--cwd`, and `--timeout` apply to every member.
+`live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL][@NODE]` adds one member, so the same tool can join several times with different models (passed as `--model`), and `@NODE` starts it on another relay machine (see [Agents on another machine](#agents-on-another-machine)). `--mode` (default `yolo`, since nobody watches the members' prompts), `--cwd`, and `--timeout` apply to every member.
 
 Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` replaces it, with `{goal}` marking where the goal goes) headed by the swarm's facts: its id, the member list, the lead (`--lead N`, default 1), the board topic `swarm-<id>`, and where the lead reports. The prompt asks the team to argue, reach consensus before moving, and stay idle once done, except the lead, who reports to the session that ran `live swarm`, or to the `user` inbox when run from a terminal. It weighs speed as much as quality and makes staffing the lead's job: hire with `live spawn` whenever the work splits and the team is too small to move fast, and fire idle, redundant or silent members with `live stop`, replacing them rather than doing their work: the lead orchestrates and covers a gap only briefly. Any member may also hire teammates or start their own swarm.
 
-Members start one after another, tmux sessions `swarm-<id>-<n>-<tool>[-<model>]`. Once every member has registered, each receives the roster of addresses as a message. A member that fails to register is reported and skipped (exit code 1); if it was the lead, the first registered member leads. `live stop --swarm <id> --yes` stops every member, hired ones included: an agent that a member starts with `live spawn` joins the member's swarm, and `live spawn --swarm ID` hires into a swarm from outside.
+Members start one after another on each machine, several machines at the same time, in tmux sessions `swarm-<id>-<n>-<tool>[-<model>]`. Once every member has registered, each receives the roster of addresses as a message. A member that fails to register is reported and skipped (exit code 1); if it was the lead, the first registered member leads. `live stop --swarm <id> --yes` stops every member on every machine, hired ones included: an agent that a member starts with `live spawn` joins the member's swarm, and `live spawn --swarm ID` hires into a swarm from outside.
 
 A swarm needs no supervision. `live swarm` starts a watcher in tmux session `watch-<id>`, which looks at every member's screen once a minute and ends with the swarm:
 
@@ -352,6 +354,9 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 | A member that ended, or that ignores Escape | Tells the lead to clear and replace it |
 | A lead quiet for 15 minutes while others moved | Wakes it with the list of quiet members |
 | A lead that ended or ignores the wake-up | Makes the first working member the lead and tells the team |
+| A member whose machine has not answered for 5 minutes | Tells the lead to repair the box before replacing anyone |
+| A member that cannot take a turn because its login is missing or refused | Tells the lead why and what renews the login |
+| A lead whose machine has not answered for 20 minutes | Makes a member whose machine answers the lead, and tells the old lead once it is back |
 | No working member left | Tells the initiator, the only message it ever gets from the watcher |
 
 With `--mode ask`, prompts are yours to answer, so the watcher leaves them open.
@@ -514,6 +519,96 @@ one-conv live join '<invite>' --accept-teleport --yes
 
 Default project roots are `~/Documents`, `~/code`, `~/src`, `~/projects`, `~/dev`, `~/git`, `~/repos`, `~/work`, `~/worktrees`, and `~/github` (two levels deep). Override with `project_roots` and `worktree_root` in `serve.json`, or `ONE_CONV_PROJECT_ROOTS` (colon-separated) and `ONE_CONV_TELEPORT_WORKTREES`. Both machines append to `<live dir>/teleports.jsonl`.
 
+### Renting boxes for agents
+
+`one-conv` can rent Coder VMs and start agents on them with one command:
+
+```bash
+one-conv live spawn claude --on review-1 --create --cwd ../api --brief-file brief.md --yes
+```
+
+That rents `review-1`, installs what agents need, joins it to the relay, sends it the commit checked out in `../api`, checks the box, and starts the agent there. Allow several minutes for a new box: the agent starts only once the check has passed. On a box that already runs, the agent starts in seconds.
+
+The renting machine needs a logged-in `coder` CLI and a bridge, or another relay node that rents for it (see [Renting from a machine without a Coder login](#renting-from-a-machine-without-a-coder-login)). Set the [agent logins](#agent-logins-on-a-box) once before the first box.
+
+```bash
+one-conv live box create build-1 build-2 --yes     # rent several at the same time and check each
+one-conv live box check build-1                    # use the box, and name what does not work
+one-conv live box check build-1 --repair           # set it up again when a row fails
+one-conv live box ls                               # registered boxes and whether they run
+one-conv live box rm build-1 --delete-vm --yes     # delete the VM and stop its billing
+```
+
+- **`box create`** also finishes a box whose setup stopped halfway and updates an existing one to this machine's version. `--no-check` stops once the box is installed. `--template` names another Coder template.
+- **`box check`** starts test sessions that exchange messages, board posts and a transcript, and asks one real agent per coding tool for an answer. It kills the bridge, and restarts the VM only while nothing else is on it. Exit code 0 means ready, 1 failed, and 3 that only the exchange with another box is missing, because no other box is online.
+- **Idle boxes power off** after 30 minutes, as described below for teleports. A box that is off still bills its disk, so delete it when its work is done.
+
+#### Agents on another machine
+
+`live spawn --on NODE` works with any relay node whose bridge runs with `--accept-teleport`, rented or not. A registered box that is off is powered on first.
+
+- The agent gets a checkout of the commit in `--cwd`, submodules included. Uncommitted changes stay behind: commit first.
+- It answers at `NODE/<tool>:<id>`, and its brief carries your address, so messages work both ways.
+- `one-conv live stop NODE/<tool>:<id> --yes` stops it from the machine that started it.
+- It hands work back as commits. Get them with `one-conv live code fetch NODE REF`.
+- A coding tool without a login on NODE is stopped, and the error names the command that logs it in.
+- Right after a VM restart, wait until `one-conv live nodes` shows it online.
+
+A swarm can span machines: add `@NODE` to a member, and `--create` to rent the nodes that do not exist.
+
+```bash
+one-conv live swarm 'port the parser' --agent claude:opus --agent codex@build-1 --agent claude@build-2 --create --yes
+```
+
+#### Agent logins on a box
+
+A new box has no Claude Code or Codex login. Give it tokens as `op://` references to 1Password: the machine that manages the box reads the values with `op` and sends them over ssh stdin into the box's tmux server, so no file holds them. They last until the VM or that tmux server restarts, and the next `box start` or `spawn --on` sends them again. Codex would save them in its shell snapshots, so `one-conv` lists their names under `shell_environment_policy.exclude` in the box's `~/.codex/config.toml`.
+
+Create each token once, for all your boxes:
+
+| Coding tool | Variable | Where the token comes from | Lifetime |
+| --- | --- | --- | --- |
+| Claude Code | `CLAUDE_CODE_OAUTH_TOKEN` | `claude setup-token` (Pro, Max, Ultra, Team or Enterprise plan) | One year |
+| Codex | `CODEX_ACCESS_TOKEN` | [Access tokens](https://chatgpt.com/admin/access-tokens) in a ChatGPT Business or Enterprise workspace; an owner may have to allow them first | Chosen when you create it, within the workspace's limit |
+
+Store the references once on the machine that manages the boxes. Each box created afterwards gets a copy:
+
+```bash
+one-conv live box defaults --env CLAUDE_CODE_OAUTH_TOKEN=op://VAULT/ITEM/claude \
+  --env CODEX_ACCESS_TOKEN=op://VAULT/ITEM/codex --op-account ACCOUNT --yes
+one-conv live box defaults                # print what is stored: references, never values
+one-conv live box start NODE --yes        # send the values again after you replace a token
+```
+
+Agents already running keep the old token. `box create --env` and `--op-account` override the defaults for one box. `--env` refuses a plain value, and `--unset NAME` forgets a variable. A box that exists keeps its own references, and `box create` on it adds the ones it lacks. 1Password must be unlocked on the managing machine when it reads the values.
+
+- Run `claude setup-token` in your own terminal, never through an agent: it prints the token, which would stay in the transcript.
+- Paste the values in the 1Password app. `op item create field=value` leaves them in your shell history.
+- `claude setup-token` cannot open Remote Control sessions or reach claude.ai connectors. MCP servers configured on the box work.
+- `claude auth status` reports a login for any value of the variable, even a wrong one. Only an answered prompt proves the token works. `codex login status` does check its token online.
+- `OPENAI_API_KEY` and `CODEX_API_KEY` do not log in interactive Codex. `CODEX_ACCESS_TOKEN` needs Codex 0.138.0 or newer.
+
+Without a Codex access token, log in on each box with `one-conv live box ssh NODE -- codex login --device-auth`. That login stays on the box's disk. Never copy `~/.codex/auth.json` from another machine: Codex renews it in place, and OpenAI rules out sharing one file between machines.
+
+#### Code between machines
+
+```bash
+one-conv live code send NODE              # give NODE the current commit
+one-conv live code fetch NODE             # get the commit NODE's checkout is at
+one-conv live code fetch NODE CHANGE_ID   # get a change tested there with `live check`
+```
+
+Run them in a checkout of the repository, or name it with `--cwd FOLDER`; the other machine finds its own by folder name. The commit arrives as a ref, `refs/remotes/<machine it came from>/<branch>` or `refs/one-conv/changes/<id>`, and no checkout, branch or index changes: review it with `git diff HEAD...REF`, then merge it. The output is `REF COMMIT`, or `{ref, commit}` with `--json`.
+
+- Uncommitted changes do not travel. Commit first, or share a `live check` id.
+- `REF` defaults to `HEAD`. Name one when the box has several worktrees of the repository, because `fetch` cannot choose between them.
+- Commits go through the relay, so private repositories and unpushed branches need no git login on the box. The box must accept requests (`live serve --accept-teleport`); the machine that runs the command need not.
+- This needs the Cloudflare Worker relay. The Python relay refuses it.
+
+#### Renting from a machine without a Coder login
+
+`one-conv live serve --accept-boxes` on a machine logged in to Coder lets your other relay nodes create, start, stop and delete boxes through it. It is off by default, `--no-accept-boxes` turns it off again, and `--accept-teleport` does not imply it. Guests of a share link are always refused.
+
 ### Cloud boxes for teleports
 
 Scaleway VMs are supported through a logged-in `scw` CLI:
@@ -549,8 +644,6 @@ scw instance server update <instance-id> security-group.id=$sg zone=fr-par-1
 ```
 
 Teleporting powers a stopped box on and waits about a minute for its bridge. The registering machine's bridge powers it off after 30 minutes with no busy session and no SSH login (`who` as `--user`; `ONE_CONV_BOX_IDLE_MINUTES`, `0` disables). Boxes live in `<live dir>/boxes.json`.
-
-Because tmux runs under the bridge's systemd user unit without a login shell, put credentials such as `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in `~/.config/environment.d/`. On a running box, also run `systemctl --user import-environment` and restart `one-conv-bridge`.
 
 ### Self-hosted Python relay
 

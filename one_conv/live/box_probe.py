@@ -272,8 +272,15 @@ def activity() -> dict:
 
 
 def facts(request: dict, node: str) -> dict:
+    from . import remote
+    if request.get("bridge_only"):
+        return {"bridge": bridge_facts(node)}
+    folder = request.get("dir")
+    if request.get("commit"):
+        folder = str(Path.home() / remote.checkout_path(request["commit"], request["name"]))
     env = agent_env()
-    with ThreadPoolExecutor(2) as pool:
+    with ThreadPoolExecutor(3) as pool:
+        checkout = pool.submit(repository, folder) if folder else None
         found, logged_in = pool.submit(tools, env), pool.submit(login_status, env)
         try:
             identity, error = git_identity(), ""
@@ -285,7 +292,7 @@ def facts(request: dict, node: str) -> dict:
                 "login_status": statuses,
                 "git": identity, "git_error": error, "proofs": proofs(), "folder": str(check_folder()),
                 **activity(),
-                **({"repository": repository(request["dir"])} if request.get("dir") else {})}
+                **({"repository": checkout.result()} if checkout else {})}
 
 
 def stub_id() -> str:
@@ -518,7 +525,10 @@ def on_box(request: dict, node: str, settings: dict) -> dict:
     if step == "probe-stop":
         return stop_probe(text("address"), text("tmux"))
     if step == "probe-ask":
-        return ask(text("address"), text("to"), text("word"))
+        result = ask(text("address"), text("to"), text("word"))
+        if wait := request.get("wait"):
+            return heard(text("address"), stub.answer(text("word")), min(float(wait), 150))
+        return result
     if step == "probe-heard":
         own_agent(text("address"))
         return heard(text("address"), text("body"), min(float(request.get("wait") or 0), 150))

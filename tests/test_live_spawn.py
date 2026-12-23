@@ -713,7 +713,7 @@ CLAUDE_WORKING_ON_LOGIN_WORDS = """❯ Fix the page that says Not logged in · r
 
 ✢ Forming… (3s)
 ────────────────────────────────────────
-❯ 
+❯
 ────────────────────────────────────────
   ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"""
 
@@ -729,6 +729,136 @@ CLAUDE_WORKING_ON_LOGIN_WORDS = """❯ Fix the page that says Not logged in · r
         "codex-brief-with-the-words", "harness-without-a-notice"])
 def test_no_login(harness, text, login):
     assert spawn.no_login(harness, text) == login
+
+
+# Claude Code 2.1.357 started with a token the service does not accept, after its first turn.
+CLAUDE_REFUSED = """ ▐▛███▛█   Claude Code v2.1.357
+▝▜██████▀  Sonnet 5.6 · Claude subscription
+⚠ Remote managed settings failed to load (authentication rejected (401)) · no remote policy applied · /status for details
+❯ say hi in one word
+∷ Please run /login · API Error: 401 OAuth access token is invalid.
+────────────────────────────────────────
+❯ Once fixed, send a message
+────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts"""
+
+
+@pytest.mark.parametrize(("harness", "text", "words"), [
+    ("claude", CLAUDE_REFUSED, "API Error: 401"),
+    ("claude", "  ⎿  API Error: 403 OAuth token has been revoked.\n❯ ", "API Error: 403"),
+    ("claude", CLAUDE_REFUSED + "\n✢ Forming… (3s) · esc to interrupt", ""),
+    ("claude", "❯ why did it say Please run /login · API Error: 401 yesterday?\n" + "\n".join(f"line {n}" for n in range(14)), ""),
+    ("claude", CLAUDE_NO_LOGIN, ""),
+    ("codex", CLAUDE_REFUSED, ""),
+], ids=["token-not-accepted", "error-line-without-the-login-hint", "a-turn-runs", "brief-above-the-interface",
+        "no-login-at-all", "harness-without-a-notice"])
+def test_refused_login(harness, text, words):
+    assert spawn.refused_login(harness, text) == words
+
+
+def test_a_refused_login_names_the_variables_the_token_comes_from():
+    assert "CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY" in spawn.login_trouble("claude", CLAUDE_REFUSED)
+
+
+def test_a_refused_login_gives_the_error_status():
+    assert "login was refused on this machine (API Error: 401):" in spawn.login_trouble("claude", CLAUDE_REFUSED)
+
+
+def test_a_refused_login_carries_none_of_the_services_text():
+    screen = "∷ Please run /login · API Error: 401 Authorization: Bearer canary-9f2c\n❯ Once fixed, send a message"
+    assert "canary" not in spawn.login_trouble("claude", screen)
+
+
+def test_a_missing_login_names_the_command_that_logs_in():
+    assert spawn.login_trouble("codex", CODEX_NO_LOGIN) == "codex has no login on this machine: log it in with `codex login --device-auth`"
+
+
+def test_a_working_screen_has_no_login_trouble():
+    assert spawn.login_trouble("claude", CLAUDE_WORKING_ON_LOGIN_WORDS) == ""
+
+
+class Screens:
+    """An agent's screens in order, the last one repeating, read on a clock that only `sleep` moves."""
+
+    def __init__(self, monkeypatch, *texts):
+        self.texts, self.now, self.sleeps = list(texts), 0.0, 0
+        monkeypatch.setattr(spawn, "screen", lambda name, lines=15: self.texts.pop(0) if len(self.texts) > 1 else self.texts[0])
+
+    def sleep(self, seconds):
+        self.now, self.sleeps = self.now + seconds, self.sleeps + 1
+
+    def trouble(self, harness="claude"):
+        return spawn.first_turn_trouble("claude-docs", harness, sleep=self.sleep, clock=lambda: self.now)
+
+
+RUNNING = "❯ say hi\n✢ Forming… (1s)\n❯ \n  ⏵⏵ auto mode on · esc to interrupt"
+
+
+def test_a_login_refused_after_the_turn_started_is_still_seen(monkeypatch):
+    assert "login was refused" in Screens(monkeypatch, RUNNING, RUNNING, CLAUDE_REFUSED).trouble()
+
+
+def test_a_turn_that_keeps_running_has_a_login_that_works(monkeypatch):
+    assert Screens(monkeypatch, RUNNING).trouble() == ""
+
+
+def test_a_turn_that_keeps_running_is_watched_only_until_its_login_shows(monkeypatch):
+    screens = Screens(monkeypatch, RUNNING)
+    screens.trouble()
+    assert screens.sleeps * 0.5 == spawn.ACCEPTED_SECONDS
+
+
+def test_an_interface_not_drawn_yet_is_watched_for_the_whole_wait(monkeypatch):
+    screens = Screens(monkeypatch, "")
+    screens.trouble()
+    assert screens.now == spawn.FIRST_TURN_SECONDS
+
+
+def test_a_notice_drawn_late_on_a_machine_that_just_booted_is_still_seen(monkeypatch):
+    assert "has no login" in Screens(monkeypatch, *[""] * 20, CLAUDE_NO_LOGIN).trouble()
+
+
+def test_a_notice_after_a_turn_that_ran_a_moment_is_still_seen(monkeypatch):
+    assert "has no login" in Screens(monkeypatch, RUNNING, CLAUDE_NO_LOGIN).trouble()
+
+
+def test_an_interface_still_being_drawn_is_not_taken_for_a_login_that_works(monkeypatch):
+    drawing = [f"Claude Code\nloading {step}" for step in range(12)]
+    assert "has no login" in Screens(monkeypatch, *drawing, CLAUDE_NO_LOGIN).trouble()
+
+
+def test_an_interface_that_stays_as_it_is_has_a_login_that_works(monkeypatch):
+    assert Screens(monkeypatch, "❯ say hi\n● Hi!\n❯").trouble() == ""
+
+
+def test_an_interface_that_stays_as_it_is_is_watched_only_until_it_settled(monkeypatch):
+    screens = Screens(monkeypatch, "❯ say hi\n● Hi!\n❯")
+    screens.trouble()
+    assert screens.now == spawn.SETTLED_SECONDS
+
+
+def test_a_harness_without_a_login_notice_is_not_watched(monkeypatch):
+    screens = Screens(monkeypatch, RUNNING)
+    screens.trouble("cursor")
+    assert screens.sleeps == 0
+
+
+def test_an_agent_whose_login_is_refused_is_stopped_and_says_what_to_renew(started, monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CLAUDE_REFUSED)
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    _sessions(monkeypatch, "claude", lambda: [LiveSession("claude", "k9", str(tmp_path))] if started else [])
+    with pytest.raises(spawn.NoLogin, match=r"claude's login was refused on this machine \(API Error: 401\): its token is "
+                                             r"invalid, expired or revoked"):
+        spawn.start_agent("claude", spawn.Launch(["claude"], {}), str(tmp_path), "claude-docs", 0)
+
+
+def test_an_agent_whose_login_is_refused_does_not_stay_recorded(started, monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CLAUDE_REFUSED)
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    _sessions(monkeypatch, "claude", lambda: [LiveSession("claude", "k9", str(tmp_path))] if started else [])
+    with pytest.raises(spawn.NoLogin):
+        spawn.start_agent("claude", spawn.Launch(["claude"], {}), str(tmp_path), "claude-docs", 0)
+    assert spawn.load_registry() == {}
 
 
 def test_an_agent_without_a_login_is_stopped_and_named(started, monkeypatch, tmp_path):

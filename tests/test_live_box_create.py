@@ -512,6 +512,39 @@ def test_an_answering_box_that_lost_its_variables_gets_them_again(relay, monkeyp
     assert pushed == ["review-1"]
 
 
+def test_a_ready_box_of_this_machine_names_the_variables_it_was_given(relay, monkeypatch):
+    box.save({"review-1": box.Box("review-1", "coder", "me/review-1", "", env={"CODEX_ACCESS_TOKEN": REFERENCE})})
+    monkeypatch.setattr(box_create, "power_on", lambda item, say=None: None)
+    assert box_create.ready("review-1") == ["CODEX_ACCESS_TOKEN"]
+
+
+def test_a_ready_box_of_another_machine_names_the_variables_that_machine_gave_it(relay, monkeypatch):
+    monkeypatch.setattr(box_create.nodes, "listed", lambda client: [{"node": "review-1"}])
+    monkeypatch.setattr(box_create, "_remote", lambda node="": "studio")
+    monkeypatch.setattr(box_create, "_ask", lambda broker, kind, **fields: {"node": "review-1", "env": ["CODEX_ACCESS_TOKEN"]})
+    assert box_create.ready("review-1") == ["CODEX_ACCESS_TOKEN"]
+
+
+def test_a_ready_box_of_a_machine_that_names_no_variable_has_none_known(relay, monkeypatch):
+    monkeypatch.setattr(box_create.nodes, "listed", lambda client: [{"node": "review-1"}])
+    monkeypatch.setattr(box_create, "_remote", lambda node="": "studio")
+    monkeypatch.setattr(box_create, "_ask", lambda broker, kind, **fields: {"node": "review-1"})
+    assert box_create.ready("review-1") == []
+
+
+def test_a_box_rented_through_another_machine_has_the_variables_that_machine_lists(relay, monkeypatch):
+    monkeypatch.setattr(box_create, "_ask", lambda broker, kind, **fields: {"boxes": [
+        {"node": "other", "env": ["X"]}, {"node": "review-1", "env": ["CODEX_ACCESS_TOKEN"]}]})
+    assert box_create.given("review-1", "studio") == ["CODEX_ACCESS_TOKEN"]
+
+
+def test_a_box_whose_keeper_does_not_answer_has_no_variable_known(relay, monkeypatch):
+    def cut(broker, kind, **fields):
+        raise box.BoxError("studio: no answer")
+    monkeypatch.setattr(box_create, "_ask", cut)
+    assert box_create.given("review-1", "studio") == []
+
+
 # --- Deleting -----------------------------------------------------------------------------------
 
 
@@ -586,7 +619,13 @@ def test_a_workspace_that_is_not_registered_is_out_of_reach(broker, kind):
 
 
 def test_any_node_may_wake_a_registered_box(broker):
-    assert box_create.handle_remote({"kind": "box-start", "name": "review-1"}, "studio/user") == {"node": "review-1"}
+    assert box_create.handle_remote({"kind": "box-start", "name": "review-1"}, "studio/user")["node"] == "review-1"
+
+
+def test_a_woken_box_answers_with_the_names_of_its_variables_and_never_their_references(broker):
+    box.save({"review-1": box.Box("review-1", "coder", "me/review-1", "", by="laptop", env={"B_TOKEN": REFERENCE,
+                                                                                         "A_TOKEN": REFERENCE})})
+    assert box_create.handle_remote({"kind": "box-start", "name": "review-1"}, "studio/user")["env"] == ["A_TOKEN", "B_TOKEN"]
 
 
 def test_a_list_names_variables_and_never_their_references(broker, monkeypatch):

@@ -403,6 +403,10 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         for row in record.get("recipients", []):
             labels = {"held": held.held_label, "queued": held.queued_label}
             label = labels.get(row["outcome"])
+            # The relay stores no reason; the session's own status tells a paused agent from a busy one.
+            if row["outcome"] == "held" and any(session["address"] == row["to"] and session.get("status") == held.PAUSED
+                                                for session in router.remote_sessions()):
+                label = held.paused_label
             click.echo(label(row["to"]) if label else f"{row['outcome']}: {row['to']}")
 
     @live.command("whoami", context_settings=HELP, epilog=examples('one-conv live whoami'))

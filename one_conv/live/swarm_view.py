@@ -1,5 +1,8 @@
 """One swarm as a person follows it: who is in it, who started whom, its board and its direct messages.
 
+A swarm belongs to no machine: its members may run anywhere on the relay, so every address is first
+brought to the one form `World.local` gives it, whichever machine wrote it.
+
 Nothing records a swarm as such, so it is put together from what its parts leave behind: the
 spawn registry (agents still tracked by `live stop`), the board topic `swarm-<id>`, and the
 members' transcripts, whose briefs and rosters name every member, stopped ones included.
@@ -13,9 +16,11 @@ from dataclasses import dataclass, field
 
 from . import spawn, swarm
 from .model import LiveSession, parse_address
-from .swarm_history import History, Message, notices
+from .swarm_history import History, Message, notices, on_node
+from .swarm_usage import added
 
 USER = "user"
+TEAM = ("lead", "member", "hire")
 TOPIC = re.compile(r"swarm-([0-9a-f]{6})")
 TMUX = re.compile(r"swarm-([0-9a-f]{6})-")
 TITLE_LENGTH = 90
@@ -43,17 +48,27 @@ class World:
     node: str = ""
 
     def local(self, address: str) -> str:
-        """The address as this machine's transcripts write it: without its own node prefix."""
+        """The one form of an address: `harness:id` for this machine's sessions, `NODE/harness:id` for the others'."""
         prefix = f"{self.node}/"
-        return address.removeprefix(prefix) if self.node else address
+        return self.history.address(address.removeprefix(prefix) if self.node else address)
+
+    def tracked(self) -> dict[str, spawn.Spawned]:
+        """The spawn registry by address."""
+        return {self.local(row.address): row for row in self.registry.values() if row.address}
+
+    def briefed(self) -> dict[str, str]:
+        """Running session -> the swarm its brief names."""
+        briefs = {address: self.history.brief(address) for address in [*self.live, *self.remote]}
+        return {address: brief.swarm.swarm_id for address, brief in briefs.items() if brief and brief.swarm}
 
 
 def swarm_ids(world: World) -> list[str]:
-    """Every swarm with a board topic or a tracked member, in no particular order."""
+    """Every swarm with a board topic, a tracked member or a running one, in no particular order."""
     found = [match[1] for topic in world.topics if (match := TOPIC.fullmatch(topic))]
     found += [match[1] for name in world.registry if (match := TMUX.match(name))]
     # A member on another machine, or one a member hired, is recorded with its swarm but under another name.
     found += [row.swarm for row in world.registry.values() if row.swarm]
+    found += world.briefed().values()
     return list(dict.fromkeys(found))
 
 
@@ -74,11 +89,12 @@ class _Team:
 def _gather(swarm_id: str, world: World) -> _Team:
     """Follows briefs, rosters and mentions out from the known members until nobody new turns up."""
     team = _Team()
-    tracked = {row.address: row for row in world.registry.values() if row.address}
+    tracked = world.tracked()
     authors = {world.local(post.get("from", "")) for post in world.posts.get(swarm.topic(swarm_id), [])}
-    seeds = {row.address for row in swarm.members_of(swarm_id, world.registry) if row.address}
+    seeds = {world.local(row.address) for row in swarm.members_of(swarm_id, world.registry) if row.address}
+    running = {address for address, found in world.briefed().items() if found == swarm_id}
     seen: set[str] = set()
-    pending = seeds | authors
+    pending = seeds | authors | running
     lead_index, rostered = 1, {}
     while pending:
         address = pending.pop()
@@ -86,18 +102,18 @@ def _gather(swarm_id: str, world: World) -> _Team:
         brief = world.history.brief(address)
         if brief and brief.swarm and brief.swarm.swarm_id == swarm_id:
             facts = brief.swarm
-            team.members[address] = facts.initiator
+            team.members[address] = team.initiator = world.local(facts.initiator)
             team.index[address] = facts.index
-            team.initiator, team.goal, team.cwd = facts.initiator, facts.goal, facts.cwd
+            team.goal, team.cwd = facts.goal, facts.cwd
             team.labels, lead_index = facts.labels, facts.lead
         elif brief and brief.swarm:
-            if brief.by in team.members:
+            if world.local(brief.by) in team.members:
                 team.subswarms.add(brief.swarm.swarm_id)
             continue
-        elif address in seeds or (brief and brief.by in team.members):
-            team.members[address] = brief.by if brief else tracked[address].by
-        elif brief and brief.by == team.initiator and address in authors:
-            team.members[address] = brief.by
+        elif address in seeds or (brief and world.local(brief.by) in team.members):
+            team.members[address] = world.local(brief.by if brief else tracked[address].by)
+        elif brief and world.local(brief.by) == team.initiator and address in authors:
+            team.members[address] = team.initiator
         else:
             continue
         transcript = world.history.transcript(address, address in world.live)
@@ -106,11 +122,13 @@ def _gather(swarm_id: str, world: World) -> _Team:
         for message in transcript.messages.values():
             roster = swarm.read_roster(message.text)
             if roster and roster[0] == swarm_id:
-                rostered |= roster[1]
-                team.index |= {member: number for number, member in roster[1].items()}
+                members = {number: world.local(on_node(member, transcript.node)) for number, member in roster[1].items()}
+                rostered |= members
+                team.index |= {member: number for number, member in members.items()}
                 lead_index = roster[2]
         # A hire may be seen before the member that hired it: every mention is looked at again.
-        pending |= {found for found in transcript.mentions | set(team.index) | authors
+        mentions = {world.local(found) for found in transcript.mentions}
+        pending |= {found for found in mentions | set(team.index) | authors
                     if found not in team.members and (found not in seen or _joins(found, team, world))}
     # A Codex subagent's transcript opens with a copy of its parent's, brief included.
     for address in [a for a in team.members if a in team.index and rostered.get(team.index[a], a) != a]:
@@ -121,9 +139,10 @@ def _gather(swarm_id: str, world: World) -> _Team:
 
 
 def _joins(address: str, team: _Team, world: World) -> bool:
-    """Whether an address passed over earlier now belongs, its starter having joined since."""
+    """Whether an address passed over earlier now belongs, or leads to a sub-swarm, its starter having joined since."""
     brief = world.history.brief(address)
-    return bool(brief and not brief.swarm and brief.by in team.members)
+    return bool(brief and world.local(brief.by) in team.members
+                and not (brief.swarm and brief.swarm.swarm_id in team.subswarms))
 
 
 def _mail(team: _Team, world: World) -> list[Message]:
@@ -143,14 +162,16 @@ def _mail(team: _Team, world: World) -> list[Message]:
 
 
 def _status(address: str, last: float, world: World) -> str:
-    """busy, waiting (on a question or an approval), idle, ended, or unknown on another machine."""
+    """busy, waiting (on a question or an approval), idle, ended, or unknown when its machine does not answer."""
     if session := world.live.get(address):
         if session.status in ("busy", "waiting", "idle"):
             return session.status
         return "busy" if time.time() - last < ACTIVE_SECONDS else "idle"
     if row := world.remote.get(address):
         return row.get("status") if row.get("status") in ("busy", "waiting") else "idle"
-    return "unknown" if "/" in address else "ended"
+    node = address.rpartition("/")[0]
+    # Only a machine that still publishes its sessions tells that this one is over.
+    return "ended" if not node or any(other.startswith(f"{node}/") for other in world.remote) else "unknown"
 
 
 def _short(address: str) -> str:
@@ -191,24 +212,27 @@ def build(swarm_id: str, world: World) -> dict:
     sent = Counter(message["from"] for message in messages)
     received = Counter(message["to"] for message in messages)
     posted = Counter(post["from"] for post in posts)
-    tracked = {row.address: row for row in world.registry.values() if row.address}
+    tracked = world.tracked()
 
     def person(address: str, role: str, parent: str, by: str = "") -> dict:
         session, row = world.live.get(address), tracked.get(address)
-        transcript = world.history.transcript(address, session is not None)
+        transcript = world.history.transcript(address, session is not None, fetch=role != "outside")
         brief = world.history.brief(address) if role != "initiator" else None
         harness = parse_address(address.rpartition("/")[2])[0] or ""
         name, label = world.names.get(address), team.labels.get(team.index.get(address, 0), "")
+        remote = world.remote.get(address, {})
         return {"address": address, "role": role, "parent": parent, "by": by, "harness": harness,
+                "node": "" if address == USER else address.rpartition("/")[0] or world.node,
                 "name": "You" if address == USER else f"@{name}" if name else _nickname(role, label, row),
-                "title": (session.title if session else "") or titles.get(address) or (row.tmux if row else "")
+                "title": (session.title if session else "") or remote.get("title") or titles.get(address) or (row.tmux if row else "")
                 or label or _short(address),
                 "model": transcript.model if transcript else "", "index": team.index.get(address, 0),
                 "status": "" if address == USER else _status(address, transcript.last_at if transcript else 0, world),
-                "cwd": session.cwd if session else row.cwd if row else brief.swarm.cwd if brief and brief.swarm else "",
+                "cwd": session.cwd if session else remote.get("cwd") or (row.cwd if row else "") or brief.swarm.cwd if brief and brief.swarm else "",
                 "tmux": row.tmux if row and session else "", "brief": brief.text if brief else "",
                 "started": (row.started if row else 0) or (transcript.first_at if transcript else 0),
-                "last": transcript.last_at if transcript else 0, "readable": transcript is not None,
+                "last": transcript.last_at if transcript else 0, "readable": world.history.knows(address),
+                "tokens": transcript.tokens if transcript and role != "outside" else {},
                 "posts": posted[address], "sent": sent[address], "received": received[address]}
 
     people = [person(team.initiator, "initiator", "")] if team.initiator else []
@@ -228,18 +252,32 @@ def build(swarm_id: str, world: World) -> dict:
     others = {*(message[end] for message in messages for end in ("from", "to")), *posted} - inside
     people += [person(address, "outside", "") for address in sorted(others)]
 
+    team_tokens = added(person["tokens"] for person in people if person["role"] in TEAM)
     row = world.topics.get(topic, {})
     times = [entry[key] for entries, key in ((posts, "created"), (messages, "at")) for entry in entries if entry[key]]
     started = min((p["started"] for p in people if p["role"] in ("lead", "member") and p["started"]), default=0)
     return {"id": swarm_id, "topic": topic, "title": row.get("title") or _first_line(team.goal) or f"Swarm {swarm_id}",
             "goal": team.goal, "cwd": team.cwd, "started": started or min(times, default=0),
-            "last": max(times, default=started), "subswarms": sorted(team.subswarms), "people": people,
+            "last": max(times, default=started), "subswarms": sorted(team.subswarms), "people": people, "tokens": team_tokens,
             "posts": posts, "messages": messages}
+
+
+def nest(views: dict[str, dict]) -> None:
+    """Gives each view the swarms its members started, theirs included, with what each used."""
+    def below(swarm_id: str, seen: set[str]) -> list[dict]:
+        found = []
+        for child in views[swarm_id]["subswarms"]:
+            if child in views and child not in seen:
+                seen.add(child)
+                found += [{key: views[child][key] for key in ("id", "title", "tokens")}, *below(child, seen)]
+        return found
+    for swarm_id, view in views.items():
+        view["nested"] = below(swarm_id, {swarm_id})
 
 
 def summary(view: dict) -> dict:
     """The line a list of swarms needs from a view."""
-    team = [person for person in view["people"] if person["role"] in ("lead", "member", "hire")]
+    team = [person for person in view["people"] if person["role"] in TEAM]
     return {**{key: view[key] for key in ("id", "title", "started", "last")}, "members": len(team),
             "busy": sum(person["status"] == "busy" for person in team),
             "waiting": sum(person["status"] == "waiting" for person in team),

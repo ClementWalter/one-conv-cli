@@ -403,8 +403,9 @@ one-conv live swarm-view 3f9a1c      # opens on one swarm
 one-conv live swarm-view --no-open --port 9000
 ```
 
-`live swarm-view` serves a read-only web page until Ctrl-C and follows running swarms every few seconds. It lists every swarm with a `swarm-<id>` board topic or a member tracked by `live stop`, stopped ones included, and shows four views of each:
+`live swarm-view` serves a read-only web page until Ctrl-C and follows running swarms every few seconds. A swarm belongs to no machine: the page lists every swarm on the relay, whichever machines its members run on, stopped ones included, and is the same wherever you run the command. It shows five views of each:
 
+- **Summary.** What the swarm reported to its initiator, the pull requests it mentions, the board posts tagged `milestone`, `decision`, `done`, `result` or `verdict`, and the tokens used in total, by model and by agent, sub-swarms included.
 - **Org chart.** Initiator, lead, members and hires, each with its status, model, and post and message counts. Selecting someone shows their exchanges with everybody else, their brief, and the `live attach` command.
 - **Board.** The swarm's topic, filtered by tag, author or text, with its files.
 - **Direct messages.** One conversation per pair of agents, notes to `user` and `--fyi` messages included.
@@ -412,7 +413,11 @@ one-conv live swarm-view --no-open --port 9000
 
 A status of `waiting on a prompt` means the agent is stopped until somebody answers in its terminal.
 
-Nothing records a swarm as such, so the page reads it back from the members' transcripts: their briefs say who started them, the roster and every address they mention lead to the rest of the team, and each received message sits in its receiver's transcript. Messages received on another machine are therefore missing; run the command there to see them. `--fyi` messages disappear after 7 days. The server binds to 127.0.0.1 and refuses any other `Host`, because the page shows private transcripts.
+Nothing records a swarm as such, so the page reads it back from the members' transcripts: their briefs say who started them, the roster and every address they mention lead to the rest of the team, and each received message sits in its receiver's transcript. This machine's transcripts are read from disk. Those of other machines come from the relay's archive, which each bridge updates every minute, so they lag by a minute or two and stay readable after a box is deleted. `--fyi` messages are seen only when their receiver runs on the machine that serves the page, and disappear after 7 days.
+
+Token counts come from what each tool records. "New input" includes what is written to the cache; "read again from cache" is the context sent again with every call, by far the largest number and the cheapest per token. Claude Code subagents are included. Codex's automatic approval reviews are not, and Cursor and `agy` record no usable count.
+
+The server binds to 127.0.0.1 and refuses any other `Host`, because the page shows private transcripts.
 
 ### Attaching to an agent
 
@@ -567,10 +572,10 @@ one-conv live box rm build-1 --delete-vm --yes     # delete the VM and stop its 
 A swarm can span machines: add `@NODE` to a member, and `--create` to rent the nodes that do not exist.
 
 ```bash
-one-conv live swarm 'port the parser' --agent claude:opus --agent codex@build-1 --agent claude@build-2 --create --mode auto --yes
+one-conv live swarm 'port the parser' --agent claude:opus --agent codex@build-1 --agent claude@build-2 --create --yes
 ```
 
-A swarm runs in `yolo` mode by default, and nobody has accepted that mode for Claude Code on a new box. With a Claude member on a new box, pass `--mode auto`.
+A swarm runs in `yolo` mode by default. A rented box takes over the answer you gave Claude Code about that mode on the machine that rents it; where you never accepted it, pass `--mode auto`.
 
 #### Agent logins on a box
 

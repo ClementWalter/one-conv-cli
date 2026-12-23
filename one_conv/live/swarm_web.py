@@ -21,8 +21,9 @@ from urllib.parse import quote, unquote, urlsplit
 
 from .. import board
 from . import names, router, spawn
+from .swarm_archive import Archive
 from .swarm_history import History
-from .swarm_view import TOPIC, World, build, newest_first, summary, swarm_ids
+from .swarm_view import TOPIC, World, build, nest, newest_first, summary, swarm_ids
 
 logger = logging.getLogger(__name__)
 
@@ -40,26 +41,29 @@ FILE_ROUTE = re.compile(r"/files/(swarm-[0-9a-f]{6})/([0-9a-f]{32})")
 class Source:
     """Reads the machine and the relay into a World, keeping what has not changed."""
 
-    def __init__(self, turns: Callable[[str], list | None]):
-        self.world = World(History(turns))
+    def __init__(self, turns: Callable[[str], list | None], archive: Archive | None = None):
+        self.archive = archive or Archive()
+        self.world = World(History(turns, self.archive))
         self.board_error = ""
         self._slow_at = float("-inf")
         self._read_posts: dict[str, tuple] = {}
 
     def refresh(self) -> World:
         self.world.history.index()
+        self.archive.refresh()
         self.world.registry = spawn.load_registry()
         self.world.names = {address: name for name, address in names.names().items()}
         if time.monotonic() - self._slow_at >= SLOW_SECONDS:
             # Each waits on a subprocess or the relay, so they wait together.
             with ThreadPoolExecutor() as pool:
                 live, remote = pool.submit(router.list_all), pool.submit(router.remote_sessions)
-                relay = [pool.submit(self._refresh_board), pool.submit(self._refresh_notes)]
+                relay = [pool.submit(self._refresh_board), pool.submit(self._refresh_notes),
+                         pool.submit(self.archive.list_changes)]
+                for call in relay:
+                    call.result()
+            self.world.node = self.archive.node = router.node_name() or ""
             self.world.live = {session.address: session for session in live.result()}
-            self.world.remote = {row["address"]: row for row in remote.result()}
-            for call in relay:
-                call.result()
-            self.world.node = router.node_name() or ""
+            self.world.remote = {self.world.local(row["address"]): row for row in remote.result()}
             self._slow_at = time.monotonic()
         return self.world
 
@@ -115,7 +119,9 @@ class Snapshots:
 
     def rebuild(self) -> None:
         world = self.source.refresh()
-        self.views = {swarm_id: build(swarm_id, world) for swarm_id in swarm_ids(world)}
+        views = {swarm_id: build(swarm_id, world) for swarm_id in swarm_ids(world)}
+        nest(views)
+        self.views = views
 
     def look(self) -> dict[str, dict]:
         """The views, waiting for the first ones after a pause."""
@@ -150,7 +156,8 @@ def make_server(snapshots: Snapshots, port: int) -> ThreadingHTTPServer:
                 self.answer(200, page, "text/html; charset=utf-8")
             elif path == "/api/swarms":
                 views = newest_first(snapshots.look().values())
-                self.json({"swarms": [summary(view) for view in views], "board_error": snapshots.source.board_error})
+                self.json({"swarms": [summary(view) for view in views], "board_error": snapshots.source.board_error,
+                           "archive_error": snapshots.source.archive.error, "loading": snapshots.source.archive.arriving})
             elif path.startswith("/api/swarms/"):
                 view = snapshots.look().get(unquote(path.removeprefix("/api/swarms/")))
                 self.json(view) if view else self.answer(404, b"No such swarm.", "text/plain")

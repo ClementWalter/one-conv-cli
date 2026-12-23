@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from one_conv import USER_AGENT
+from one_conv.live.dial import HTTPSHandler
 
 CHUNK_BYTES = 1024 * 1024
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
@@ -214,7 +215,7 @@ class ArchiveClient:
                                    "Accept-Encoding": "identity" if raw else "gzip"})
         timeout = self.timeout + len(data or b"") / MIN_UPLOAD_BYTES_PER_SECOND
         try:
-            with build_opener(NoRedirect).open(request, timeout=timeout) as response:
+            with build_opener(NoRedirect, HTTPSHandler()).open(request, timeout=timeout) as response:
                 content = _response_bytes(response)
                 return content if raw else json.loads(content)
         except HTTPError as error:

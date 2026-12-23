@@ -521,14 +521,19 @@ def _reconcile(node: str, known: dict[str, float], listed: list[dict]) -> None:
     """Make this machine's pointer rows for `node` match what `node` said runs there.
 
     `known` are the pointers as they were before `node` was asked: only those can have ended, a row
-    recorded since belongs to a start the listing was too early to see.
+    recorded since belongs to a start the listing was too early to see. When one of them is gone by the
+    time the answer arrives, it was stopped from here while `node` was asked: the listing is older than
+    that stop and adds no row, since it may name an agent the stop ended.
     """
     with spawn.changing() as registry:
+        outdated = any(name not in registry for name in known)
         there = {}
         for item in listed:
             name, started = f"{node}:{item['tmux']}", float(item.get("started") or 0.0)
             there[name] = started
             current = registry.get(name)
+            if current is None and outdated:
+                continue
             if current is None or (current.started != started and known.get(name) == current.started):
                 # An agent a member hired there, or one that took the name of an agent that ended.
                 registry[name] = spawn.Spawned(name, str(item.get("harness") or ""), str(item.get("cwd") or ""),

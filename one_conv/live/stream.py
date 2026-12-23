@@ -14,7 +14,6 @@ which is why protocol-level pings are turned off.
 
 import json
 import logging
-import socket
 import time
 from urllib.parse import urlsplit
 
@@ -23,7 +22,7 @@ from websockets.sync.client import ClientConnection, connect
 
 from one_conv import USER_AGENT
 
-from . import tunnel
+from . import dial, tunnel
 from .hubclient import HubClient, HubRefused, HubUnavailable
 
 logger = logging.getLogger(__name__)
@@ -72,7 +71,7 @@ class InboxStream:
         port = parts.port or (443 if parts.scheme == "https" else 80)
         try:
             # A socket made here never goes through a proxy, and websockets refuses redirects on it.
-            sock = socket.create_connection((parts.hostname, port), timeout=timeout)
+            sock = dial.create_connection((parts.hostname, port), timeout)
         except OSError as error:
             raise HubUnavailable(f"hub at {client.url} is unreachable: {error}") from None
         try:

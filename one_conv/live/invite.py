@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 from one_conv import USER_AGENT
 
-from . import hubclient, tunnel
+from . import dial, hubclient, tunnel
 
 DEFAULT_TTL = "15m"
 DEFAULT_HUB_PORT = 8789
@@ -71,7 +71,7 @@ def reach(hub: str, hub_port: int = DEFAULT_HUB_PORT):
 
 def _post(url: str, path: str, body: dict, token: str | None = None) -> dict:
     """POST JSON without following redirects or proxies, like HubClient; errors raise InviteError."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), hubclient._NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), hubclient._NoRedirect, dial.HTTPSHandler())
     headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"

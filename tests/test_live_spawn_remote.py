@@ -741,6 +741,34 @@ def test_survey_keeps_a_member_whose_start_is_still_on_its_way(pointers):
     assert spawn_remote.survey("ab12cd")[1]["box-1:claude-starting"] is None
 
 
+@pytest.fixture
+def stopped_while_asked(pointers):
+    """box-1 lists what ran there before a `stop --swarm` from here that ends while its listing is on its way."""
+    def answer(rows):
+        def listing(fields):
+            spawn_remote.stop_swarm("ab12cd", {"box-1"})
+            return {"node": "box-1", "rows": rows}
+        pointers.answers.update({("box-1", "agents"): listing, ("box-2", "agents"): BOX2})
+    return answer
+
+
+def test_survey_does_not_bring_back_a_member_stopped_from_here_while_its_machine_was_asked(stopped_while_asked):
+    stopped_while_asked(BOX1["rows"])
+    spawn_remote.survey("ab12cd")
+    assert sorted(spawn.load_registry()) == ["box-2:swarm-ab12cd-4-claude", "swarm-ab12cd-1-claude"]
+
+
+def test_survey_records_no_hired_agent_from_a_listing_older_than_a_stop(stopped_while_asked):
+    stopped_while_asked([_there("claude-hired")])
+    spawn_remote.survey("ab12cd")
+    assert "box-1:claude-hired" not in spawn.load_registry()
+
+
+def test_survey_lists_no_member_of_a_machine_stopped_while_it_was_asked(stopped_while_asked):
+    stopped_while_asked(BOX1["rows"])
+    assert [row.tmux for row in spawn_remote.survey("ab12cd")[0] if row.tmux.startswith("box-1:")] == []
+
+
 def test_press_reaches_an_agent_on_another_machine(pointers):
     spawn_remote.press(spawn.load_registry()["box-1:swarm-ab12cd-2-claude"])
     assert pointers.asked == [("box-1", "agent-press", {"tmux": "swarm-ab12cd-2-claude", "started": 5.0, "key": "Escape"})]

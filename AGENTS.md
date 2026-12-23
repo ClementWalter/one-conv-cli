@@ -310,6 +310,8 @@ Claude Code subagents cannot lead peers because they share their parent's proces
 
 With `ask` or `auto`, any prompt still raised waits in the tmux pane.
 
+Claude Code in `yolo` mode needs your consent once per machine. Until you give it, `live spawn` and `live swarm` refuse before they start anything. Run `claude --dangerously-skip-permissions` in a terminal on that machine and accept the warning; on a box, use `one-conv live box ssh NODE -- claude --dangerously-skip-permissions`. Only you can accept it, not an agent. `--mode auto` needs no consent.
+
 | Coding tool | `one-conv` tools approved by | Working folder trust |
 | --- | --- | --- |
 | Claude Code | `--allowedTools` | Trusted when folder or parent is already trusted; else trust prompt waits |
@@ -527,7 +529,7 @@ Default project roots are `~/Documents`, `~/code`, `~/src`, `~/projects`, `~/dev
 one-conv live spawn claude --on review-1 --create --cwd ../api --brief-file brief.md --yes
 ```
 
-That rents `review-1`, installs what agents need, joins it to the relay, sends it the commit checked out in `../api`, checks the box, and starts the agent there. Allow about 15 minutes for a new box: the agent starts only once the check has passed, and the check restarts the VM once. On a box that already runs, the agent starts in seconds.
+That rents `review-1`, installs what agents need, joins it to the relay, sends it the commit checked out in `../api`, checks the box, and starts the agent there. Allow about 15 minutes for a new box: the check restarts the VM once and tries the coding tool you asked for, and the agent starts only if nothing failed. When no other box is online, `spawn` warns that messages between boxes are unproven and starts the agent. On a box that already runs, the agent starts in seconds.
 
 The renting machine needs a logged-in `coder` CLI and a bridge, or another relay node that rents for it (see [Renting from a machine without a Coder login](#renting-from-a-machine-without-a-coder-login)). Set the [agent logins](#agent-logins-on-a-box) once before the first box.
 
@@ -557,8 +559,10 @@ one-conv live box rm build-1 --delete-vm --yes     # delete the VM and stop its 
 A swarm can span machines: add `@NODE` to a member, and `--create` to rent the nodes that do not exist.
 
 ```bash
-one-conv live swarm 'port the parser' --agent claude:opus --agent codex@build-1 --agent claude@build-2 --create --yes
+one-conv live swarm 'port the parser' --agent claude:opus --agent codex@build-1 --agent claude@build-2 --create --mode auto --yes
 ```
+
+A swarm runs in `yolo` mode by default, and nobody has accepted that mode for Claude Code on a new box. With a Claude member on a new box, pass `--mode auto`.
 
 #### Agent logins on a box
 

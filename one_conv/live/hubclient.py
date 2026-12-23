@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from one_conv import USER_AGENT
 
-from . import tunnel
+from . import dial, tunnel
 from .model import live_home
 
 try:
@@ -79,7 +79,7 @@ class HubClient:
         # An empty ProxyHandler keeps http_proxy/https_proxy from routing the token and body elsewhere;
         # `env_proxy` lets an https relay through the environment's proxy, never a loopback forward.
         proxies = None if env_proxy and self.url.startswith("https://") else {}
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect, dial.HTTPSHandler())
         self._opener.addheaders = [("User-Agent", USER_AGENT)]
 
     def request(self, method: str, path: str, body: dict | None = None) -> dict:

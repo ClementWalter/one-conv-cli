@@ -70,7 +70,7 @@ one-conv live send @reviewer 'the migration is on branch m42' --yes
 one-conv live spawn codex --cwd ../review --mode auto --brief-file brief.md --yes
 one-conv live spawn claude --on review-1 --create --brief-file brief.md --yes   # on a rented VM
 one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent codex --yes
-one-conv live swarm-view   # web page: each swarm's org chart, board, direct messages and timeline
+one-conv live swarm-view   # web page: each swarm's results, tokens, org chart, board and messages, on every machine
 one-conv live attach @reviewer
 ```
 

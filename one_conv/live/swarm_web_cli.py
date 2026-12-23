@@ -38,9 +38,9 @@ def add_swarm_view_command(live: click.Group, turns: Callable[[str], list | None
     def swarm_view_command(swarm_id, port, no_open):
         """Open a web page that shows each swarm: its org chart, board, direct messages and timeline.
 
-        Lists every swarm with a board topic or a member started on this machine, stopped
-        ones included, and follows them while they work. Direct messages come from the
-        members' transcripts, so only from members that ran on this machine. The page is
+        Lists every swarm on the relay, stopped ones included, whichever machines its members
+        run on, and follows them while they work. Members on other machines are read from
+        the relay's archive, up to a minute or two late. The page is
         read-only, answers on 127.0.0.1 alone, and lives until Ctrl-C.
         """
         snapshots = swarm_web.Snapshots(swarm_web.Source(turns))

@@ -119,6 +119,13 @@ aside .prose { max-height: 320px; overflow-y: auto; font-size: 13px; }
 .event { display: grid; grid-template-columns: 40px 130px 140px minmax(0, 1fr); gap: 12px; width: 100%; padding: 4px 8px; margin: 0 -8px; border-radius: 6px; }
 .event:hover { background: var(--hover); }
 .event + .prose { margin: 2px 0 12px 346px; }
+.summary h2 { font-size: 15px; margin: 26px 0 6px; }
+.summary ul { margin: 0; padding-left: 18px; }
+table { width: 100%; border-collapse: collapse; margin: 0 0 18px; font-variant-numeric: tabular-nums; }
+caption { text-align: left; font-weight: 600; font-size: 13px; padding: 6px 0; }
+th, td { text-align: right; padding: 5px 0 5px 16px; border-bottom: 1px solid var(--line); font-weight: 400; }
+th:first-child { text-align: left; padding-left: 0; overflow-wrap: anywhere; }
+thead th { color: var(--soft); font-size: 12px; }
 .empty { padding: 40px 24px; color: var(--soft); max-width: 60ch; }
 .notice { padding: 8px 24px; background: var(--warn-bg); color: var(--warn); }
 
@@ -142,19 +149,19 @@ aside .prose { max-height: 320px; overflow-y: auto; font-size: 13px; }
 <main>
   <header id="head"></header>
   <div class="bar" id="bar" hidden><div role="tablist" id="tabs"></div><div class="tools" id="tools"></div></div>
-  <div id="view"><p class="empty" role="status">Reading the swarms on this machine…</p></div>
+  <div id="view"><p class="empty" role="status">Reading the swarms…</p></div>
 </main>
 <script>
 'use strict';
 // Everything shown was written by agents, so text only ever enters the page as text nodes.
 const POLL_MS = 3000;
-const TABS = { chart: 'Org chart', board: 'Board', messages: 'Direct messages', timeline: 'Timeline' };
+const TABS = { summary: 'Summary', chart: 'Org chart', board: 'Board', messages: 'Direct messages', timeline: 'Timeline' };
 const ROLES = { initiator: 'Initiator', lead: 'Lead', member: 'Member', hire: 'Hired', outside: 'Outside the swarm' };
-const STATUS = { busy: 'working', waiting: 'waiting on a prompt', idle: 'idle', ended: 'ended', unknown: 'on another machine' };
+const STATUS = { busy: 'working', waiting: 'waiting on a prompt', idle: 'idle', ended: 'ended', unknown: 'machine not answering' };
 const FACES = { claude: 'Cl', codex: 'Cx', cursor: 'Cu', omp: 'Om', agy: 'Ag' };
 
 const $ = id => document.getElementById(id);
-const state = { swarms: [], error: '', view: null, id: '', tab: 'chart', person: '', pair: '', tag: '', author: '', query: '' };
+const state = { swarms: [], error: '', view: null, id: '', tab: 'summary', person: '', pair: '', tag: '', author: '', query: '' };
 const etags = {}, bodies = {}, opened = new Set();
 let people = new Map();
 
@@ -261,8 +268,8 @@ function go(change) {
   draw();
 }
 function readHash() {
-  const [id = '', tab = 'chart', detail = ''] = location.hash.slice(1).split('/').map(decodeURIComponent);
-  Object.assign(state, { id, tab: TABS[tab] ? tab : 'chart', pair: tab === 'messages' ? detail : '', person: tab === 'chart' ? detail : '' });
+  const [id = '', tab = 'summary', detail = ''] = location.hash.slice(1).split('/').map(decodeURIComponent);
+  Object.assign(state, { id, tab: TABS[tab] ? tab : 'summary', pair: tab === 'messages' ? detail : '', person: tab === 'chart' ? detail : '' });
 }
 const openSwarm = id => { state.view = null; go({ id, person: '', pair: '', tag: '', author: '', query: '' }); poll(); };
 const openPerson = address => go({ tab: 'chart', person: address });
@@ -300,7 +307,7 @@ function drawTabs(view) {
     h('button', { class: 'tab', role: 'tab', 'aria-selected': String(state.tab === tab), onclick: () => go({ tab }) },
       label, counts[tab] === undefined ? '' : h('span', { class: 'soft num', style: 'font-weight:400' }, ` ${counts[tab]}`))]));
   const tools = $('tools');
-  tools.hidden = state.tab === 'chart';
+  tools.hidden = ['summary', 'chart'].includes(state.tab);
   if (!tools.firstChild) tools.append(
     h('select', { id: 'author', 'aria-label': 'Show one person', onchange: event => go({ author: event.target.value, pair: '' }) }),
     h('input', { id: 'query', type: 'search', placeholder: 'Filter by text', 'aria-label': 'Filter by text', oninput: event => go({ query: event.target.value }) }));
@@ -310,6 +317,67 @@ function drawTabs(view) {
   if ($('query').value !== state.query) $('query').value = state.query;
 }
 const matches = text => !state.query || text.toLowerCase().includes(state.query.toLowerCase());
+
+// --- summary ---
+const TEAM = ['lead', 'member', 'hire'];
+// Tags swarms put on what they settled or finished; the rest of the board is work in progress.
+const SETTLED = ['milestone', 'decision', 'done', 'result', 'verdict'];
+const PULL = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g;
+const compact = n => n < 1000 ? String(n) : Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 3 }).format(n);
+const spent = tokens => Object.values(tokens).reduce((sum, one) =>
+  ({ input: sum.input + one.input, cached: sum.cached + one.cached, output: sum.output + one.output }), { input: 0, cached: 0, output: 0 });
+const whole = one => one.input + one.cached + one.output;
+const lasted = seconds => seconds < 3600 ? `${Math.max(1, Math.round(seconds / 60))} min`
+  : seconds < 172800 ? `${Math.floor(seconds / 3600)} h ${Math.round(seconds % 3600 / 60)} min` : `${Math.round(seconds / 86400)} days`;
+function reportsOf(view) {
+  // The lead alone reports, but the role can change hands.
+  const team = new Set(view.people.filter(p => TEAM.includes(p.role)).map(p => p.address));
+  const to = new Set(['user', view.people.find(p => p.role === 'initiator')?.address]);
+  return view.messages.filter(m => team.has(m.from) && to.has(m.to) && m.reply !== 'fyi').reverse();
+}
+function pullsOf(view) {
+  const counts = new Map();
+  [...view.posts, ...view.messages].forEach(({ text }) => new Set(text.match(PULL)).forEach(url => counts.set(url, (counts.get(url) || 0) + 1)));
+  return [...counts].sort((a, b) => b[1] - a[1]);
+}
+function tokenTable(caption, first, rows) {
+  return h('table', {}, h('caption', {}, caption), h('thead', {}, h('tr', {}, [first, 'New input', 'Answers', 'Read again from cache', 'Total'].map(label => h('th', { scope: 'col' }, label)))),
+    h('tbody', {}, rows.map(([label, one]) => h('tr', {}, h('th', { scope: 'row' }, label), [one.input, one.output, one.cached, whole(one)].map(n =>
+      h('td', { title: n.toLocaleString() }, compact(n)))))));
+}
+function drawSummary(box, view) {
+  const team = view.people.filter(p => TEAM.includes(p.role)), reports = reportsOf(view), pulls = pullsOf(view);
+  const settled = view.posts.filter(post => (post.tags || []).some(tag => SETTLED.includes(tag))).reverse();
+  const own = spent(view.tokens), nested = view.nested || [];
+  const all = [own, ...nested.map(row => spent(row.tokens))].reduce((a, b) => ({ input: a.input + b.input, cached: a.cached + b.cached, output: a.output + b.output }));
+  const silent = team.filter(p => !Object.keys(p.tokens).length);
+  const key = JSON.stringify([view.id, reports.length, settled.length, pulls, all, view.last, team.length, silent.length, view.people.map(p => p.name)]);
+  if (box.dataset.key === key) return;
+  const top = box.dataset.swarm === view.id ? box.querySelector('.scroll')?.scrollTop || 0 : 0;
+  const machines = new Set(team.map(p => p.node).filter(Boolean));
+  const byUse = (a, b) => whole(b[1]) - whole(a[1]);
+  const post = item => entry(item.from, item.created, (item.tags || []).map(tag => h('span', { class: 'small soft' }, tag)), clamped(`sum ${item.id}`, item.text));
+  const report = item => entry(item.from, item.at, '', clamped(`sum ${item.id}`, item.text));
+  box.replaceChildren(h('div', { class: 'scroll' }, h('div', { class: 'column summary' },
+    h('p', { class: 'facts' }, h('strong', {}, `${compact(whole(all))} tokens`), nested.length ? `, ${plural(nested.length, 'sub-swarm')} included` : '',
+      `: ${compact(all.input)} new input, ${compact(all.output)} answers, ${compact(all.cached)} read again from cache. `,
+      `${plural(team.length, 'agent')} on ${plural(machines.size, 'machine')} over ${lasted(view.last - view.started)}, ${plural(view.messages.length, 'message')}, ${plural(view.posts.length, 'post')}.`),
+    h('h2', {}, 'Result'),
+    reports.length ? [report(reports[0]), reports.length > 1 && h('details', {}, h('summary', { class: 'link' }, `${plural(reports.length - 1, 'earlier report')}`), reports.slice(1).map(report))]
+      : h('p', { class: 'soft' }, 'No report to the initiator yet.'),
+    pulls.length > 0 && [h('h2', {}, 'Pull requests mentioned'), h('ul', {}, pulls.map(([url, n]) =>
+      h('li', {}, h('a', { class: 'link', href: url, target: '_blank', rel: 'noopener noreferrer' }, url.replace('https://github.com/', '').replace('/pull/', ' #')), h('span', { class: 'soft small' }, ` ${plural(n, 'mention')}`))))],
+    h('h2', {}, 'Decisions and milestones'),
+    settled.length ? settled.map(post) : h('p', { class: 'soft' }, `No board post is tagged ${SETTLED.slice(0, -1).join(', ')} or ${SETTLED.at(-1)}.`),
+    h('h2', {}, 'Tokens'),
+    whole(own) > 0 && [tokenTable('By model', 'Model', Object.entries(view.tokens).map(([model, one]) => [model || 'unknown', one]).sort(byUse)),
+      tokenTable('By agent', 'Agent', team.filter(p => Object.keys(p.tokens).length).map(p =>
+        [h('button', { class: 'link', title: p.title, onclick: () => openPerson(p.address) }, nameOf(p.address)), spent(p.tokens)]).sort(byUse))],
+    nested.length > 0 && tokenTable('Sub-swarms', 'Swarm', nested.map(row => [h('button', { class: 'link', onclick: () => openSwarm(row.id) }, row.title), spent(row.tokens)])),
+    silent.length > 0 && h('p', { class: 'soft small' }, `No count for ${silent.map(p => nameOf(p.address)).join(', ')}.`))));
+  Object.assign(box.dataset, { key, swarm: view.id });
+  box.firstChild.scrollTop = top;
+}
 
 // --- org chart ---
 const CARD = { width: 228, height: 118, across: 40, down: 12 };
@@ -392,7 +460,7 @@ function copy(text) {
 }
 function personPanel(p, view) {
   const facts = [['Role', ROLES[p.role] + (p.index ? `, number ${p.index}` : '')], ['Status', statusOf(p)],
-    ['Model', p.model], ['Started by', p.by && nameOf(p.by)], ['Started', moment(p.started)], ['Last active', moment(p.last)], ['Folder', p.cwd && tilde(p.cwd)],
+    ['Model', p.model], ['Started by', p.by && nameOf(p.by)], ['Started', moment(p.started)], ['Last active', moment(p.last)], ['Machine', p.node], ['Folder', p.cwd && tilde(p.cwd)],
     ['Address', [h('span', { class: 'mono' }, p.address), ' ', copy(p.address)]],
     ['Watch it', p.tmux && [h('span', { class: 'mono' }, `one-conv live attach ${p.address}`), ' ', copy(`one-conv live attach ${p.address}`)]]];
   const partners = view.people.map(other => ({ other, ...traffic(view, p.address, other.address) }))
@@ -404,7 +472,7 @@ function personPanel(p, view) {
       go({ tab: 'messages', author: '', query: '', pair: pairKey(p.address, row.other.address) }) },
       h('span', { class: 'cut' }, nameOf(row.other.address)), h('span', { class: 'num small soft' }, `${row.out} sent · ${row.in} received`)))],
     p.posts > 0 && [h('h3', {}, 'Board'), h('button', { class: 'link', onclick: () => go({ tab: 'board', author: p.address, tag: '', query: '' }) }, `Read ${plural(p.posts, 'post')}`)],
-    !p.readable && p.address !== 'user' && h('p', { class: 'soft small', style: 'margin-top:16px' }, 'Its transcript is not on this machine, so the messages it received are missing here.'),
+    !p.readable && p.address !== 'user' && h('p', { class: 'soft small', style: 'margin-top:16px' }, 'Its transcript is neither on this machine nor in the relay archive, so the messages it received are missing here.'),
     p.brief && [h('h3', {}, 'Brief'), prose(p.brief)]);
 }
 
@@ -490,7 +558,7 @@ function draw() {
   drawTabs(view);
   const box = $('view');
   if (box.dataset.tab !== state.tab) { box.replaceChildren(); delete box.dataset.key; box.dataset.tab = state.tab; }
-  ({ chart: drawChart, board: drawBoard, messages: drawMessages, timeline: drawTimeline })[state.tab](box, view);
+  ({ summary: drawSummary, chart: drawChart, board: drawBoard, messages: drawMessages, timeline: drawTimeline })[state.tab](box, view);
 }
 function say(text) {
   state.view = null;
@@ -531,7 +599,9 @@ async function poll() {
       state.view = view;
       if (isSame) drawSwarms(); else draw();
     }
-    notice(list.board_error ? `The board cannot be read: ${list.board_error}` : '');
+    notice(list.board_error ? `The board cannot be read: ${list.board_error}`
+      : list.archive_error ? `Agents on other machines cannot be read: ${list.archive_error}`
+      : list.loading ? `Reading ${plural(list.loading, 'transcript')} from other machines…` : '');
   } catch (error) {
     if (turn !== polls) return;
     if (error.status === 404) { drawSwarms(); say(`There is no swarm ${state.id} here. Pick one from the list.`); }

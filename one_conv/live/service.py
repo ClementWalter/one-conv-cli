@@ -2,9 +2,8 @@
 
 On macOS launchd owns the process: `RunAtLoad` starts it when the user logs in, and
 `KeepAlive.SuccessfulExit = false` restarts it only after a failure. On Linux a systemd
-user unit does the same with `Restart=on-failure`, and starts at boot when the user has
-lingering enabled. A clean exit, which is what `live serve --stop` causes, leaves it
-stopped. The bridge reads its relay, node and token from its saved settings, so the service
+user unit restarts it after every exit, since anything may SIGTERM it on a machine nobody watches,
+and starts at boot when the user has lingering enabled. `stop` leaves it stopped on both. The bridge reads its relay, node and token from its saved settings, so the service
 definition holds no secret.
 """
 
@@ -22,6 +21,8 @@ UNIT = "one-conv-bridge.service"
 LAUNCHER = Path(__file__).resolve().parents[2] / "bin" / "one-conv"
 # Seconds launchd waits between restarts, so a bridge failing at once (a refused token) cannot spin.
 THROTTLE_SECONDS = 30
+# Seconds systemd waits before the first restart.
+RESTART_SECONDS = 5
 
 
 def plist_path() -> Path:
@@ -56,8 +57,11 @@ def unit(path_env: str) -> str:
         f"WorkingDirectory={str(LAUNCHER.parents[1]).replace('%', '%%')}",
         f"Environment={_unit_value('PATH=' + path_env)}",
         f"ExecStart={_unit_value(str(LAUNCHER))} live serve",
-        "Restart=on-failure",
-        f"RestartSec={THROTTLE_SECONDS}",
+        "Restart=always",
+        f"RestartSec={RESTART_SECONDS}",
+        # Each restart waits longer, so a refused token cannot spin.
+        "RestartSteps=5",
+        "RestartMaxDelaySec=60",
         # Only the bridge is signalled: it ends its own archive sync on SIGTERM, before it exits.
         "KillMode=process",
         "[Install]",
@@ -173,6 +177,18 @@ def _install_systemd(path_env: str) -> list[str]:
     notes.append("it starts at boot (lingering is on)" if linger == "yes"
                  else "it starts at login; run `loginctl enable-linger` to start it at boot")
     return notes
+
+
+def stop() -> bool:
+    """Stop the running bridge until it is started again; False when none is running."""
+    # systemd restarts a bridge that merely exits, so the unit itself has to stop. The unit serves the
+    # default live folder only.
+    if sys.platform != "darwin" and "ONE_CONV_LIVE_DIR" not in os.environ and installed() and _systemctl("is-active", UNIT).returncode == 0:
+        result = _systemctl("stop", UNIT)
+        if result.returncode != 0:
+            raise RuntimeError(f"systemctl --user stop {UNIT} failed: {result.stderr.strip() or result.returncode}")
+        return True
+    return bridge.stop()
 
 
 def uninstall() -> list[str]:

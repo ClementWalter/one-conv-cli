@@ -109,7 +109,10 @@ def add_bridge_commands(live: click.Group, launcher: list[str]) -> None:
                 click.echo(line)
             return
         if stop_it:
-            click.echo("stopping the bridge" if bridge.stop() else "no bridge is running")
+            try:
+                click.echo("stopping the bridge" if service.stop() else "no bridge is running")
+            except RuntimeError as error:
+                raise click.ClickException(str(error)) from None
             return
         if accept_teleport is not None and (bridge.status()["running"] or not (hub or bridge.settings().get("hub"))):
             # The running bridge reads the setting for each request, so it needs no restart.

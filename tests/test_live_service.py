@@ -144,8 +144,27 @@ def test_unit_runs_the_launcher():
     assert f'ExecStart="{service.LAUNCHER}" live serve' in service.unit("/usr/bin").splitlines()
 
 
-def test_unit_restarts_only_after_a_failure():
-    assert "Restart=on-failure" in service.unit("/usr/bin").splitlines()
+def test_unit_restarts_after_every_exit():
+    assert "Restart=always" in service.unit("/usr/bin").splitlines()
+
+
+def test_unit_waits_longer_before_each_restart():
+    assert "RestartMaxDelaySec=60" in service.unit("/usr/bin").splitlines()
+
+
+def test_linux_stop_stops_the_unit(linux, monkeypatch):
+    monkeypatch.delenv("ONE_CONV_LIVE_DIR")
+    service.unit_path().parent.mkdir(parents=True)
+    service.unit_path().touch()
+    serve("--stop")
+    assert ["stop", service.UNIT] in linux
+
+
+def test_linux_stop_leaves_the_unit_alone_from_another_live_folder(linux):
+    service.unit_path().parent.mkdir(parents=True)
+    service.unit_path().touch()
+    serve("--stop")
+    assert ["stop", service.UNIT] not in linux
 
 
 def test_unit_stops_only_the_bridge_process():

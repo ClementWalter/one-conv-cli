@@ -40,8 +40,9 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from . import claude, held, hubclient, names, provision, router, tunnel
+from . import claude, held, hubclient, names, provision, router, shared, tunnel
 from .stream import InboxStream, StreamUnsupported
 from .model import envelope, guest_envelope, live_home, parse_address
 
@@ -734,6 +735,8 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
     archive = archive or ArchiveLanes()
     from . import box
     keeper = box.Keeper()
+    # Before any thread starts: it narrows the process's file permissions for a moment.
+    sharing = shared.Sharing(urlsplit(hub).netloc) if hub.startswith("https://") else None
     holding = HeldDelivery()
     holding.start()
     listing = Listing()
@@ -795,5 +798,7 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
         holding.stop()
         listing.stop()
         archive.stop()
+        if sharing:
+            sharing.stop()
         _report(stopped=time.time())
         lock.close()

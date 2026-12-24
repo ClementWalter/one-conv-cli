@@ -36,7 +36,7 @@ SLOW_SECONDS = 6
 IDLE_SECONDS = 20
 # How long a whole reading waits for the other machines' transcripts, and how often it files what came.
 WHOLE_SECONDS = 300
-# Some machines lose one connection in ten, so a failed read is tried again this long before it counts.
+# A failed read is tried again this long before it counts: networks drop connections.
 RETRY_SECONDS = 60
 ARRIVAL_SECONDS = 0.5
 NOTES = 500

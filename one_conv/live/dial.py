@@ -1,8 +1,9 @@
-"""HTTPS to the relay over few connections, on networks that drop some of the new ones.
+"""HTTPS to the relay over few connections, on networks that drop the ones past a limit.
 
-Cloud VMs behind a shared address translator see about one new connection in ten to the relay
-hang, and more of them the more they open. So a process keeps its connections open between
-requests, and a connection that does not open is replaced within seconds.
+Behind Google Cloud's address translator a VM may hold 64 connections to one address, those
+closed in the last two minutes included; further ones hang. So requests go through the bridge's
+open connections when it runs (see shared.py). Otherwise a process keeps its own open between
+requests, and one that does not open is replaced within seconds.
 """
 
 import errno
@@ -16,11 +17,17 @@ import time
 import urllib.error
 import urllib.request
 import urllib.response
+from pathlib import Path
+
+from .model import live_home
 
 FIRST_ATTEMPT = 1.5  # Seconds; doubled every round, so that a slow network still connects.
 IDLE_SECONDS = 60  # The bridge publishes every 15 seconds, so its connection stays open.
 CLOSED_TLS = (ssl.SSLEOFError, ssl.SSLZeroReturnError)
 IDLE_KEPT = 4  # Per host; more requests at once open connections that close after use.
+# How a request tells the bridge its patience, and how the bridge says it got no answer from the relay.
+TIMEOUT_HEADER, FAILED_HEADER = "X-One-Conv-Timeout", "X-One-Conv-Failed"
+OTHER_HOST = "this bridge serves another relay"
 NO_ROUTE = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT}
 
 
@@ -85,7 +92,8 @@ def _readable(sock: socket.socket) -> bool:
 class Pool:
     """Open connections that wait for their next request; one request uses a connection at a time."""
 
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=time.time, kept: int = IDLE_KEPT):
+        self.kept = kept
         # The monotonic clock stops while a laptop sleeps, and its connections die meanwhile.
         self.clock, self.lock = clock, threading.Lock()
         self.idle: dict[tuple, list[tuple[float, http.client.HTTPConnection]]] = {}
@@ -107,15 +115,19 @@ class Pool:
         with self.lock:
             rows = self.idle.setdefault(key, [])
             rows.append((self.clock(), connection))
-            surplus = rows.pop(0)[1] if len(rows) > IDLE_KEPT else None
+            surplus = rows.pop(0)[1] if len(rows) > self.kept else None
         if surplus:
             surplus.close()
+
+    def obtain(self, key: tuple, create, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        """A connection for one request, and whether an earlier request used it."""
+        kept = self.take(key)
+        return kept or create(), kept is not None
 
     def send(self, key: tuple, create, method: str, path: str, body, headers: dict, timeout: float):
         """(status, reason, headers, body) of one request, on a kept connection when there is one."""
         while True:
-            kept = self.take(key)
-            connection = kept or create()
+            connection, kept = self.obtain(key, create, timeout)
             if kept:
                 connection.sock.settimeout(timeout)
             try:
@@ -141,6 +153,45 @@ class Pool:
 POOL = Pool()
 
 
+def shared_socket() -> Path:
+    return live_home() / "bridge" / "relay.sock"
+
+
+class _Shared(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(shared_socket()))
+
+
+def through_bridge(host: str, method: str, path: str, body, headers: dict, timeout: float):
+    """(status, reason, headers, body) as `Pool.send` gives them, or None when the bridge cannot take the request."""
+    if not hasattr(socket, "AF_UNIX") or not shared_socket().exists():
+        return None
+    connection = _Shared(host, timeout=timeout + 5)  # The bridge gives up first, and says why.
+    try:
+        try:
+            connection.connect()
+        except OSError:  # Nobody listens there any more.
+            return None
+        try:
+            connection.request(method, path, body, {**headers, "Host": host, TIMEOUT_HEADER: str(timeout)})
+            response = connection.getresponse()
+            content = response.read()
+        except (ConnectionError, http.client.HTTPException):  # The bridge stopped meanwhile.
+            if method == "GET":  # Only a read is safe to send again.
+                return None
+            raise
+    finally:
+        connection.close()
+    failure = response.headers.get(FAILED_HEADER)
+    if failure == OTHER_HOST:
+        return None
+    if failure is not None:
+        raise OSError(failure)
+    return response.status, response.reason, response.headers, content
+
+
 class HTTPSHandler(urllib.request.HTTPSHandler):
     """urllib's https over kept connections; a request through a proxy gets its own."""
 
@@ -154,9 +205,9 @@ class HTTPSHandler(urllib.request.HTTPSHandler):
     def _send(self, request):
         headers = {**request.unredirected_hdrs, **request.headers}
         try:
-            status, reason, answered, content = self.pool.send(
-                (self.connection, request.host), lambda: self.connection(request.host, timeout=request.timeout),
-                request.get_method(), request.selector, request.data, headers, request.timeout)
+            wanted = request.get_method(), request.selector, request.data, headers, request.timeout
+            status, reason, answered, content = through_bridge(request.host, *wanted) or self.pool.send(
+                (self.connection, request.host), lambda: self.connection(request.host, timeout=request.timeout), *wanted)
         except OSError as error:
             raise urllib.error.URLError(error) from error
         except http.client.HTTPException as error:

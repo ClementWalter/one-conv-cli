@@ -27,8 +27,6 @@ ADAPTERS = {"claude": claude, "codex": codex, "omp": omp, "cursor": cursor, "agy
 # Two agents told to reply to each other would otherwise relay forever.
 RATE_LIMIT = 10
 RATE_WINDOW_SECONDS = 300
-# Notices sent with --fyi stay readable by `local feed` this long.
-FYI_KEEP_SECONDS = 7 * 24 * 3600
 # Clock skew tolerated on an existing notice; anything further ahead is corrupt.
 FYI_MAX_SKEW_SECONDS = 3600
 # The person every agent works for: a message to it is a note in their inbox, never a new turn.
@@ -307,7 +305,7 @@ def _record_peers(sender: str, target: str) -> None:
 
 
 def fyi_inbox(address: str) -> Path:
-    """Append-only JSONL of notices for `address`, read by `local feed`; only senders prune it."""
+    """Append-only JSONL of notices for `address`, read by `local feed` and archived with the session."""
     harness, ident = parse_address(address)
     if harness is None or not is_session_id(ident):
         raise LiveError(f"{address!r} is not a session address.")
@@ -315,7 +313,7 @@ def fyi_inbox(address: str) -> Path:
 
 
 def _append_fyi(target: str, sender: str, text: str) -> None:
-    """Add one notice and drop those older than FYI_KEEP_SECONDS.
+    """Add one notice; older ones stay, because no transcript holds them.
 
     It takes its own lock: the caller already holds `sent.lock`, and a second flock on
     that file from this process would wait on itself.
@@ -343,10 +341,9 @@ def _append_fyi(target: str, sender: str, text: str) -> None:
                 rows.append(row)
         # Never decreasing `at` lets a reader resume after the last entry it saw.
         at = max([now, *(r["at"] for r in rows)])
-        kept = [r for r in rows if now - r["at"] < FYI_KEEP_SECONDS]
-        kept.append({"id": uuid.uuid4().hex, "at": at, "from": sender, "to": target, "text": text})
+        rows.append({"id": uuid.uuid4().hex, "at": at, "from": sender, "to": target, "text": text})
         partial = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        partial.write_text("".join(json.dumps(r) + "\n" for r in kept))
+        partial.write_text("".join(json.dumps(r) + "\n" for r in rows))
         os.replace(partial, path)
 
 

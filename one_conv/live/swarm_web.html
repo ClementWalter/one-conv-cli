@@ -644,6 +644,7 @@ async function poll() {
     }
     notice(told || (list.board_error ? `The board cannot be read: ${list.board_error}`
       : list.archive_error ? `Agents on other machines cannot be read: ${list.archive_error}`
+      : list.notes_error ? `The notes to you cannot be read: ${list.notes_error}`
       : list.loading ? `Reading ${plural(list.loading, 'transcript')} from other machines…` : ''));
   } catch (error) {
     if (turn !== polls) return;

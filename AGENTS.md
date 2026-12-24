@@ -424,6 +424,8 @@ Nothing lands by itself. Whoever integrates runs `git merge --squash ID` and com
 one-conv live swarm-view             # opens http://127.0.0.1:8791/
 one-conv live swarm-view 3f9a1c      # opens on one swarm
 one-conv live swarm-view --no-open --port 9000
+one-conv live swarm-view --json      # list the swarms and exit
+one-conv live swarm-view 3f9a1c --json
 ```
 
 `live swarm-view` serves a web page until Ctrl-C and follows running swarms every few seconds. A swarm belongs to no machine: the page lists every swarm on the relay, whichever machines its members run on, stopped ones included, and is the same wherever you run the command. Its buttons [pause, resume or stop](#pausing-or-stopping-a-swarm) a swarm; nothing else can be changed from it. It shows five views of each:
@@ -436,7 +438,9 @@ one-conv live swarm-view --no-open --port 9000
 
 A status of `waiting on a prompt` means the agent is stopped until somebody answers in its terminal.
 
-Nothing records a swarm as such, so the page reads it back from the members' transcripts: their briefs say who started them, the roster and every address they mention lead to the rest of the team, and each received message sits in its receiver's transcript. This machine's transcripts are read from disk. Those of other machines come from the relay's archive, which each bridge updates every minute, so they lag by a minute or two and stay readable after a box is deleted. `--fyi` messages are seen only when their receiver runs on the machine that serves the page, and disappear after 7 days.
+Nothing records a swarm as such, so the page reads it back from the members' transcripts: their briefs say who started them, the roster and every address they mention lead to the rest of the team, and each received message sits in its receiver's transcript. This machine's transcripts are read from disk. Those of other machines come from the relay's archive, which each bridge updates every minute, so they lag by a minute or two and stay readable after a box is deleted. `--fyi` messages enter no transcript, so each bridge archives them beside their receiver's. A machine whose `one-conv` is too old to do so keeps them to itself.
+
+The page fills in as transcripts arrive from other machines and says how many are still on their way. To analyze a swarm, use `--json` instead: it waits until everything has arrived (a few seconds, 5 minutes at most), then prints the swarm as one object with `people`, `posts`, `messages` and `tokens`. If something could not be read, it prints the rest, names what is missing on stderr and exits with code 1. `loading`, `archive_error`, `board_error` and `notes_error` say the same in the object, and in the page's own API.
 
 Token counts come from what each tool records. "New input" includes what is written to the cache; "read again from cache" is the context sent again with every call, by far the largest number and the cheapest per token. Claude Code subagents are included. Codex's automatic approval reviews are not, and Cursor and `agy` record no usable count.
 
@@ -497,7 +501,7 @@ one-conv local feed --following
 
 The reader is the calling session (`--as ADDRESS` outside one). It follows live-message partners from the last 7 days plus `--follow` additions (`--unfollow` mutes partners). Each reader tracks two positions ("notified" for digest, "read" for `--full`; `--peek` advances neither). `--max-chars` caps the digest (default 1500, minimum 80). First-time threads show their last 3 readable turns.
 
-`local feed` is best-effort incremental history stored under `feeds/` in the live directory. Transcript rewrites reset to the last 3 turns with a notice. Cursor stores are parsed on every run because of SQLite WAL updates. FYI messages appear first (`--full inbox` prints full text) and are pruned after 7 days. `live install` intentionally adds no automatic feed hook.
+`local feed` is best-effort incremental history stored under `feeds/` in the live directory. Transcript rewrites reset to the last 3 turns with a notice. Cursor stores are parsed on every run because of SQLite WAL updates. FYI messages appear first (`--full inbox` prints full text) and leave the feed after 7 days; the inbox file keeps them. `live install` intentionally adds no automatic feed hook.
 
 ## Working across machines
 

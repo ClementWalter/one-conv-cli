@@ -34,6 +34,11 @@ REFRESH_SECONDS = 3
 SLOW_SECONDS = 6
 # A page polls every few seconds; past this silence nobody is looking.
 IDLE_SECONDS = 20
+# How long a whole reading waits for the other machines' transcripts, and how often it files what came.
+WHOLE_SECONDS = 300
+# Some machines lose one connection in ten, so a failed read is tried again this long before it counts.
+RETRY_SECONDS = 60
+ARRIVAL_SECONDS = 0.5
 NOTES = 500
 SCRIPT = re.compile(rb"<script>(.*?)</script>", re.DOTALL)
 ACTION_ROUTE = re.compile(r"/api/swarms/([0-9a-f]{6})/(pause|resume|stop)")
@@ -46,7 +51,7 @@ class Source:
     def __init__(self, turns: Callable[[str], list | None], archive: Archive | None = None):
         self.archive = archive or Archive()
         self.world = World(History(turns, self.archive))
-        self.board_error = ""
+        self.board_error = self.notes_error = ""
         self._slow_at = float("-inf")
         self._read_posts: dict[str, tuple] = {}
 
@@ -69,6 +74,11 @@ class Source:
             self._slow_at = time.monotonic()
         return self.world
 
+    def gaps(self) -> dict:
+        """What the last build lacks: a view is whole when `loading` is 0 and nothing failed."""
+        return {"loading": self.archive.arriving, "archive_error": self.archive.error, "board_error": self.board_error,
+                "notes_error": self.notes_error}
+
     def look_again(self) -> None:
         """List the sessions at the next refresh, because their status just changed."""
         self._slow_at = float("-inf")
@@ -89,8 +99,9 @@ class Source:
     def _refresh_notes(self) -> None:
         try:
             self.world.notes = router.latest_notes(limit=NOTES)["messages"]
+            self.notes_error = ""
         except router.LiveError as error:
-            logger.warning("cannot read the notes sent to user: %s", error)
+            self.notes_error = str(error)
 
 
 class Snapshots:
@@ -98,7 +109,8 @@ class Snapshots:
 
     def __init__(self, source: Source):
         self.source = source
-        self.views: dict[str, dict] = {}
+        # Replaced together, so a view never passes for whole because its last piece came after it was built.
+        self.latest: tuple[dict[str, dict], dict] = {}, source.gaps()
         self._ready = threading.Event()
         self._wake = threading.Event()
         self._seen = 0.0
@@ -127,14 +139,46 @@ class Snapshots:
         world = self.source.refresh()
         views = {swarm_id: build(swarm_id, world) for swarm_id in swarm_ids(world)}
         nest(views)
-        self.views = views
+        self.latest = views, self.source.gaps()
 
-    def look(self) -> dict[str, dict]:
-        """The views, waiting for the first ones after a pause."""
+    def look(self) -> tuple[dict[str, dict], dict]:
+        """The views and their gaps, waiting for the first ones after a pause."""
         self._seen = time.monotonic()
         self._wake.set()
         self._ready.wait(timeout=60)
-        return self.views
+        return self.latest
+
+
+def _add(views: dict[str, dict], swarm_id: str, world: World) -> None:
+    """Adds a swarm's view and those of the swarms started below it."""
+    if swarm_id not in views:
+        views[swarm_id] = build(swarm_id, world)
+        for child in views[swarm_id]["subswarms"]:
+            _add(views, child, world)
+
+
+def read_whole(source: Source, swarm_id: str = "") -> tuple[dict[str, dict], dict]:
+    """The views and their gaps once every machine's transcripts have arrived, or as much as came in time.
+
+    What arrives names more sessions to read, so only a build that asks for nothing new is whole.
+    With `swarm_id`, reads that swarm and those below it alone; no view when there is no such swarm.
+    """
+    start = time.monotonic()
+    while True:
+        world = source.refresh()
+        known = swarm_ids(world)
+        views = {}
+        for each in [swarm_id] if swarm_id in known else [] if swarm_id else known:
+            _add(views, each, world)
+        gaps = source.gaps()
+        if gaps["board_error"] == board.NO_RELAY:  # Then there is no board to miss.
+            gaps["board_error"] = ""
+        if time.monotonic() - start >= (WHOLE_SECONDS if gaps["loading"] else RETRY_SECONDS) or not any(gaps.values()):
+            nest(views)
+            return views, gaps
+        if any(gaps[key] for key in gaps if key != "loading"):
+            source.look_again()
+        time.sleep(ARRIVAL_SECONDS)
 
 
 def content_policy(page: bytes) -> str:
@@ -190,12 +234,12 @@ def make_server(snapshots: Snapshots, port: int) -> ThreadingHTTPServer:
             if path == "/":
                 self.answer(200, page, "text/html; charset=utf-8")
             elif path == "/api/swarms":
-                views = newest_first(snapshots.look().values())
-                self.json({"swarms": [summary(view) for view in views], "board_error": snapshots.source.board_error,
-                           "archive_error": snapshots.source.archive.error, "loading": snapshots.source.archive.arriving})
+                views, gaps = snapshots.look()
+                self.json({"swarms": [summary(view) for view in newest_first(views.values())], **gaps})
             elif path.startswith("/api/swarms/"):
-                view = snapshots.look().get(unquote(path.removeprefix("/api/swarms/")))
-                self.json(view) if view else self.answer(404, b"No such swarm.", "text/plain")
+                views, gaps = snapshots.look()
+                view = views.get(unquote(path.removeprefix("/api/swarms/")))
+                self.json({**view, **gaps}) if view else self.answer(404, b"No such swarm.", "text/plain")
             elif found := FILE_ROUTE.fullmatch(path):
                 self.file(*found.groups())
             else:

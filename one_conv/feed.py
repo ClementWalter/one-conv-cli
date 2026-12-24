@@ -30,6 +30,8 @@ RESET_TAIL = 3
 # Below this a digest line cannot even hold an address.
 MIN_CHARS = 80
 PEER_WINDOW_SECONDS = 7 * 24 * 3600
+# An older FYI message is stale news to an agent; its inbox still holds it.
+FYI_WINDOW_SECONDS = 7 * 24 * 3600
 PEER_TEXT_NOTE = "Recent turns from teammates' sessions, each under its sender's address:"
 
 
@@ -303,7 +305,7 @@ def _valid_entry(entry: Any) -> bool:
 
 
 def read_inbox(path: Path | None) -> list[dict]:
-    """FYI entries in send order. A never-created inbox is empty; malformed lines and rows are
+    """The last 7 days' FYI entries in send order. A never-created inbox is empty; malformed lines and rows are
     skipped so later notices still show; any other read failure raises Unavailable."""
     if path is None:
         return []
@@ -313,20 +315,20 @@ def read_inbox(path: Path | None) -> list[dict]:
         return []
     except (OSError, UnicodeDecodeError) as error:
         raise Unavailable(f"FYI inbox unreadable: {type(error).__name__}: {error}") from error
-    entries = []
+    entries, oldest = [], time.time() - FYI_WINDOW_SECONDS
     for line in lines:
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if _valid_entry(entry):
+        if _valid_entry(entry) and entry["at"] > oldest:
             entries.append(entry)
     return entries
 
 
 def unseen(entries: list[dict], saved: dict | None) -> list[dict]:
-    """Entries after the saved one. The sender prunes entries older than 7 days, so when the
-    saved id is gone the saved time decides instead of a line count, which pruning shifts."""
+    """Entries after the saved one. Entries leave the list after 7 days, so when the saved id
+    is gone the saved time decides instead of a line count, which that shifts."""
     if not saved:
         return entries
     ids = [e["id"] for e in entries]

@@ -63,6 +63,10 @@ def codex_line(text: str, at: float) -> dict:
         "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
 
 
+def omp_line(text: str, at: float) -> dict:
+    return {"type": "message", "timestamp": stamp(at), "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+
 @pytest.fixture
 def homes(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
@@ -253,7 +257,7 @@ def test_cursor_turns_are_read_through_the_cli(homes):
 
 def test_fyi_notice_is_read_from_the_feed(homes):
     router._append_fyi(MATE, LEAD, sent("green", LEAD, "m1", reply="none"))
-    assert [(notice.id, notice.text, notice.reply) for notice in swarm_history.notices(MATE)] == [("m1", "green", "fyi")]
+    assert [(notice.id, notice.text, notice.reply) for notice in swarm_history.History(no_turns).notices(MATE)] == [("m1", "green", "fyi")]
 
 
 # --- the swarm put together ---
@@ -339,24 +343,27 @@ def test_swarm_started_by_a_member_is_linked_not_merged(team, world, write):
     assert swarm_view.build(SWARM, world)["subswarms"] == ["ffffff"]
 
 
-@pytest.mark.parametrize("order", [sorted, lambda found: sorted(found, reverse=True)])
-def test_swarm_started_by_a_hire_is_linked_in_any_reading_order(team, world, write, monkeypatch, order):
-    inner = f"claude:{uid(7)}"
-    write(inner, claude_line(swarm.brief("p", "g", "ffffff", 1, MEMBERS[:1], HIRE, "/w"), 135))
+# Addresses are read in alphabetical order, so these come before and after everybody else's.
+FIRST_OR_LAST = pytest.mark.parametrize("newcomer", [f"claude:{uid(0)}", f"omp:{uid(99)}"], ids=["first", "last"])
+
+
+@FIRST_OR_LAST
+def test_swarm_started_by_a_hire_is_linked_in_any_reading_order(team, world, write, newcomer):
+    write(newcomer, claude_line(swarm.brief("p", "g", "ffffff", 1, MEMBERS[:1], HIRE, "/w"), 135)
+          if newcomer.startswith("claude") else omp_line(swarm.brief("p", "g", "ffffff", 1, MEMBERS[:1], HIRE, "/w"), 135))
     for address in (LEAD, HIRE):
-        write(address, {"type": "assistant", "message": {"content": [{"type": "text", "text": inner}]}})
-
-    class Ordered(set):
-        def pop(self):
-            first = order(self)[0]
-            self.remove(first)
-            return first
-
-        def __or__(self, other):
-            return Ordered(set(self) | set(other))
-    monkeypatch.setattr(swarm_view, "set", Ordered, raising=False)
+        write(address, {"type": "assistant", "message": {"content": [{"type": "text", "text": newcomer}]}})
     world.history.index()
     assert swarm_view.build(SWARM, world)["subswarms"] == ["ffffff"]
+
+
+@FIRST_OR_LAST
+def test_agent_the_initiator_adds_joins_in_any_reading_order(team, world, write, newcomer):
+    brief = spawn.with_reply_path("help", LiveSession(*INITIATOR.split(":")))
+    write(newcomer, claude_line(brief, 150) if newcomer.startswith("claude") else omp_line(brief, 150))
+    world.posts[TOPIC].append({"id": "p3", "seq": 3, "from": f"mac/{newcomer}", "text": "hi", "created": 151.0})
+    world.history.index()
+    assert person(swarm_view.build(SWARM, world), newcomer)["role"] == "hire"
 
 
 def test_swarm_known_only_by_its_registry_is_listed():
@@ -452,18 +459,19 @@ class StubArchive:
     def __init__(self):
         self.rows, self.manifests, self.chunks, self.read = {}, {}, {}, []
 
-    def store(self, origin: str, address: str, content: bytes, sides: dict | None = None, turns: list | None = None):
+    def store(self, origin: str, address: str, content: bytes, sides: dict | None = None, turns: list | None = None,
+              name: str = "", mtime: float = 1.0):
         harness, _, ident = address.partition(":")
-        name = f"{ident}.jsonl"
+        name = name or f"{ident}.jsonl"
         capture = {"origin": origin, "turns": turns or [], "turns_with_subagents": [], "search_text": [],
                    "originals": {f"/home/u/{name}": content, **(sides or {})}}
         manifest, chunks = archive.pack(capture)
         self.chunks |= chunks
-        key = f"{origin}-{ident}"
+        key = f"{origin}-{name}"
         summary = {"uuid": ident, "source": harness, "cwd": "/w", "start": "", "end": "", "title": "", "turns": 1, "tokens": 0}
         self.manifests[key] = manifest
         self.rows[key] = {"key": key, "revision": archive.revision(manifest), "origin": origin, "source": harness, "cwd": "/w",
-                          "session": ident, "locator": name, "mtime": 1.0, "unread_native": None, "account_label": None,
+                          "session": ident, "locator": name, "mtime": mtime, "unread_native": None, "account_label": None,
                           "summary": summary}
 
     def request(self, path: str) -> dict:
@@ -559,6 +567,38 @@ def test_transcript_that_only_grew_is_not_arriving(fleet, remote):
     fleet.list_changes()
     fleet.transcript(f"box/{LEAD}")
     assert (fleet.pending, fleet.arriving) == (1, 0)
+
+
+def test_brief_on_its_way_is_arriving(fleet, remote):
+    remote.store("box", LEAD, jsonl(claude_line("a", 1)))
+    fleet.list_changes()
+    fleet.brief(f"box/{LEAD}")
+    assert fleet.arriving == 1
+
+
+def test_session_that_is_no_brief_stops_arriving(fleet, remote):
+    remote.store("box", LEAD, jsonl(claude_line("a", 1)))
+    settle(fleet, lambda: fleet.brief(f"box/{LEAD}"))
+    remote.store("box", LEAD, jsonl(claude_line("a", 1), claude_line("b", 2)))
+    fleet.list_changes()
+    fleet.brief(f"box/{LEAD}")
+    assert (fleet.pending, fleet.arriving) == (1, 0)
+
+
+def test_codex_subagent_does_not_replace_its_parent(fleet, remote):
+    remote.store("box", MATE, jsonl(codex_line(sent("hi", LEAD, "m1"), 1)))
+    # Its file carries the parent's session id and is the newest.
+    remote.store("box", MATE, jsonl(codex_line("side work", 2)), name=f"rollout-{HIRE.partition(':')[2]}.jsonl", mtime=9.0)
+    assert list(settle(fleet, lambda: fleet.transcript(f"box/{MATE}")).messages) == ["m1"]
+
+
+@pytest.mark.parametrize("address", [LEAD, f"cursor:{uid(9)}"])
+def test_fyi_notice_left_on_another_machine_is_read(homes, fleet, remote, address):
+    row = {"id": "n1", "at": 5.0, "from": MATE, "to": address, "text": sent("fyi", MATE, "m9", reply="none")}
+    remote.store("box", address, b"", {swarm_archive.INBOX: jsonl(row)})
+    settle(fleet, lambda: fleet.transcript(f"box/{address}"))
+    message = swarm_history.History(no_turns, fleet).notices(f"box/{address}")[0]
+    assert (message.id, message.sender, message.text, message.reply) == ("m9", f"box/{MATE}", "fyi", "fyi")
 
 
 def test_failed_download_is_asked_again(fleet, remote, monkeypatch):
@@ -690,6 +730,12 @@ def test_server_lists_the_swarms(server):
     assert [(row["id"], row["title"], row["busy"]) for row in rows] == [(SWARM, "Export", 1)]
 
 
+@pytest.mark.parametrize("path", ["/api/swarms", f"/api/swarms/{SWARM}"])
+def test_server_says_what_has_not_arrived(server, monkeypatch, path):
+    monkeypatch.setattr(swarm_archive.Archive, "arriving", 3)
+    assert json.load(get(server + path))["loading"] == 3
+
+
 def test_server_gives_one_swarm(server):
     assert person(json.load(get(f"{server}/api/swarms/{SWARM}")), LEAD)["title"] == "Lead now"
 
@@ -801,3 +847,79 @@ def test_default_port_that_is_taken_falls_back(served, monkeypatch):
         monkeypatch.setattr(swarm_web_cli, "DEFAULT_PORT", busy.server_address[1])
         result = CliRunner().invoke(one_conv_cli.cli, ["live", "swarm-view"])
     assert result.exit_code == 0
+
+
+# --- the command with --json ---
+
+@pytest.fixture
+def printed(homes, remote, monkeypatch):
+    """Runs `swarm-view --json` on a machine that holds none of the swarm: its lead ran on `box`."""
+    brief = swarm.brief(swarm.DEFAULT_PROMPT, "Ship", SWARM, 1, [swarm.Member("claude")], INITIATOR, "/w")
+    remote.store("box", LEAD, jsonl(claude_line(brief, 100), claude_line(sent("done", HIRE, "m1"), 120)))
+    remote.store("box", HIRE, jsonl(claude_line(spawn.with_reply_path("fix", LiveSession(*LEAD.split(":"))), 110)))
+    # The default was bound when the module loaded.
+    monkeypatch.setattr(swarm_archive.Archive.__init__, "__defaults__", (lambda: remote,))
+    monkeypatch.setattr(router, "list_all", list)
+    monkeypatch.setattr(router, "remote_sessions", list)
+    monkeypatch.setattr(router, "node_name", lambda: "mac")
+    monkeypatch.setattr(router, "latest_notes", lambda limit: {"messages": []})
+    monkeypatch.setattr(board, "topics", lambda reader: [
+        {"topic": TOPIC, "title": "Export", "posts": 1, "last": 1, "last_post": 115.0}])
+    monkeypatch.setattr(board, "read_all", lambda topic: [
+        {"id": "p1", "seq": 1, "from": f"box/{LEAD}", "name": "", "text": "plan", "tags": [], "created": 115.0, "files": []}])
+    monkeypatch.setattr(swarm_web, "ARRIVAL_SECONDS", 0.01)
+    return lambda *args: CliRunner().invoke(one_conv_cli.cli, ["live", "swarm-view", *args, "--json"])
+
+
+def test_json_waits_for_a_swarm_that_ran_elsewhere(printed):
+    found = json.loads(printed(SWARM).stdout)
+    assert ([person["address"] for person in found["people"] if person["role"] == "hire"], len(found["messages"]),
+            found["loading"]) == ([f"box/{HIRE}"], 1, 0)
+
+
+def test_json_without_an_id_lists_the_swarms(printed):
+    assert [(row["id"], row["members"], row["messages"]) for row in json.loads(printed().stdout)["swarms"]] == [(SWARM, 2, 1)]
+
+
+def test_json_of_an_unknown_swarm_fails(printed):
+    assert "There is no swarm 000000." in printed("000000").output
+
+
+def test_json_asks_a_silent_board_again(printed, monkeypatch):
+    topics, answers = board.topics, [board.BoardError("relay down")]
+
+    def flaky(reader):
+        if answers:
+            raise answers.pop()
+        return topics(reader)
+    monkeypatch.setattr(board, "topics", flaky)
+    found = json.loads(printed(SWARM).stdout)
+    assert (len(found["posts"]), found["board_error"]) == (1, "")
+
+
+@pytest.mark.parametrize(("why", "code"), [(board.NO_RELAY, 0), ("relay down", 1)], ids=["no-relay", "silent-relay"])
+def test_json_fails_only_for_a_board_it_misses(printed, remote, monkeypatch, why, code):
+    def fail(reader):
+        raise board.BoardError(why)
+    monkeypatch.setattr(board, "topics", fail)
+    monkeypatch.setattr(router, "remote_sessions", lambda: [{"address": f"box/{LEAD}"}])
+    monkeypatch.setattr(swarm_web, "RETRY_SECONDS", 0.1)
+    assert printed(SWARM).exit_code == code
+
+
+@pytest.fixture
+def unread(printed, remote, monkeypatch):
+    """The same command when the transcripts never arrive in time."""
+    def fail(key):
+        raise archive.ArchiveError("relay down")
+    monkeypatch.setattr(remote, "read_conversation", fail)
+    monkeypatch.setattr(swarm_web, "WHOLE_SECONDS", 0.05)
+    return printed(SWARM)
+
+
+def test_json_that_lacks_a_transcript_fails(unread):
+    assert unread.exit_code == 1
+
+
+def test_json_that_lacks_a_transcript_still_prints_the_rest(unread):
+    assert json.loads(unread.stdout)["loading"] == 1

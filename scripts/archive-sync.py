@@ -49,6 +49,8 @@ from one_conv.archive import (
     split,
     write_json,
 )
+from one_conv.live import router
+from one_conv.live.swarm_archive import INBOX, session_address
 
 # Captures re-run when the reader or this capture code changes, even if sources did not.
 CAPTURE_VERSION = digest((ROOT / "one_conv_cli.py").read_bytes() + Path(__file__).read_bytes())
@@ -187,10 +189,11 @@ def source_stamp(reader, handle, paths):
     conversations are rows in a shared database whose file changes for every chat, so
     their stamp is a hash of the conversation's own rows.
     """
+    inbox = fingerprint(filter(None, [inbox_path(reader, handle)]))
     if handle.source == "cursor":
         rows = original_records(reader, handle, paths)
-        return digest(b"".join(rows[name] for name in sorted(rows)))
-    return digest(encode(fingerprint(paths)))
+        return digest(b"".join(rows[name] for name in sorted(rows)) + (encode(inbox) if inbox else b""))
+    return digest(encode(fingerprint(paths) + inbox))
 
 
 def lane_file(name, lane):
@@ -329,6 +332,18 @@ class SourceBusy(ArchiveError):
     """
 
 
+def inbox_path(reader, handle):
+    """The conversation's `--fyi` inbox, or None when it has none.
+
+    No transcript holds those messages, so they are archived beside it.
+    """
+    try:
+        path = router.fyi_inbox(session_address(handle.source, handle.uuid, reader._record_locator(handle)))
+    except router.LiveError:
+        return None
+    return path if path.is_file() else None
+
+
 def original_records(reader, handle, paths):
     if handle.source == "cursor":
         conn = reader._cursor_connect()
@@ -387,7 +402,7 @@ def capture(reader, handle, origin):
         "unread_native": handle.unread_native, "turns": [asdict(turn) for turn in turns],
         "turns_with_subagents": [asdict(turn) for turn in expanded] if expanded != turns and expanded is not None else None,
         "search_text": [text for turn in turns if (text := reader._render_turn(turn, raw=False))],
-        "originals": originals}
+        "originals": originals | ({INBOX: inbox.read_bytes()} if (inbox := inbox_path(reader, handle)) else {})}
     changed = original_records(reader, handle, paths) != originals if handle.source == "cursor" else fingerprint(paths) != before
     if changed:
         raise SourceBusy(f"Source changed during capture: {handle.uuid}; retry when idle")
@@ -562,7 +577,7 @@ def restore(reader, client, session):
         manifest = client.read_conversation(row["key"], row["revision"])
         try:  # Another machine's copy may name paths that do not exist here.
             targets = {restore_target(history_roots(reader, row["source"]), name): parts
-                       for name, parts in manifest["originals"].items()}
+                       for name, parts in manifest["originals"].items() if name != INBOX}
         except ArchiveError as error:
             refused = error
             continue

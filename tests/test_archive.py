@@ -200,6 +200,7 @@ def fixture_env(tmp_path):
         "ONE_CONV_AGY_HOME": str(tmp_path / "agy"), "ONE_CONV_CLOUD_CACHE": str(tmp_path / "cloud"),
         # Without this, sync reads the developer's own saved ChatGPT conversations.
         "ONE_CONV_CHATGPT_CACHE": str(tmp_path / "chatgpt"), "AGENT_CONV_CHATGPT_CACHE": str(tmp_path / "chatgpt"),
+        "ONE_CONV_LIVE_DIR": str(tmp_path / "live"),
         "ONE_CONV_STATE_DIR": str(tmp_path / "state"), "AGENT_CONV_STATE_DIR": str(tmp_path / "state")}
     return env
 
@@ -418,6 +419,33 @@ def test_sync_skips_captures_whose_sources_are_untouched(tmp_path, archive):
     env.update(ONE_CONV_ARCHIVE_URL=url, ONE_CONV_ARCHIVE_TOKEN="test-secret")
     run(env, "scripts/archive-sync.py", "--source", "claude")
     assert run(env, "scripts/archive-sync.py", "--source", "claude") == {"uploaded": 0, "unchanged": 1}
+
+
+@pytest.fixture
+def left_a_notice(tmp_path, archive):
+    """A synced Claude session that is then left a `--fyi` message, and the archive's client."""
+    _, client, url = archive
+    env = fixture_env(tmp_path)
+    write_claude(env)
+    env.update(ONE_CONV_ARCHIVE_URL=url, ONE_CONV_ARCHIVE_TOKEN="test-secret")
+    run(env, "scripts/archive-sync.py", "--source", "claude")
+    inbox = Path(env["ONE_CONV_LIVE_DIR"]) / "fyi" / "claude-session-one.jsonl"
+    inbox.parent.mkdir(parents=True)
+    inbox.write_text('{"id": "n1"}\n')
+    return env, client
+
+
+def test_sync_archives_the_notices_left_to_a_session(left_a_notice):
+    env, client = left_a_notice
+    run(env, "scripts/archive-sync.py", "--source", "claude")
+    assert client.read_capture(client.list_conversations()[0]["key"])["originals"]["fyi.jsonl"] == b'{"id": "n1"}\n'
+
+
+def test_restore_leaves_the_notices_out(left_a_notice):
+    env, _ = left_a_notice
+    run(env, "scripts/archive-sync.py", "--source", "claude")
+    (Path(env["CLAUDE_CONFIG_DIR"]) / "projects" / "fixture" / "session-one.jsonl").unlink()
+    assert run(env, "scripts/archive-sync.py", "--restore", "session-one") == {"restored": 1}
 
 
 def test_sync_recaptures_a_rewrite_that_kept_the_modification_time(tmp_path, archive):

@@ -344,6 +344,13 @@ class History:
             self._final.add(address)
         return found
 
+    def notices(self, address: str) -> list[Message]:
+        """The `--fyi` messages a session was left; they never enter its transcript."""
+        try:
+            return notices_in(router.fyi_inbox(address).read_text(), address)
+        except (OSError, router.LiveError):
+            return notices_in(self.archive.inbox(address), address) if self.archive else []
+
     def brief(self, address: str) -> Brief | None:
         """How a session was started, from the head of its transcript only."""
         if address in self._open:
@@ -379,17 +386,13 @@ def head_brief(address: str, lines: Iterable[bytes]) -> tuple[Brief | None, int]
     return None, read
 
 
-def notices(address: str) -> list[Message]:
-    """The `--fyi` messages still kept for a session; they never enter its transcript."""
-    try:
-        lines = router.fyi_inbox(address).read_text().splitlines()
-    except (OSError, router.LiveError):
-        return []
-    found = []
-    for row in filter(None, map(_event, map(str.encode, lines))):
+def notices_in(inbox: str, address: str) -> list[Message]:
+    """The messages of a session's `--fyi` inbox file."""
+    node, found = address.rpartition("/")[0], []
+    for row in filter(None, map(_event, inbox.encode().splitlines())):
         for attributes, body in ENVELOPE.findall(row.get("text") or ""):
             facts = {key: html.unescape(value) for key, value in ATTRIBUTE.findall(attributes)}
-            found.append(Message(facts.get("id") or row.get("id", ""), row.get("from", ""), address,
+            found.append(Message(facts.get("id") or row.get("id", ""), on_node(row.get("from", ""), node), address,
                                  float(row.get("at") or 0), ESCAPED_TAG.sub(r"<\1", body),
                                  facts.get("from-name", ""), facts.get("from-handle", ""), "fyi"))
     return found

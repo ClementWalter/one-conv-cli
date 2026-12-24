@@ -11,7 +11,7 @@ a page never waits for another machine's history, it fills in as the history arr
 import logging
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 from .. import archive
@@ -24,6 +24,21 @@ HARNESSES = {"claude": "claude", "codex": "codex", "omp": "omp", "cursor": "curs
 JSONL = {"claude", "codex", "omp"}
 WORKERS = 6
 HEAD_CHUNKS = -(-HEAD_BYTES // archive.CHUNK_BYTES)
+# The name of a session's `--fyi` inbox among its archived originals; no path, so nothing restores it as history.
+INBOX = "fyi.jsonl"
+UUID_LENGTH = 36
+
+
+def session_address(source: str, session: str, locator: str) -> str:
+    """`harness:id` of an archived session, or "" when its source holds no live sessions.
+
+    A Codex subagent's file carries its parent's session id, so a file is known by the id in its own name.
+    """
+    harness = HARNESSES.get(source)
+    if harness is None:
+        return ""
+    ident = locator.removesuffix(".jsonl")[-UUID_LENGTH:] if source in JSONL else session
+    return f"{harness}:{ident}"
 
 
 @dataclass(frozen=True)
@@ -39,6 +54,8 @@ class _Record:
     """One session's download so far."""
 
     transcript: Transcript | None = None
+    # The `--fyi` messages it was left, as its inbox file holds them.
+    inbox: str = ""
     revision: str = ""
     # By file name; the session's own file is "", as in `Transcript.usages`.
     files: dict[str, _Progress] = field(default_factory=dict)
@@ -57,6 +74,7 @@ class _Download:
     lines: dict[str, bytes] = field(default_factory=dict)
     files: dict[str, _Progress] = field(default_factory=dict)
     turns: list | None = None
+    inbox: str = ""
     is_restart: bool = False
 
 
@@ -93,7 +111,8 @@ class Archive:
     @property
     def arriving(self) -> int:
         """How many sessions have nothing to show yet, as opposed to those that only grew."""
-        return sum(record.job is not None and record.transcript is None for record in self._records.values())
+        return sum(record.transcript is None and (record.job is not None or record.brief_job is not None and not record.brief_revision)
+                   for record in self._records.values())
 
     def list_changes(self) -> None:
         """Learns which sessions exist and which grew; keeps the last answer while the relay is silent."""
@@ -115,10 +134,9 @@ class Archive:
             self.error = str(error)
 
     def _take(self, row: dict) -> None:
-        harness = HARNESSES.get(row["source"])
-        if harness is None or not archive.valid_row(row):
+        if not archive.valid_row(row) or not (address := session_address(row["source"], row["session"], row["locator"])):
             return
-        origins = self._rows.setdefault(f"{harness}:{row['session']}", {})
+        origins = self._rows.setdefault(address, {})
         known = origins.get(row["origin"])
         if known is None or known["key"] == row["key"] or row["mtime"] >= known["mtime"]:
             origins[row["origin"]] = row
@@ -150,6 +168,11 @@ class Archive:
             record.job = self._pool.submit(self._download, row, record.files)
         return record.transcript
 
+    def inbox(self, address: str) -> str:
+        """What has arrived of a session's `--fyi` inbox, with its transcript."""
+        record = self._records.get(address)
+        return record.inbox if record else ""
+
     def brief(self, address: str) -> Brief | None:
         """How a session was started, once the head of its transcript has arrived."""
         row = self._row(address)
@@ -165,8 +188,9 @@ class Archive:
 
     def _download(self, row: dict, seen: dict[str, _Progress]) -> _Download:
         manifest = self._client.read_conversation(row["key"])
+        inbox = self._client.read_chunks(manifest["originals"].get(INBOX, [])).decode("utf-8", "replace")
         if row["source"] not in JSONL:
-            return self._turns(row, manifest)
+            return replace(self._turns(row, manifest), inbox=inbox)
         files = _files(row, manifest)
         # Every chunk but the last one read is full, so an append leaves it as it was.
         is_restart = any(files.get(name, [])[:past.offset // archive.CHUNK_BYTES] != past.chunks[:past.offset // archive.CHUNK_BYTES]
@@ -179,7 +203,7 @@ class Archive:
                 data = self._client.read_chunks(chunks[whole:])[inside:]
                 lines[name] = data[:data.rfind(b"\n") + 1]
             progress[name] = _Progress(chunks, past.offset + len(lines.get(name, b"")))
-        return _Download(row["revision"], lines, progress, is_restart=is_restart)
+        return _Download(row["revision"], lines, progress, inbox=inbox, is_restart=is_restart)
 
     def _download_head(self, row: dict) -> _Download:
         manifest = self._client.read_conversation(row["key"])
@@ -208,7 +232,7 @@ class Archive:
             return job.result()
         except (archive.ArchiveError, KeyError, ValueError) as error:
             # Asked for again on the next build.
-            logger.warning("cannot read %s from the archive: %s", address, error)
+            logger.info("cannot read %s from the archive: %s", address, error)
             return None
 
     def _file(self, address: str, record: _Record, found: _Download) -> None:
@@ -220,7 +244,7 @@ class Archive:
         else:
             record.transcript = TurnsTranscript(address)
             record.transcript.refresh_from(found.turns)
-        record.revision, record.files = found.revision, found.files
+        record.revision, record.files, record.inbox = found.revision, found.files, found.inbox
 
     def _file_head(self, address: str, record: _Record, found: _Download) -> None:
         if found.turns is None:

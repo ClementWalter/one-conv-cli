@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 from . import spawn, swarm
 from .model import LiveSession, parse_address
-from .swarm_history import History, Message, notices, on_node
+from .swarm_history import History, Message, on_node
 from .swarm_usage import added
 
 USER = "user"
@@ -97,7 +97,9 @@ def _gather(swarm_id: str, world: World) -> _Team:
     pending = seeds | authors | running
     lead_index, rostered = 1, {}
     while pending:
-        address = pending.pop()
+        # Any fixed order will do: the same transcripts then always give the same swarm.
+        address = min(pending)
+        pending.remove(address)
         seen.add(address)
         brief = world.history.brief(address)
         if brief and brief.swarm and brief.swarm.swarm_id == swarm_id:
@@ -129,7 +131,7 @@ def _gather(swarm_id: str, world: World) -> _Team:
         # A hire may be seen before the member that hired it: every mention is looked at again.
         mentions = {world.local(found) for found in transcript.mentions}
         pending |= {found for found in mentions | set(team.index) | authors
-                    if found not in team.members and (found not in seen or _joins(found, team, world))}
+                    if found not in team.members and (found not in seen or _joins(found, team, world, authors))}
     # A Codex subagent's transcript opens with a copy of its parent's, brief included.
     for address in [a for a in team.members if a in team.index and rostered.get(team.index[a], a) != a]:
         del team.members[address]
@@ -138,11 +140,13 @@ def _gather(swarm_id: str, world: World) -> _Team:
     return team
 
 
-def _joins(address: str, team: _Team, world: World) -> bool:
+def _joins(address: str, team: _Team, world: World, authors: set[str]) -> bool:
     """Whether an address passed over earlier now belongs, or leads to a sub-swarm, its starter having joined since."""
     brief = world.history.brief(address)
-    return bool(brief and world.local(brief.by) in team.members
-                and not (brief.swarm and brief.swarm.swarm_id in team.subswarms))
+    if brief is None or (brief.swarm and brief.swarm.swarm_id in team.subswarms):
+        return False
+    by = world.local(brief.by)
+    return by in team.members or (brief.swarm is None and by == team.initiator and address in authors)
 
 
 def _mail(team: _Team, world: World) -> list[Message]:
@@ -150,7 +154,7 @@ def _mail(team: _Team, world: World) -> list[Message]:
     found: dict[tuple[str, str], Message] = {}
     for address in [*team.members, team.initiator]:
         transcript = world.history.transcript(address, address in world.live) if address else None
-        delivered = [*(transcript.messages.values() if transcript else ()), *notices(address)]
+        delivered = [*(transcript.messages.values() if transcript else ()), *world.history.notices(address)]
         for message in delivered:
             if address in team.members or world.local(message.sender) in team.members:
                 found.setdefault((message.id, address), message)

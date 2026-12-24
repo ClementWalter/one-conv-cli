@@ -39,7 +39,8 @@ EXCLUDED = {
     "live agy": "Starts agy's interactive terminal UI, which needs a terminal.",
     "live box ssh": "Replaces itself with an interactive ssh terminal, which needs a terminal.",
     "live expose": "Blocks while it forwards requests, until its timeout or a signal; a tool call must return.",
-    "live swarm-view": "Blocks while it serves its web page, until Ctrl-C; a tool call must return.",
+    "live swarm-view": "Blocks while it serves its web page, until Ctrl-C; a tool call must return. Its --json form "
+                       "prints whole transcripts, far over what a tool answer may hold.",
     "live run": "Runs a shell command in the caller's folder and streams its output; Claude Desktop has no shell folder.",
     "live check": "Tests the git checkout it is called from; Claude Desktop runs commands outside any checkout.",
     "live attach": "Replaces itself with `tmux attach` on the agent's pane, which needs a terminal.",

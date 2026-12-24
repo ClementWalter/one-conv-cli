@@ -791,12 +791,12 @@ def test_fyi_notice_expects_no_reply(homes):
     assert 'reply="none"' in _fyi_rows(homes)[0]["text"]
 
 
-def test_fyi_prunes_notices_past_the_keep_window(homes):
+def test_fyi_inbox_keeps_old_notices(homes):
     _omp_record(homes, os.getpid())
     router.fyi_inbox("omp:o1").parent.mkdir(parents=True)
     router.fyi_inbox("omp:o1").write_text(json.dumps({"id": "old", "at": 1.0, "text": "x"}) + "\n")
     router.send("omp:o1", "merged", LiveSession("claude", "c1"), fyi=True)
-    assert "old" not in [r["id"] for r in _fyi_rows(homes)]
+    assert _fyi_rows(homes)[0]["id"] == "old"
 
 
 def test_fyi_time_never_goes_backwards(homes):

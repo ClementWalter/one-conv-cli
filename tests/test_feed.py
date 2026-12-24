@@ -239,8 +239,16 @@ def fyi(path: Path, n: int, start: int = 0, at: float = 1000.0) -> None:
 
 
 @pytest.fixture
-def inbox(tmp_path):
+def inbox(tmp_path, monkeypatch):
+    """An inbox read at a moment when its messages, sent in 1970, are recent."""
+    monkeypatch.setattr(feed.time, "time", lambda: 3000.0)
     return tmp_path / "inbox.jsonl"
+
+
+def test_inbox_leaves_out_messages_older_than_its_window(inbox, monkeypatch):
+    fyi(inbox, 2)
+    monkeypatch.setattr(feed, "FYI_WINDOW_SECONDS", 1999.5)
+    assert [entry["id"] for entry in feed.read_inbox(inbox)] == ["m1"]
 
 
 def test_message_body_strips_the_envelope():

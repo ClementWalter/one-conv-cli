@@ -34,10 +34,8 @@ REFRESH_SECONDS = 3
 SLOW_SECONDS = 6
 # A page polls every few seconds; past this silence nobody is looking.
 IDLE_SECONDS = 20
-# How long a whole reading waits for the other machines' transcripts, and how often it files what came.
-WHOLE_SECONDS = 300
-# A failed read is tried again this long before it counts: networks drop connections.
-RETRY_SECONDS = 60
+# A whole reading gives up when nothing has come for this long, and files what came this often.
+STALL_SECONDS = 60
 ARRIVAL_SECONDS = 0.5
 NOTES = 500
 SCRIPT = re.compile(rb"<script>(.*?)</script>", re.DOTALL)
@@ -158,12 +156,12 @@ def _add(views: dict[str, dict], swarm_id: str, world: World) -> None:
 
 
 def read_whole(source: Source, swarm_id: str = "") -> tuple[dict[str, dict], dict]:
-    """The views and their gaps once every machine's transcripts have arrived, or as much as came in time.
+    """The views and their gaps once every machine's transcripts have arrived, or once nothing more comes.
 
     What arrives names more sessions to read, so only a build that asks for nothing new is whole.
     With `swarm_id`, reads that swarm and those below it alone; no view when there is no such swarm.
     """
-    start = time.monotonic()
+    last, filed = time.monotonic(), 0
     while True:
         world = source.refresh()
         known = swarm_ids(world)
@@ -173,7 +171,9 @@ def read_whole(source: Source, swarm_id: str = "") -> tuple[dict[str, dict], dic
         gaps = source.gaps()
         if gaps["board_error"] == board.NO_RELAY:  # Then there is no board to miss.
             gaps["board_error"] = ""
-        if time.monotonic() - start >= (WHOLE_SECONDS if gaps["loading"] else RETRY_SECONDS) or not any(gaps.values()):
+        if filed != source.archive.filed:
+            last, filed = time.monotonic(), source.archive.filed
+        if time.monotonic() - last >= STALL_SECONDS or not any(gaps.values()):
             nest(views)
             return views, gaps
         if any(gaps[key] for key in gaps if key != "loading"):

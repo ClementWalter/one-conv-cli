@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 HARNESSES = {"claude": "claude", "codex": "codex", "omp": "omp", "cursor": "cursor", "cursor-cli": "cursor", "agy": "agy"}
 JSONL = {"claude", "codex", "omp"}
 WORKERS = 6
+# How much of a session one download brings. A transcript full of images holds hundreds of megabytes.
+PART_CHUNKS = 32
 HEAD_CHUNKS = -(-HEAD_BYTES // archive.CHUNK_BYTES)
 # The name of a session's `--fyi` inbox among its archived originals; no path, so nothing restores it as history.
 INBOX = "fyi.jsonl"
@@ -69,6 +71,7 @@ class _Record:
 
 @dataclass(frozen=True)
 class _Download:
+    # Empty when more of the session is left to read.
     revision: str
     # New whole lines of each file, and where they end; or every turn of a harness without JSONL files.
     lines: dict[str, bytes] = field(default_factory=dict)
@@ -102,6 +105,8 @@ class Archive:
         self._records: dict[str, _Record] = {}
         self.node = ""
         self.error = ""
+        # Downloads filed since the start, which tells a slow reading from one that is stuck.
+        self.filed = 0
 
     @property
     def pending(self) -> int:
@@ -110,8 +115,8 @@ class Archive:
 
     @property
     def arriving(self) -> int:
-        """How many sessions have nothing to show yet, as opposed to those that only grew."""
-        return sum(record.transcript is None and (record.job is not None or record.brief_job is not None and not record.brief_revision)
+        """How many sessions were never read to their end, as opposed to those that only grew."""
+        return sum(not record.revision and (record.job is not None or record.brief_job is not None and not record.brief_revision)
                    for record in self._records.values())
 
     def list_changes(self) -> None:
@@ -195,15 +200,23 @@ class Archive:
         # Every chunk but the last one read is full, so an append leaves it as it was.
         is_restart = any(files.get(name, [])[:past.offset // archive.CHUNK_BYTES] != past.chunks[:past.offset // archive.CHUNK_BYTES]
                          or len(files.get(name, [])) < len(past.chunks) for name, past in seen.items())
-        lines, progress = {}, {}
+        lines, progress, left = {}, {}, PART_CHUNKS
         for name, chunks in files.items():
             past = _Progress() if is_restart else seen.get(name, _Progress())
-            if chunks != past.chunks:
+            progress[name] = past
+            if chunks != past.chunks and left > 0:
                 whole, inside = divmod(past.offset, archive.CHUNK_BYTES)
-                data = self._client.read_chunks(chunks[whole:])[inside:]
-                lines[name] = data[:data.rfind(b"\n") + 1]
-            progress[name] = _Progress(chunks, past.offset + len(lines.get(name, b"")))
-        return _Download(row["revision"], lines, progress, inbox=inbox, is_restart=is_restart)
+                data, end = b"", whole
+                while end < len(chunks) and left > 0:
+                    step = chunks[end:end + left]
+                    data += self._client.read_chunks(step)
+                    end, left = end + len(step), left - len(step)
+                    if b"\n" not in data[inside:]:  # One line longer than a part is still read whole.
+                        left = max(left, PART_CHUNKS)
+                lines[name] = data[inside:data.rfind(b"\n") + 1]
+                progress[name] = _Progress(chunks[:end], past.offset + len(lines[name]))
+        is_whole = all(progress[name].chunks == chunks for name, chunks in files.items())
+        return _Download(row["revision"] if is_whole else "", lines, progress, inbox=inbox, is_restart=is_restart)
 
     def _download_head(self, row: dict) -> _Download:
         manifest = self._client.read_conversation(row["key"])
@@ -229,7 +242,9 @@ class Archive:
 
     def _result(self, address: str, job: Future) -> _Download | None:
         try:
-            return job.result()
+            found = job.result()
+            self.filed += 1
+            return found
         except (archive.ArchiveError, KeyError, ValueError) as error:
             # Asked for again on the next build.
             logger.info("cannot read %s from the archive: %s", address, error)
@@ -244,7 +259,7 @@ class Archive:
         else:
             record.transcript = TurnsTranscript(address)
             record.transcript.refresh_from(found.turns)
-        record.revision, record.files, record.inbox = found.revision, found.files, found.inbox
+        record.revision, record.files, record.inbox = found.revision or record.revision, found.files, found.inbox
 
     def _file_head(self, address: str, record: _Record, found: _Download) -> None:
         if found.turns is None:

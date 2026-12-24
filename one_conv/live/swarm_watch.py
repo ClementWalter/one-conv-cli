@@ -55,7 +55,7 @@ class Sight:
     refused: bool = False  # the prompt now on screen already got its Escape
     nudged: bool = False  # a wake-up message was sent to this very screen
     nudged_at: int = 0  # how long the screen had been unchanged by then
-    trouble: str = ""  # why the agent cannot take a turn: its login
+    trouble: str = ""  # why the agent cannot take a turn: its login or its model
     trouble_told: bool = False
     lost: bool = False  # ended, or unmoved by Escape or by a wake-up message
     ended: bool = False  # its machine said so
@@ -236,7 +236,8 @@ class Watch:
                 lines.append(f"- {self._name(row)} answers again: its machine {node} is back.")
             elif sight.trouble and not sight.trouble_told and row is not lead:
                 sight.trouble_told = True
-                again = f" `one-conv live box check {node} --repair` gives a box its token again." if node else ""
+                again = f" `one-conv live box check {node} --repair` gives a box its token again." if (
+                    node and spawn.MODEL_REFUSED not in sight.trouble) else ""
                 lines.append(f"- {self._name(row)} cannot take a turn: {sight.trouble}.{again} Until then it does "
                              "nothing: send it its work again afterwards, or replace it.")
         if lines:

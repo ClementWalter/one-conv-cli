@@ -336,13 +336,13 @@ one-conv live stop --all --yes
 ```bash
 one-conv live swarm 'ship the v2 export API' --cwd ../api                 # preview members and the lead's brief
 one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent claude:fable \
-  --agent codex:astra-6.3 --agent omp --yes
+  --agent codex:gpt-6.3-astra --agent omp --yes
 one-conv live swarm 'port the parser' --agent claude:opus --agent codex@build-1 --create --yes
 one-conv live swarm --goal-file goal.md --prompt-file rules.md --yes
 one-conv live swarm --show-prompt
 ```
 
-`live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL][@NODE]` adds one member, so the same tool can join several times with different models (passed as `--model`), and `@NODE` starts it on another relay machine (see [Agents on another machine](#agents-on-another-machine)). `--mode` (default `yolo`, since nobody watches the members' prompts), `--cwd`, and `--timeout` apply to every member.
+`live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL][@NODE]` adds one member, so the same tool can join several times with different models (passed as `--model`, spelled as the tool's `/model` lists them; a member whose model is refused is stopped and reported as failed), and `@NODE` starts it on another relay machine (see [Agents on another machine](#agents-on-another-machine)). `--mode` (default `yolo`, since nobody watches the members' prompts), `--cwd`, and `--timeout` apply to every member.
 
 Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` replaces it, with `{goal}` marking where the goal goes) headed by the swarm's facts: its id, the member list, the lead (`--lead N`, default 1), the board topic `swarm-<id>`, and where the lead reports. The prompt asks the team to argue, reach consensus before moving, and stay idle once done, except the lead, who reports to the session that ran `live swarm`, or to the `user` inbox when run from a terminal. It weighs speed as much as quality and makes staffing the lead's job: hire with `live spawn` whenever the work splits and the team is too small to move fast, and fire idle, redundant or silent members with `live stop`, replacing them rather than doing their work: the lead orchestrates and covers a gap only briefly. Any member may also hire teammates or start their own swarm.
 
@@ -357,7 +357,7 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 | A lead quiet for 15 minutes while others moved | Wakes it with the list of quiet members |
 | A lead that ended or ignores the wake-up | Makes the first working member the lead and tells the team |
 | A member whose machine has not answered for 5 minutes | Tells the lead to repair the box before replacing anyone |
-| A member that cannot take a turn because its login is missing or refused | Tells the lead why and what renews the login |
+| A member that cannot take a turn because its login or its model is refused | Tells the lead why and what cures it |
 | A lead whose machine has not answered for 20 minutes | Makes a member whose machine answers the lead, and tells the old lead once it is back |
 | No working member left | Tells the initiator, the only message it ever gets from the watcher |
 

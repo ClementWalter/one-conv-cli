@@ -554,7 +554,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
     @live.command("swarm", context_settings=HELP,
                   epilog=examples("one-conv live swarm 'ship the v2 export API' --cwd ../api",
                                   "one-conv live swarm 'ship the v2 export API' --agent claude:opus --agent claude:fable "
-                                  "--agent codex:astra-6.3 --agent omp --yes",
+                                  "--agent codex:gpt-6.3-astra --agent omp --yes",
                                   "one-conv live swarm 'port the parser' --agent claude:opus --agent codex@box-1 "
                                   "--agent claude:fable@box-2 --create --yes",
                                   "one-conv live swarm --goal-file goal.md --prompt-file my-swarm-prompt.md --yes",

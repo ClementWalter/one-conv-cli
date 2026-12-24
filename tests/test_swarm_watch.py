@@ -554,6 +554,12 @@ def test_a_login_that_stopped_working_here_names_no_box(team):
     assert "box check" not in team.told("claude:lead")[0]
 
 
+def test_a_refused_model_on_a_box_is_not_taken_for_a_lost_token(spread):
+    spread.terminal.troubles["box-1:m2"] = "codex was refused its model on box-1: the name is wrong"
+    spread.check()
+    assert "box check" not in spread.told("claude:lead")[0]
+
+
 def test_a_paused_swarm_is_watched_on(team):
     team.terminal.paused = True
     assert team.check() is True

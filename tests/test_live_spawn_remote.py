@@ -851,7 +851,7 @@ def test_a_start_refused_for_another_reason_is_left_as_it_is(mac, registered_box
 
 def test_a_refused_login_reaches_the_asker_with_its_machine(monkeypatch, box):
     monkeypatch.setattr(spawn, "start_agent", lambda *a, **kw: (_ for _ in ()).throw(spawn.NoLogin(
-        spawn.login_trouble("claude", "∷ Please run /login · API Error: 401 OAuth access token is invalid.\n❯ "))))
+        spawn.turn_trouble("claude", "∷ Please run /login · API Error: 401 OAuth access token is invalid.\n❯ "))))
     with pytest.raises(remote.Refused, match=r"claude's login was refused on box-1 \(API Error: 401"):
         _start(box, harness="claude")
 

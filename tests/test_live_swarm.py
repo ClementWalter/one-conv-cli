@@ -18,7 +18,7 @@ def test_member_without_model():
 
 
 def test_member_with_model():
-    assert swarm.parse_member("codex:astra-6.3") == swarm.Member("codex", "astra-6.3")
+    assert swarm.parse_member("codex:gpt-6.3-astra") == swarm.Member("codex", "gpt-6.3-astra")
 
 
 def test_member_with_unknown_harness_is_refused():
@@ -99,7 +99,7 @@ def test_brief_shares_code_as_tested_diffs():
 
 
 def test_tmux_name_has_no_dots():
-    assert swarm.tmux_name("ab12", 3, swarm.Member("codex", "astra-6.3")) == "swarm-ab12-3-codex-astra-6-3"
+    assert swarm.tmux_name("ab12", 3, swarm.Member("codex", "gpt-6.3-astra")) == "swarm-ab12-3-codex-gpt-6-3-astra"
 
 
 def test_roster_lists_addresses():

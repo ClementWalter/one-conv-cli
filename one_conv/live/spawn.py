@@ -554,8 +554,12 @@ class NotRegistered(RuntimeError):
                          + (f": it has no login{where} ({login})" if login else ""))
 
 
-class NoLogin(RuntimeError):
-    """An agent that registered but cannot take a turn: its harness has no login, or its login was refused. It was stopped."""
+class NoTurn(RuntimeError):
+    """An agent that registered but cannot take a turn. It was stopped."""
+
+
+class NoLogin(NoTurn):
+    """The reason is its harness's login, missing or refused."""
 
 
 # Footer lines a prompt can take; text higher on the screen is conversation.
@@ -577,6 +581,11 @@ NO_LOGIN = {"claude": (re.compile(r"Not logged in · run /login\s*$", re.MULTILI
 # Per harness: the line its interface answers a turn with when the service refuses its login. Only the
 # status is taken from it: the rest of the line is the service's text, which a message must not carry on.
 REFUSED_LOGIN = {"claude": re.compile(r"^\W*(?:Please run /login · )?(API Error: 40[13])\b", re.MULTILINE)}
+# Per harness: the line its interface answers a turn with when the service does not offer the asked model.
+REFUSED_MODEL = {"claude": re.compile(r"^\W*There's an issue with the selected model \(", re.MULTILINE),
+                 "codex": re.compile(r"^\W*The '[^'\n]+' model is not supported\b", re.MULTILINE)}
+# How `turn_trouble` words it, for those who must tell it from a login.
+MODEL_REFUSED = "was refused its model"
 # The variables a harness reads its token from, in the order it prefers them.
 LOGIN_VARIABLES = {"claude": ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"), "codex": ("CODEX_ACCESS_TOKEN",)}
 # Lines at the bottom of a screen that are the harness's interface; a brief shows higher up.
@@ -590,37 +599,48 @@ SETTLED_SECONDS = 3.0
 _TURN_RUNS = re.compile(r"\besc to interrupt\b", re.IGNORECASE)
 
 
+def _notice(marker: re.Pattern | None, text: str) -> re.Match | None:
+    """`marker` in the harness's own interface at the bottom of screen `text`, while no turn runs."""
+    bottom = "\n".join([line for line in text.splitlines() if line.strip()][-INTERFACE_LINES:])
+    return marker.search(bottom) if marker and not _TURN_RUNS.search(bottom) else None
+
+
 def no_login(harness: str, text: str) -> str:
     """The command that logs `harness` in when the bottom of screen `text` says it has no login; empty otherwise."""
-    marker = NO_LOGIN.get(harness)
-    bottom = "\n".join([line for line in text.splitlines() if line.strip()][-INTERFACE_LINES:])
-    return marker[1] if marker and not _TURN_RUNS.search(bottom) and marker[0].search(bottom) else ""
+    marker, command = NO_LOGIN.get(harness, (None, ""))
+    return command if _notice(marker, text) else ""
 
 
 def refused_login(harness: str, text: str) -> str:
     """The error status when the bottom of screen `text` shows the service refused the harness's login; empty otherwise."""
-    marker = REFUSED_LOGIN.get(harness)
-    bottom = "\n".join([line for line in text.splitlines() if line.strip()][-INTERFACE_LINES:])
-    found = marker.search(bottom) if marker and not _TURN_RUNS.search(bottom) else None
+    found = _notice(REFUSED_LOGIN.get(harness), text)
     return found[1] if found else ""
 
 
-def login_trouble(harness: str, text: str) -> str:
-    """Why the agent whose screen is `text` cannot take a turn, and what renews its login; empty when it can."""
+def refused_model(harness: str, text: str) -> bool:
+    """Whether the bottom of screen `text` shows that the service does not offer the agent's model."""
+    return bool(_notice(REFUSED_MODEL.get(harness), text))
+
+
+def turn_trouble(harness: str, text: str) -> str:
+    """Why the agent whose screen is `text` cannot take a turn, and what cures it; empty when it can."""
     if login := no_login(harness, text):
         return f"{harness} has no login on this machine: log it in with `{login}`"
     if words := refused_login(harness, text):
         return (f"{harness}'s login was refused on this machine ({words}): its token is invalid, expired or revoked. "
                 f"Renew it with `{NO_LOGIN[harness][1]}`, or renew the token it reads from "
                 f"{' or '.join(LOGIN_VARIABLES[harness])}")
+    if refused_model(harness, text):
+        return (f"{harness} {MODEL_REFUSED} on this machine: the name is wrong, or this account does not have it. "
+                f"`/model` in {harness} lists the names; without `--model`, {harness} uses its default")
     return ""
 
 
 def first_turn_trouble(name: str, harness: str, wait: float = FIRST_TURN_SECONDS,
                        sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> str:
-    """`login_trouble` of a registered agent once its screen shows one; empty once its login is seen to work.
+    """`turn_trouble` of a registered agent once its screen shows one; empty once a turn is seen to work.
 
-    A session registers and takes messages without a working login, and answers each with a notice.
+    A session registers and takes messages without a working login or model, and answers each with a notice.
     Its first turn shows as running until the service answers, and a machine that just booted draws
     its interface late: only a turn that keeps running counts, or an interface that stays as it is.
     """
@@ -629,7 +649,7 @@ def first_turn_trouble(name: str, harness: str, wait: float = FIRST_TURN_SECONDS
     deadline, running_since, settled_since, last = clock() + wait, None, None, ""
     while True:
         text, now = screen(name, lines=40), clock()
-        if trouble := login_trouble(harness, text):
+        if trouble := turn_trouble(harness, text):
             return trouble
         running = bool(_TURN_RUNS.search(text))
         running_since = (now if running_since is None else running_since) if running else None
@@ -649,7 +669,7 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
     The tmux session is `name`, numbered when taken unless `exact_name`. `started` is the time the
     row is recorded with: with the name, it tells this agent from a later one of the same name.
     RuntimeError when tmux cannot start it, NotRegistered when it does not register within
-    `timeout` seconds, NoLogin when it registers without a login that works.
+    `timeout` seconds, NoTurn when it registers but cannot take a turn, NoLogin when its login is why.
     """
     from . import router
     adapter = router.ADAPTERS[harness]
@@ -689,6 +709,6 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
         raise NotRegistered(row, timeout, tmux_taken(name), screen(name))
     if trouble := first_turn_trouble(name, harness):
         stop(row)
-        raise NoLogin(f"{trouble}. The agent was stopped.")
+        raise (NoTurn if MODEL_REFUSED in trouble else NoLogin)(f"{trouble}. The agent was stopped.")
     send_inbox_brief(command, session, adapter.deliver)
     return row, session

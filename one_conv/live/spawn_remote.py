@@ -91,7 +91,7 @@ class Look:
     mark: str = ""
     # The screen ends on a prompt that Escape refuses.
     prompt: bool = False
-    # `spawn.login_trouble` of the screen: why the agent cannot take a turn.
+    # `spawn.turn_trouble` of the screen: why the agent cannot take a turn.
     trouble: str = ""
 
 
@@ -102,7 +102,7 @@ def look(name: str, lines: int = SCREEN_LINES, harness: str = "") -> Look:
     text = spawn.screen(name, lines=SCREEN_LINES)
     shown = "\n".join(line[:LINE_CHARS] for line in text.splitlines()[-lines:]) if lines else ""
     return Look(True, spawn.attached(name), shown, hashlib.sha1(text.encode()).hexdigest(), spawn.waits_on_prompt(text),
-                spawn.login_trouble(harness, text))
+                spawn.turn_trouble(harness, text))
 
 
 # --- on the machine the agents run on -------------------------------------------------------------
@@ -201,7 +201,7 @@ def _start(request: dict, sender: str) -> dict:
                                          wait, str(request.get("by") or sender), str(request.get("swarm") or ""),
                                          exact_name=bool(name), started=started)
     except spawn.NotRegistered as error:
-        if trouble := spawn.login_trouble(harness, error.screen):
+        if trouble := spawn.turn_trouble(harness, error.screen):
             # A harness that asks for its login before it registers never will: nothing is left running.
             spawn.stop(error.row)
             raise remote.Refused(f"{trouble.replace('on this machine', f'on {node}')}. The agent was stopped.") from None
@@ -209,7 +209,7 @@ def _start(request: dict, sender: str) -> dict:
         return {"node": node, "tmux": error.row.tmux, "started": error.row.started, "address": "",
                 "state": "running" if error.running else "exited", "screen": error.screen[-4000:],
                 "error": str(error).replace(" but ", f" on {node} but ", 1)}
-    except spawn.NoLogin as error:
+    except spawn.NoTurn as error:
         raise remote.Refused(str(error).replace("on this machine", f"on {node}")) from None
     except (RuntimeError, OSError) as error:
         raise remote.Refused(str(error)) from None

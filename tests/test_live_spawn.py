@@ -969,24 +969,65 @@ def test_refused_login(harness, text, words):
 
 
 def test_a_refused_login_names_the_variables_the_token_comes_from():
-    assert "CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY" in spawn.login_trouble("claude", CLAUDE_REFUSED)
+    assert "CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY" in spawn.turn_trouble("claude", CLAUDE_REFUSED)
 
 
 def test_a_refused_login_gives_the_error_status():
-    assert "login was refused on this machine (API Error: 401):" in spawn.login_trouble("claude", CLAUDE_REFUSED)
+    assert "login was refused on this machine (API Error: 401):" in spawn.turn_trouble("claude", CLAUDE_REFUSED)
 
 
 def test_a_refused_login_carries_none_of_the_services_text():
     screen = "∷ Please run /login · API Error: 401 Authorization: Bearer canary-9f2c\n❯ Once fixed, send a message"
-    assert "canary" not in spawn.login_trouble("claude", screen)
+    assert "canary" not in spawn.turn_trouble("claude", screen)
 
 
 def test_a_missing_login_names_the_command_that_logs_in():
-    assert spawn.login_trouble("codex", CODEX_NO_LOGIN) == "codex has no login on this machine: log it in with `codex login --device-auth`"
+    assert spawn.turn_trouble("codex", CODEX_NO_LOGIN) == "codex has no login on this machine: log it in with `codex login --device-auth`"
+
+
+# Codex 0.177.4 and Claude Code 2.1.358 after a first turn on a model the account does not have.
+CODEX_REFUSED_MODEL = """⚠ Your ChatGPT model list doesn't include `astra-6.3`. Check the spelling or use /model to choose another model.
+› say hi
+■ The 'astra-6.3' model is not supported when using Codex with a ChatGPT account.
+────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────
+  astra-6.3 high · ~/docs · Say hi
+  ← for agents · ? for shortcuts"""
+CLAUDE_REFUSED_MODEL = """❯ say hi
+∷ There's an issue with the selected model (claude-nope-9). It may not exist or you may not have access to it. Run /model to pick a different model.
+────────────────────────────────────────
+❯ Once fixed, send a message
+────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)"""
+
+
+@pytest.mark.parametrize(("harness", "text", "refused"), [
+    ("codex", CODEX_REFUSED_MODEL, True),
+    ("claude", CLAUDE_REFUSED_MODEL, True),
+    ("codex", CODEX_REFUSED_MODEL + "\n• Working (3s • esc to interrupt)", False),
+    ("codex", "› why 'The 'astra-6.3' model is not supported'?\n" + "\n".join(f"line {n}" for n in range(14)), False),
+    ("claude", CLAUDE_REFUSED, False),
+    ("cursor", CODEX_REFUSED_MODEL, False),
+], ids=["codex", "claude", "a-turn-runs", "brief-above-the-interface", "a-refused-login", "harness-without-a-notice"])
+def test_refused_model(harness, text, refused):
+    assert spawn.refused_model(harness, text) is refused
+
+
+def test_a_refused_model_says_where_the_names_are():
+    assert "`/model` in codex lists the names" in spawn.turn_trouble("codex", CODEX_REFUSED_MODEL)
+
+
+def test_an_agent_whose_model_is_refused_is_stopped_for_that_reason(started, monkeypatch, tmp_path):
+    monkeypatch.setattr(spawn, "screen", lambda name, lines=15: CODEX_REFUSED_MODEL)
+    monkeypatch.setattr(spawn, "_tmux", lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
+    _sessions(monkeypatch, "codex", lambda: [LiveSession("codex", "k9", str(tmp_path))] if started else [])
+    with pytest.raises(spawn.NoTurn, match="was refused its model"):
+        spawn.start_agent("codex", spawn.Launch(["codex"], {}), str(tmp_path), "codex-docs", 0)
 
 
 def test_a_working_screen_has_no_login_trouble():
-    assert spawn.login_trouble("claude", CLAUDE_WORKING_ON_LOGIN_WORDS) == ""
+    assert spawn.turn_trouble("claude", CLAUDE_WORKING_ON_LOGIN_WORDS) == ""
 
 
 class Screens:

@@ -535,6 +535,36 @@ def test_growing_archived_transcript_costs_only_its_new_chunks(fleet, remote):
     assert (list(found.messages), len(remote.read)) == (["m1", "m2"], 1)
 
 
+def big(count: int) -> bytes:
+    """Messages `m0`... each in a line of one and a half chunks."""
+    return jsonl(*(claude_line(sent("x" * (archive.CHUNK_BYTES * 3 // 2), MATE, f"m{n}"), n + 1) for n in range(count)))
+
+
+def test_long_archived_transcript_is_read_whole_in_parts(fleet, remote, monkeypatch):
+    monkeypatch.setattr(swarm_archive, "PART_CHUNKS", 2)
+    remote.store("box", LEAD, big(5))
+
+    def ask():
+        return fleet.transcript(f"box/{LEAD}")
+    settle(fleet, ask)
+    while fleet.pending:
+        settle(fleet, ask)
+    assert list(ask().messages) == [f"m{n}" for n in range(5)]
+
+
+def test_transcript_read_in_part_is_still_arriving(fleet, remote, monkeypatch):
+    monkeypatch.setattr(swarm_archive, "PART_CHUNKS", 2)
+    remote.store("box", LEAD, big(5))
+    settle(fleet, lambda: fleet.transcript(f"box/{LEAD}"))
+    assert fleet.arriving == 1
+
+
+def test_line_longer_than_a_part_is_read(fleet, remote, monkeypatch):
+    monkeypatch.setattr(swarm_archive, "PART_CHUNKS", 1)
+    remote.store("box", LEAD, big(1))
+    assert "m0" in settle(fleet, lambda: fleet.transcript(f"box/{LEAD}")).messages
+
+
 def test_rewritten_archived_transcript_is_read_again(fleet, remote):
     remote.store("box", LEAD, jsonl(claude_line("x" * archive.CHUNK_BYTES, 1), claude_line(sent("one", MATE, "m1"), 2)))
     settle(fleet, lambda: fleet.transcript(f"box/{LEAD}"))
@@ -903,7 +933,7 @@ def test_json_fails_only_for_a_board_it_misses(printed, remote, monkeypatch, why
         raise board.BoardError(why)
     monkeypatch.setattr(board, "topics", fail)
     monkeypatch.setattr(router, "remote_sessions", lambda: [{"address": f"box/{LEAD}"}])
-    monkeypatch.setattr(swarm_web, "RETRY_SECONDS", 0.1)
+    monkeypatch.setattr(swarm_web, "STALL_SECONDS", 0.1)
     assert printed(SWARM).exit_code == code
 
 
@@ -913,7 +943,7 @@ def unread(printed, remote, monkeypatch):
     def fail(key):
         raise archive.ArchiveError("relay down")
     monkeypatch.setattr(remote, "read_conversation", fail)
-    monkeypatch.setattr(swarm_web, "WHOLE_SECONDS", 0.05)
+    monkeypatch.setattr(swarm_web, "STALL_SECONDS", 0.05)
     return printed(SWARM)
 
 

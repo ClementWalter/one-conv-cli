@@ -198,7 +198,9 @@ def test_a_field_of_a_newer_version_is_dropped():
 
 @pytest.mark.parametrize(("sub", "text"), [
     (subs.Sub("codex", subs.OUT), "codex: out of credit"),
-    (subs.Sub("cursor", subs.SIGNED_OUT), "cursor: not logged in"),
+    (subs.Sub("cursor", subs.SIGNED_OUT), "cursor: not logged in. Run `NO_OPEN_BROWSER=1 agent login`"),
+    (subs.Sub("agy", subs.SIGNED_OUT),
+     "agy: not logged in, or its first start waits for your answers. Run `agy login --no-browser && agy`"),
     (subs.Sub("omp"), "omp: nothing says how much is left"),
     (subs.Sub("agy", subs.OK, windows=(subs.Window("week", 7.4),)), "agy: 7% of its week used"),
 ])

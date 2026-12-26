@@ -19,13 +19,15 @@ SCRIPTS = {"claude": f"set -o pipefail; {_FETCH} https://claude.ai/install.sh | 
            "omp": f"set -o pipefail; {_FETCH} https://omp.sh/install | sh",
            "agy": f"set -o pipefail; {_FETCH} https://antigravity.google/cli/install.sh | bash"}
 PACKAGES = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex"}
+# agy's first start asks for a colour scheme and shows Google's terms, and takes no brief before a person answers.
+_AGY_STARTED = """grep -qs '"onboardingComplete": *true' "${ONE_CONV_AGY_HOME:-$HOME/.gemini/antigravity-cli}/cache/onboarding.json\""""
 # Per harness: the check that it is logged in, and the command a person runs to log it in without a browser there.
 LOGINS = {"claude": ("claude auth status", "claude auth login"),
           "codex": ("codex login status", "codex login --device-auth"),
           # `agent status` says yes to a login the service refuses; only `about` asks it who is logged in.
           "cursor": ("""[ -n "$CURSOR_API_KEY" ] || agent about --format json | grep -q '"userEmail": *"'""",
                      "NO_OPEN_BROWSER=1 agent login"),
-          "agy": ("agy login --status", "agy login --no-browser"),
+          "agy": (f"agy login --status && {_AGY_STARTED}", "agy login --no-browser && agy"),
           "omp": ("omp usage --json", "omp, then /login")}
 
 
@@ -66,11 +68,25 @@ def install(harness: str) -> str:
 
 
 def logged_in(harness: str) -> bool:
+    """Whether `harness` can take a brief: a person logged it in and answered what its first start asks."""
+    return _succeeds(LOGINS[harness][0])
+
+
+def _succeeds(check: str) -> bool:
     try:
-        return subprocess.run(["/bin/bash", "-c", LOGINS[harness][0]], capture_output=True, timeout=60, check=False,
+        return subprocess.run(["/bin/bash", "-c", check], capture_output=True, timeout=60, check=False,
                               stdin=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def login_command(harness: str) -> str:
+    """What a person runs to make `harness` ready here; empty when it is."""
+    if logged_in(harness):
+        return ""
+    if harness == "agy" and _succeeds("agy login --status"):
+        return "agy"
+    return LOGINS[harness][1]
 
 
 def set_up(harness: str, launcher: list[str]) -> dict:
@@ -83,7 +99,7 @@ def set_up(harness: str, launcher: list[str]) -> dict:
         if step.harness == harness and step.available() and not step.done():
             step.apply()
             done.append(step.summary)
-    return {"harness": harness, "done": done, "login": "" if logged_in(harness) else LOGINS[harness][1]}
+    return {"harness": harness, "done": done, "login": login_command(harness)}
 
 
 def script(harness: str) -> str:

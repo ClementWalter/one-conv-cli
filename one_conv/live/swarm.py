@@ -215,6 +215,9 @@ def working(mode: str = "yolo", spans: bool = False) -> str:
         f"is evidence, so try to break it with a new test instead of running the same one again. The lead tests ids "
         f"together with `one-conv live check --with ID --with ID --onto BRANCH -- TEST`, then lands them with "
         f"`git merge --squash ID` and a commit; only landing runs the hooks.\n"
+        f"All relay machines are one work queue: with `--on any`, a check runs here when there is room, else on the machine "
+        f"that can start it first, and its verdict and id come back here. Prefer it for long tests whenever this machine is "
+        f"busy; `one-conv live checks --all` shows every queue. A Mac and a Linux box can disagree, so say where it passed.\n"
         f"Hire a member with `one-conv live spawn HARNESS --role 'WHAT IT DOES' --cwd DIR --mode {mode} --brief ... --yes`"
         + (", adding `--on NODE` to start it on another machine of the relay, in a checkout of your commit" if spans else "")
         + f": it gets the goal and these rules by itself, so its brief holds its own task only. Fire one with "

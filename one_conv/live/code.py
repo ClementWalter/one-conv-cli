@@ -1,10 +1,12 @@
 """Send reachable Git objects without an origin login or a change to an agent's working tree."""
 
 import hashlib
+import random
 import re
 import subprocess
 import tempfile
 import threading
+import time
 from contextlib import closing, suppress
 from pathlib import Path
 
@@ -12,6 +14,8 @@ from . import box_create, remote, snapshot, transfer
 from .model import live_home
 
 SHA = re.compile(r"[a-f0-9]{40}")
+# How long a sender waits while a machine receives as many commits as it can.
+TURN_SECONDS = 300.0
 CHANGE = "refs/one-conv/changes/"
 # The receiving node alone owns its upload, and only the sender that opened it can finish it.
 _receivers: dict[tuple[str, str], transfer.Receiver] = {}
@@ -156,18 +160,36 @@ def _resolve(root: Path, ref: str) -> tuple[str, str, bool]:
     return sha, branch.removeprefix("refs/heads/") if branch.startswith("refs/heads/") else sha[:12], change
 
 
-def send(node: str, cwd: str, ref: str = "HEAD", *, checkout=False, name="") -> dict:
+def _put(node: str, sleep=time.sleep) -> str:
+    """Opens an upload. A machine receives a few at a time, so a crowd of senders takes turns."""
+    deadline = time.monotonic() + TURN_SECONDS
+    while True:
+        try:
+            return remote.call(node, "code-put")["id"]
+        except remote.Refused as error:
+            if "at most" not in str(error) or time.monotonic() > deadline:
+                raise
+        sleep(random.uniform(1, 4))
+
+
+def name_of(cwd: str) -> str:
+    """What other machines call the repository at `cwd`."""
+    return Path(box_create.remote_folder(cwd)).name
+
+
+def send(node: str, cwd: str, ref: str = "HEAD", *, checkout=False, modules=False, name="") -> dict:
+    """Give `node` a commit: in a working tree with `checkout`, with its submodules' commits with `modules`."""
     root = _root(cwd)
-    name = name or Path(box_create.remote_folder(cwd)).name
+    name = name or name_of(cwd)
     commit, branch, change = _resolve(root, ref)
-    modules = _manifest(root, commit) if checkout else {"": commit}
-    known = remote.call(node, "code-has", name=name, commit=commit, modules=list(modules))
+    commits = _manifest(root, commit) if checkout or modules else {"": commit}
+    known = remote.call(node, "code-has", name=name, commit=commit, modules=list(commits))
     with tempfile.TemporaryFile() as file:
         parts = {}
-        for module, sha in modules.items():
+        for module, sha in commits.items():
             refs = known["modules"].get(module, []) if module else known["refs"]
             parts[module] = [sha, _pack(file, root / module, sha, refs)]
-        ident = remote.call(node, "code-put")["id"]
+        ident = _put(node)
         try:
             transfer.upload(ident, file)
             return remote.call(node, "code-finish", timeout=1200, id=ident, name=name, checkout=checkout,
@@ -196,7 +218,7 @@ def _fetch(request: dict) -> dict:
 
 def fetch(node: str, cwd: str, ref: str = "HEAD") -> dict:
     root = _root(cwd)
-    name = Path(box_create.remote_folder(cwd)).name
+    name = name_of(cwd)
     with closing(transfer.Receiver()) as receiver:
         ident = receiver.begin(lambda _: receiver.close())
         result = remote.call(node, "code-fetch", timeout=1100, id=ident, name=name, ref=ref, refs=_refs(root))

@@ -36,6 +36,7 @@ NICENESS = 10
 # Set for a command that already left the queue: a nested `live run` would wait for itself.
 INSIDE_ENV = "ONE_CONV_INSIDE_SLOT"
 MEASURING = "measuring the load"
+LOAD_SECONDS = 1.0
 
 
 class SlotError(Exception):
@@ -88,6 +89,14 @@ def shortage(idle: float | None, memory: float | None, need: Limits) -> str:
     if memory < need.memory:
         return f"memory {memory:.0f}% free, needs {need.memory:.0f}%"
     return ""
+
+
+def load() -> tuple[float | None, float | None]:
+    """Idle CPU over the next second and free memory, in percent."""
+    before = machine.cpu_ticks()
+    time.sleep(LOAD_SECONDS)
+    after = machine.cpu_ticks()
+    return machine.idle_percent(before, after) if before and after else None, machine.memory_free_percent()
 
 
 def queue_dir() -> Path:

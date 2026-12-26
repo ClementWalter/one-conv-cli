@@ -16,7 +16,8 @@ BROKER = {"box-probe", "box-list", "box-create", "box-status", "box-start", "box
 AGENT = {"agent-start", "agent-stop", "agent-screen", "agent-press", "agent-check", "agents", "agent-pause", "agent-resume",
          "agent-relieve", "subscriptions", "harness-install"}
 CODE = {"code-has", "code-put", "code-finish", "code-cancel", "code-fetch"}
-KINDS = BROKER | AGENT | CODE | {"box-check"}
+CHECK = {"check-room", "check-start", "check-status", "check-stop"}
+KINDS = BROKER | AGENT | CODE | CHECK | {"box-check"}
 
 
 class Unreachable(RuntimeError):
@@ -136,6 +137,9 @@ def _dispatch(request: dict, sender: str, node: str, settings: dict) -> dict:
     if kind in AGENT:
         from . import spawn_remote
         return spawn_remote.handle(request, sender)
+    if kind in CHECK:
+        from . import check_remote
+        return check_remote.handle(request, sender)
     if kind == "box-check":
         from . import box_check
         try:

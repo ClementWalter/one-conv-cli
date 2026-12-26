@@ -8,12 +8,11 @@ import time
 
 import click
 
-from . import check, machine, router, slots
+from . import check, check_remote, router, slots, spawn_remote
 from .snapshot import SnapshotError
 
 HELP = {"help_option_names": ["-h", "--help"]}
 LOG_LINES = 40
-LOAD_SECONDS = 1.0
 
 
 def _by() -> str:
@@ -43,14 +42,6 @@ def _announce(ahead: list[slots.Ticket], why: str) -> None:
         click.echo(f"  {_describe(ticket)}", err=True)
 
 
-def _load() -> tuple[float | None, float | None]:
-    """Idle CPU over the next second and free memory, in percent."""
-    before = machine.cpu_ticks()
-    time.sleep(LOAD_SECONDS)
-    after = machine.cpu_ticks()
-    return machine.idle_percent(before, after) if before and after else None, machine.memory_free_percent()
-
-
 def _refuse_missing(argv: tuple[str, ...]) -> None:
     if slots.missing(list(argv)):
         raise click.UsageError(f"{argv[0]}: command not found.")
@@ -60,13 +51,17 @@ def _verdict(result: check.Result) -> str:
     return "passed" if result.passed else f"FAILED (exit {result.code})"
 
 
+def _where(result: check.Result) -> str:
+    return f" on {result.node}" if result.node else ""
+
+
 def _show(change: check.Change, result: check.Result, repo: check.Repo) -> None:
     if not result.passed and (output := check.tail(result.log, LOG_LINES)):
         click.echo(output)
     if result.reused:
         click.echo(f"already passed for {result.by} {_span(time.time() - result.finished)} ago on these very files; "
                    "--again tests anew")
-    click.echo(f"{_verdict(result)} in {_span(result.seconds)}: {result.command}")
+    click.echo(f"{_verdict(result)} in {_span(result.seconds)}{_where(result)}: {result.command}")
     click.echo(f"log: {result.log}")
     if result.rewrote:
         click.echo(f"the command rewrote {len(result.rewrote)} tracked file(s), not part of the change: "
@@ -82,6 +77,12 @@ def _show(change: check.Change, result: check.Result, repo: check.Repo) -> None:
 
 
 def add_check_commands(live: click.Group) -> None:
+    @live.command("check-job", context_settings=HELP, hidden=True)
+    @click.argument("job")
+    def check_job(job):
+        """Run a check another machine asked for (started by the bridge)."""
+        check_remote.run_job(job)
+
     @live.command("run", context_settings=HELP,
                   epilog="\b\nExamples:\n  one-conv live run -- cargo clippy --release --all-targets\n"
                          "  one-conv live run -- git commit -m 'fix(api): reject empty names'\n"
@@ -124,8 +125,10 @@ def add_check_commands(live: click.Group) -> None:
     @click.option("-m", "--message", default="", help="One line that says what the change does.")
     @click.option("--again", is_flag=True, help="Test even when these very files already passed this command.")
     @click.option("--alone", is_flag=True, help="Wait until no queued command runs, and hold the others back.")
+    @click.option("--on", "node", metavar="NODE|any",
+                  help="Test on this relay machine, or on `any`: here when there is room, else on the machine that can start first.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
-    def check_command(command, ids, onto, message, again, alone, as_json):
+    def check_command(command, ids, onto, message, again, alone, node, as_json):
         """Test your diff in a shared checkout and get an id teammates can read, combine and land.
 
         Takes your working tree as it is, uncommitted and new files included, without
@@ -137,10 +140,16 @@ def add_check_commands(live: click.Group) -> None:
         --with merges teammates' changes onto a ref without a checkout and tests the result
         once; it names the files when they conflict. A command that passed on the same files
         in the last 24 hours is answered from that result. Exits with the command's code.
+
+        --on tests on another machine of the relay, through its own queue: the change
+        travels there with its submodules, needs no git login, and stays readable here
+        under its id. That machine must run its bridge with --accept-teleport. A Mac and a
+        Linux box can disagree about the same files, so the answer names the machine.
         """
         if onto and not ids:
             raise click.UsageError("--onto needs --with CHANGE.")
-        _refuse_missing(command)
+        if not node:
+            _refuse_missing(command)
         if os.environ.get(slots.INSIDE_ENV):
             raise click.UsageError("this already runs inside `live run` or `live check`; call the test directly.")
         argv = list(command)
@@ -150,12 +159,16 @@ def add_check_commands(live: click.Group) -> None:
             change = check.combine(repo, onto or "HEAD", list(ids), message) if ids else check.from_working_tree(repo, message)
             for row in change.skipped:
                 click.echo(f"left out {row['path']}: {row['reason']}", err=True)
-            result = None if again else check.passed_before(repo, change, argv)
-            if result is None:
-                by = _by()
-                with slots.hold(f"check {change.id}: {shlex.join(command)}", repo.root, by, alone, _announce) as slot:
-                    # A teammate ahead in the queue may have tested these very files.
-                    result = (None if again else check.passed_before(repo, change, argv)) or check.test(repo, change, argv, slot, by)
+            by = _by()
+            if node == check_remote.ANY:
+                # Without the program here, only another machine can answer.
+                node = check_remote.pick(repo, argv)
+            if node and node != spawn_remote.own_node():
+                result = check_remote.run(node, repo, change, argv, spawn_remote.qualify(by) if ":" in by else by, again, alone,
+                                          lambda line: click.echo(line, err=True))
+            else:
+                _refuse_missing(command)
+                result = check.run(repo, change, argv, by, again, alone, _announce)
         except (check.CheckError, slots.SlotError, SnapshotError) as error:
             raise click.ClickException(str(error)) from None
         except subprocess.TimeoutExpired as error:
@@ -168,21 +181,25 @@ def add_check_commands(live: click.Group) -> None:
         raise SystemExit(result.code)
 
     @live.command("checks", context_settings=HELP,
-                  epilog="\b\nExamples:\n  one-conv live checks\n  one-conv live checks --limit 50 --json")
+                  epilog="\b\nExamples:\n  one-conv live checks\n  one-conv live checks --all\n"
+                         "  one-conv live checks --limit 50 --json")
     @click.option("--limit", default=10, show_default=True, type=click.IntRange(min=1), help="Finished checks to show.")
+    @click.option("--all", "everywhere", is_flag=True, help="Also show the queues of the other relay machines.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
-    def checks_command(limit, as_json):
+    def checks_command(limit, everywhere, as_json):
         """Show the heavy commands running and waiting on this machine, and the latest checked changes."""
         try:
             queue = slots.tickets()
-        except slots.SlotError as error:
+            others = check_remote.rooms() if everywhere else []
+        except (slots.SlotError, check.CheckError) as error:
             raise click.ClickException(str(error)) from None
         done, need = check.recent(limit=limit), slots.limits()
-        idle, memory = _load()
+        idle, memory = slots.load()
         if as_json:
             click.echo(json.dumps({"cpu_idle": idle, "memory_free": memory, "limits": vars(need),
                                    "queue": [{**vars(ticket), "running": ticket.running} for ticket in queue],
-                                   "checks": [{**vars(result), "change": result.commit[:12]} for result in done]}))
+                                   "checks": [{**vars(result), "change": result.commit[:12]} for result in done],
+                                   **({"machines": [vars(room) for room in others]} if everywhere else {})}))
             return
         busy = sum(ticket.running for ticket in queue)
         lack = slots.shortage(idle, memory, need)
@@ -190,6 +207,12 @@ def add_check_commands(live: click.Group) -> None:
                    + (f"no room for more: {lack}" if lack else f"room for more: CPU {idle:.0f}% idle, memory {memory:.0f}% free"))
         for ticket in queue:
             click.echo(f"  {_describe(ticket)}")
+        for room in others:
+            click.echo(f"{room.node}: {room.running} running, {room.waiting} waiting; "
+                       + (f"no room for more: {room.lack}" if room.lack else "room for more"))
+            for row in room.queue:
+                state, since = ("running", row["started"]) if row["started"] else ("waiting", row["queued"])
+                click.echo(f"  {state} {_span(time.time() - since)}  {row['by']}  {_short(row['label'])}")
         for result in done:
             click.echo(f"{time.strftime('%m-%d %H:%M', time.localtime(result.finished))}  {result.commit[:12]}  "
-                       f"{_verdict(result)} in {_span(result.seconds)}  {result.by}  {_short(result.command)}")
+                       f"{_verdict(result)} in {_span(result.seconds)}{_where(result)}  {result.by}  {_short(result.command)}")

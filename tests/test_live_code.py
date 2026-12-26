@@ -184,3 +184,24 @@ def test_worker_checkout_end_to_end(relay_worker, repo, monkeypatch):
         done.set()
         worker.join(timeout=5)
     assert code.git(Path(target_dir), "rev-parse", "HEAD") == code.git(repo, "rev-parse", "HEAD")
+
+
+FULL = remote.Refused("hub refused (429): a node holds at most 8 exposures; stop one first")
+
+
+def test_a_sender_waits_while_the_machine_receives_others(monkeypatch):
+    monkeypatch.setattr(remote, "call", Mock(side_effect=[FULL, {"id": "x"}]))
+    assert code._put("box", sleep=lambda seconds: None) == "x"
+
+
+def test_a_sender_does_not_wait_forever(monkeypatch):
+    monkeypatch.setattr(code, "TURN_SECONDS", -1)
+    monkeypatch.setattr(remote, "call", Mock(side_effect=FULL))
+    with pytest.raises(remote.Refused, match="at most 8"):
+        code._put("box")
+
+
+def test_another_refusal_is_not_waited_out(monkeypatch):
+    monkeypatch.setattr(remote, "call", Mock(side_effect=remote.Refused("does not accept this request")))
+    with pytest.raises(remote.Refused, match="does not accept"):
+        code._put("box")

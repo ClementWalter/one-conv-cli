@@ -19,7 +19,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,6 +73,8 @@ class Result:
     # Tracked files the command rewrote in its checkout, such as a formatter or a generator does.
     rewrote: list[str] = field(default_factory=list)
     reused: bool = False
+    # The other machine that ran it; empty for this one.
+    node: str = ""
 
     @property
     def passed(self) -> bool:
@@ -95,9 +97,19 @@ def repo_at(cwd: str) -> Repo:
         common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
     except SnapshotError:
         raise CheckError(f"{cwd} is not in a git repository.") from None
-    name = Path(common).parent.name if Path(common).name == ".git" else Path(common).name
     subdir = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root))
-    return Repo(root, f"{name}-{hashlib.sha256(common.encode()).hexdigest()[:8]}", common, "" if subdir == "." else subdir)
+    return Repo(root, _key(common), common, "" if subdir == "." else subdir)
+
+
+def repo_in(store: Path, subdir: str) -> Repo:
+    """A repository received from another machine, which has objects and no working tree of its own."""
+    common = str(store.resolve())
+    return Repo(common, _key(common), common, subdir)
+
+
+def _key(common: str) -> str:
+    name = Path(common).parent.name if Path(common).name == ".git" else Path(common).name
+    return f"{name}-{hashlib.sha256(common.encode()).hexdigest()[:8]}"
 
 
 def _line(root: str, *args: str) -> str:
@@ -176,8 +188,13 @@ def _db() -> Iterator[sqlite3.Connection]:
         yield db
 
 
+def as_result(row: dict) -> Result:
+    """Another version, here or on another machine, may have written fields this one does not know."""
+    return Result(**{name: row[name] for name in Result.__dataclass_fields__ if name in row})
+
+
 def _result(row: sqlite3.Row) -> Result:
-    return Result(**json.loads(row["result"]))
+    return as_result(json.loads(row["result"]))
 
 
 def _tool(argv: list[str]) -> str:
@@ -263,6 +280,19 @@ def _prepare(root: str, path: Path, commit: str, common: Path, module: str = "")
             raise CheckError(str(error)) from None
 
 
+def run(repo: Repo, change: Change, argv: list[str], by: str, again: bool = False, alone: bool = False,
+        waiting: Callable[[list[slots.Ticket], str], None] = lambda ahead, why: None,
+        started: Callable[[], None] = lambda: None) -> Result:
+    """The verdict on `change`: a fresh pass of these very files, or a new test once this machine's queue has room."""
+    found = None if again else passed_before(repo, change, argv)
+    if found:
+        return found
+    with slots.hold(f"check {change.id}: {shlex.join(argv)}", repo.root, by, alone, waiting) as slot:
+        started()
+        # A teammate ahead in the queue may have tested these very files.
+        return (None if again else passed_before(repo, change, argv)) or test(repo, change, argv, slot, by)
+
+
 def test(repo: Repo, change: Change, argv: list[str], slot: slots.Slot, by: str) -> Result:
     """Runs `argv` on the change in a warm checkout and records what it said."""
     with _claim(repo) as number:
@@ -273,19 +303,29 @@ def _test(repo: Repo, change: Change, argv: list[str], slot: slots.Slot, by: str
     folder = path / repo.subdir
     if not folder.is_dir():
         raise CheckError(f"the change has no folder {repo.subdir}.")
-    logs = live_home() / "checks"
-    logs.mkdir(parents=True, exist_ok=True)
-    handle, log = tempfile.mkstemp(prefix=f"{change.id}-", suffix=".log", dir=logs)
+    handle, log = tempfile.mkstemp(prefix=f"{change.id}-", suffix=".log", dir=logs())
     began = time.monotonic()
     with os.fdopen(handle, "wb") as output:
         code = slot.run(argv, str(folder), snapshot.environ(), output)
     result = Result(change.commit, change.tree, shlex.join(argv), repo.subdir, code, time.monotonic() - began, time.time(),
                     by, log, git(str(path), "diff", "--name-only").decode().splitlines())
+    record(repo, argv, result)
+    return result
+
+
+def logs() -> Path:
+    folder = live_home() / "checks"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def record(repo: Repo, argv: list[str], result: Result) -> None:
+    # What passed on another machine says nothing about this one, so it never answers a check here.
+    tool = f"{result.node}:{argv[0]}" if result.node else _tool(argv)
     with _db() as db:
         db.execute("INSERT INTO checks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                   (repo.key, _tool(argv), result.tree, result.command, result.subdir, code, result.finished,
+                   (repo.key, tool, result.tree, result.command, result.subdir, result.code, result.finished,
                     json.dumps(vars(result))))
-    return result
 
 
 def prune(now: float | None = None) -> None:

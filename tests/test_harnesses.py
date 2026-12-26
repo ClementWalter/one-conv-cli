@@ -20,7 +20,7 @@ def bare(tmp_path, monkeypatch):
     def tool(name, text):
         (folder / name).write_text(f"#!/bin/sh\n{text}\n")
         (folder / name).chmod(0o755)
-    for name in ("bash", "sh", "chmod"):
+    for name in ("bash", "sh", "chmod", "grep"):
         (folder / name).symlink_to(shutil.which(name))
     tool("curl", f"echo 'echo > {folder}/agy; chmod +x {folder}/agy'")
     monkeypatch.setenv("PATH", str(folder))
@@ -66,9 +66,26 @@ def test_every_harness_can_be_installed_and_logged_in(harness):
     assert harness in harnesses.LOGINS and (harness in harnesses.SCRIPTS or harness in harnesses.PACKAGES)
 
 
-@pytest.mark.parametrize(("code", "login"), [(0, ""), (1, "agy login --no-browser")])
-def test_set_up_names_the_login_that_is_left(bare, monkeypatch, code, login):
+@pytest.fixture
+def first_start(tmp_path, monkeypatch):
+    """Writes what agy records about its first start; None when it never started."""
+    monkeypatch.setenv("ONE_CONV_AGY_HOME", str(tmp_path / "agy home"))
+
+    def record(complete):
+        if complete is not None:
+            folder = tmp_path / "agy home" / "cache"
+            folder.mkdir(parents=True)
+            (folder / "onboarding.json").write_text(json.dumps(
+                {"consumerOnboardingComplete": True, "enterpriseOnboardingComplete": False, "onboardingComplete": complete}, indent=2))
+    return record
+
+
+@pytest.mark.parametrize(("code", "complete", "login"), [
+    (0, True, ""), (1, True, "agy login --no-browser && agy"), (0, False, "agy"), (0, None, "agy"), (1, None, "agy login --no-browser && agy"),
+], ids=["ready", "signed out", "terms waiting", "never started", "new"])
+def test_set_up_names_the_login_that_is_left(bare, first_start, monkeypatch, code, complete, login):
     bare("agy", f"exit {code}")
+    first_start(complete)
     monkeypatch.setattr(install, "plan", lambda launcher: [])
     assert harnesses.set_up("agy", ["one-conv"])["login"] == login
 

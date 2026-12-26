@@ -291,9 +291,9 @@ def described(tokens: bool = False) -> list[dict]:
         told = {**_describe(row, node, 0), "by": qualify(row.by, node), "lead": row.lead, "role": row.role, "paused": row.paused}
         if tokens and row.address and not split(row.tmux)[0]:
             told["tokens"] = tokens_of(row.address)
-        # A refusal that named no reset is a 0 that says something.
+        # A refusal that named no reset is a 0 that says something; a machine without a relay has no name.
         found.append({key: value for key, value in told.items()
-                      if (value or (key == "spent" and value is not None)) and key not in ("mark", "cwd")})
+                      if (value or key == "node" or (key == "spent" and value is not None)) and key not in ("mark", "cwd")})
     return found
 
 

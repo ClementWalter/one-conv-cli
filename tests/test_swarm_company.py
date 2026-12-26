@@ -337,3 +337,13 @@ def test_a_reader_that_cannot_be_told_is_named(monkeypatch):
     monkeypatch.setattr(router, "send", gone)
     told = board.announce({"topic": "release", "text": "x", "tags": [], "files": []}, {"seq": 7}, ["@anna"], None, "user")
     assert told == [{"to": "@anna", "error": "no such session"}]
+
+
+def test_live_org_works_without_a_relay(monkeypatch):
+    row = spawn.Spawned("lead", "claude", "/", "claude:l", "", 1.0, swarm="ab12cd")
+    monkeypatch.setattr(spawn, "load_registry", lambda: {"lead": row})
+    monkeypatch.setattr(spawn, "claim_addresses", lambda *args: None)
+    monkeypatch.setattr(spawn_remote, "own_node", lambda: "")
+    monkeypatch.setattr(spawn_remote, "look", lambda *args: spawn_remote.Look(running=True))
+    monkeypatch.setattr(org, "_others", lambda: [])
+    assert [agent["address"] for agent in org.rows()[0]] == ["claude:l"]

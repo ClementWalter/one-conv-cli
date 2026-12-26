@@ -418,7 +418,7 @@ one-conv live install --harness agy --yes                  # here
 one-conv live install --harness agy --on build-1 --yes     # on another relay machine
 ```
 
-That runs the tool's official installer when it is missing, connects it to `one-conv`, and prints the login command if one is needed. Only you can log in. The other machine must run its bridge with `--accept-teleport`.
+That runs the tool's official installer when it is missing, connects it to `one-conv`, and prints the login command if one is needed. Only you can log in. `agy` also asks you to accept Google's terms the first time it starts: until you did, `one-conv` treats it as not logged in and hands it no work. The other machine must run its bridge with `--accept-teleport`.
 
 ### Pausing or stopping a swarm
 

@@ -514,7 +514,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             for line in result["done"] or [f"{harness} was already installed and connected{here}"]:
                 click.echo(f"  {line}")
             if result["login"]:
-                click.echo(f"{harness} has no login{here}. Only you can log it in: run `{result['login']}` in a terminal{here or ' here'}.")
+                click.echo(f"{harness} is not ready{here}. Only you can log it in and answer its first questions: run `{result['login']}` in a terminal{here or ' here'}.")
             return
         steps = [step for step in installer.plan(launcher) if harness in (None, step.harness)]
         for step in steps:

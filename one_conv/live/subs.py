@@ -383,7 +383,8 @@ def describe(sub: Sub, now: float | None = None) -> str:
     if sub.state == OUT:
         return f"{sub.harness}: out of credit{until_words(sub.until, now)}"
     if sub.state == SIGNED_OUT:
-        return f"{sub.harness}: not logged in"
+        waits = ", or its first start waits for your answers" if sub.harness == "agy" else ""
+        return f"{sub.harness}: not logged in{waits}. Run `{harnesses.LOGINS[sub.harness][1]}`"
     if sub.used is None:
         return f"{sub.harness}: nothing says how much is left"
     limits = ", ".join(f"{w.used:.0f}% of its {w.name} used" + (f" (starts over {clock(w.resets, now)})" if w.resets else "")

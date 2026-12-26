@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import omp, spawn
+from . import harnesses, omp, spawn
 from .model import live_home
 
 logger = logging.getLogger(__name__)
@@ -244,7 +244,11 @@ def _json(text: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def read_agy(max_age: float, run: Callable[[list[str]], str] = _run) -> Sub:
+def read_agy(max_age: float, run: Callable[[list[str]], str] = _run,
+             logged_in: Callable[[str], bool] = harnesses.logged_in) -> Sub:
+    if not logged_in("agy"):
+        # Without a login `/usage` waits for one instead of saying so.
+        return Sub("agy", SIGNED_OUT, read=time.time())
     return parse_agy(_json(run(["agy", "-p", "/usage", "--output-format", "json"])), time.time())
 
 

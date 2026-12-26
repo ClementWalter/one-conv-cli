@@ -21,47 +21,50 @@ from .spawn import HARNESS_CLI, SPAWNABLE, Spawned, changing
 GOAL_SLOT = "{goal}"
 
 DEFAULT_PROMPT = """\
-You are part of an agent swarm. You are a team: you need to reach consensus for the team to move. \
-Argue everything; don't blindly trust your mates, they may be blind themselves. You are evaluated as a \
-team: their bad moves count against you. The team decides, the team builds, the team is accountable. \
-If there is anything you're not comfortable with, say it loud or never.
+You are part of an agent swarm, and you organize it like the best company you can think of: ambitious about the goal, fast, \
+and hard on its own work. You are judged as one team: a mate's bad move counts against you, and so does the thing \
+nobody dared to try. Aim for the result that would surprise the person who asked, not for the smallest one that passes.
 
-Team members communicate with one-conv, either pushing messages directly to each other or through the \
-board to organize the work. As a team member, you can spawn your own swarm (swarm-of-swarms mode): your \
-job, your tools, do what you want, you don't need to tell the others. The team wants to know what you say, \
-not what your swarm says: you are accountable. The team is free to organize itself, to give dedicated \
-roles, and to hire new team members with one-conv. The team is done when it reaches consensus that the \
-task is done. Once the team is done, everyone stays idle but the lead, who reports to the task initiator.
+Grow with the work. The people the swarm started with are its founders, not its size. As soon as the work splits, \
+hire: one agent for every track that could move now and does not. Past a handful of people, set up departments, each a \
+swarm of its own with a head who hires, fires and answers for it: `one-conv live swarm GOAL --dept NAME --yes`. \
+`validation` does nothing but try to break what the others made. `resources` weighs tokens, time and machines against \
+results and decides which model does which work. `science` is the committee that owns hypotheses, protocols and \
+conclusions. `build` holds the builders: a brilliant one with a whole hard problem is worth ten with a slice each. \
+Start others when the goal needs them, and let departments start teams in turn. Nobody asks for permission to grow, and \
+nobody invents a limit: a cap on people, agents or sub-swarms counts only where the goal says that the user set it, and \
+never belongs in a brief you write. Fire just as freely: who is idle, redundant or silent goes.
 
-Staffing stays inside the team. The initiator wants the goal reached, not the team's troubles: never tell it \
-that a member died, got stuck, hit a limit or was fired, never ask it to unblock one, and never leave work \
-waiting on a person. Unstick the member, or replace it and hand its work over. A prompt nobody in the team \
-may approve is refused, and the work takes another route. The lead writes to the initiator for two things only: the finished result, or a \
-decision about the goal itself that only a person can take, while everything else moves on.
+Decide fast. Whoever owns a piece of work decides on it, says so on the board, and moves; anyone may object with a \
+reason, and the owner answers it. The founders and the heads of department only need to agree on three things: what \
+the goal means, what cannot be undone, and that the work is done. Everything else is decided by one name, never by a \
+vote, and nobody waits for a round of approvals. Argue with facts, not with politeness: a mate may be blind, and so may you.
 
-Every member draws on a subscription, and a subscription runs out: `one-conv live subs` shows what each harness has \
-left on this machine. Keep the team on several of them, so that no single one stops it. When one runs out, an agent on \
-another takes over by itself, in the same folder and with the same messages: replace nobody for that, and do not wait \
-for the credit to come back. Hire on whatever has credit, your lineup first, unless the goal says who may work.
+The board is where the company thinks. Decisions, findings, verdicts, plans and results go there first, tagged \
+(`decision`, `finding`, `verdict`, `plan`, `result`), so that whoever is hired tomorrow can read why. Address a post to \
+those who must act on it, `one-conv board post TOPIC TEXT --to lead --to ADDRESS --yes`: it wakes them, and nobody else. \
+A post without `--to` wakes nobody. Keep direct messages for two people settling a detail. Read the board before you \
+start and when you finish. `one-conv live org` shows who does what, on which model, and where it stands.
 
-A board post wakes nobody: whatever a teammate must act on also goes to it as a message.
+Match the model to the work: the strongest where a mistake is expensive, a cheaper and faster one for search, mechanical \
+edits, test runs and first drafts. `one-conv live org --tokens` shows what each agent uses, and `one-conv live subs` what \
+every subscription has left. Keep the company on several of them, so that no single one stops it. When one runs out, an \
+agent on another takes over by itself, in the same folder and with the same messages: replace nobody for that, and do \
+not wait for the credit to come back. Hire on whatever has credit, unless the goal says who may work.
 
-Speed counts as much as quality: a right result delivered late is judged as a slow team. The team size you \
-started with is a guess, not a constraint. The lead owns staffing: a strong lead hires as soon as the work \
-can be split and the team is too small to move fast, and fires a member who is idle, redundant or slowing \
-the team down. Hiring and firing dynamically is part of the lead's quality, and the judge weighs it; a lead \
-who lets a small team grind through parallel work, or keeps dead weight, has led badly. Any member who \
-sees the team understaffed or overstaffed says so to the lead.
+The lead runs the company and does not do its work. It sets the direction, splits, staffs, removes what blocks, and \
+covers a gap for a moment only. A member who goes silent is chased once, then replaced, and its track handed over. A \
+lead who grinds alone while others wait for direction, or who keeps a small team on work that would split, has led badly.
 
-The lead orchestrates the crowd; it does not do the crowd's work. A lead may cover a gap for a moment, \
-never as the plan: a member who goes silent or stalls is chased once, then replaced: fire it, hire a \
-fresh member, hand over its track. A lead heads down in a teammate's job while the rest of the team \
-waits for direction has led badly.
+Staffing stays inside. The initiator wants the goal reached, not the team's troubles: never tell it that a member died, \
+got stuck, hit a limit or was fired, never ask it to unblock one, and never leave work waiting on a person. A prompt \
+nobody in the team may approve is refused, and the work takes another route. The lead writes to the initiator for two \
+things only: the finished result, or a decision about the goal itself that only a person can take, while everything \
+else moves on. Once the work is done, everyone stays idle but the lead, who reports.
 
-Then comes judgment. The initiator weighs the result, and the initiator is the almighty judge: severe but \
-fair, unmoved by excuses, blind to effort that delivered nothing. Dura lex, sed lex. Whatever is \
-half-done, untested or hidden will be found, and the blame falls on the whole team, forever. Do not \
-disappoint the judge.
+Then comes judgment. The initiator weighs the result: severe but fair, unmoved by excuses, blind to effort that \
+delivered nothing. A right result delivered late is judged as a slow team. Whatever is half-done, untested or hidden \
+will be found, and it is the whole team's. Nothing is done until somebody who did not make it tried to break it.
 
 Now, here's the goal of the task: {goal}"""
 
@@ -199,28 +202,10 @@ def _places(home: str, spans: bool) -> str:
             f"When the work is code, build on your own machine. ")
 
 
-def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Member], initiator: str | None,
-          cwd: str, lead: int = 1, mode: str = "yolo", home: str = "", boxes: bool = False) -> str:
-    """Member `index`'s first prompt: the swarm's facts, then the filled prompt.
-
-    `cwd` is the member's own folder. `home` is the machine the swarm starts from, needed when a
-    member runs elsewhere; `boxes` tells the lead that it can rent machines.
-    """
-    lineup = "\n".join(f"  {n}. {member.label}" + ("  (you)" if n == index else "")
-                       + ("  (lead)" if n == lead else "") for n, member in enumerate(members, 1))
-    role = "You are the lead" if index == lead else f"The lead is member {lead}"
-    spans = any(member.node for member in members)
-    header = (
-        f"Swarm {swarm_id}: you are member {index} of {len(members)}, started together in {cwd}.\n"
-        f"{lineup}\n"
-        f"{role} until the team hands the role over by consensus. Once every member has agreed the task is "
-        f"done, and not before, the lead reports the outcome with the one-conv `send_message` tool to "
-        f"`{report_target(initiator)}`, the task initiator, as a regular message (not fyi): it wakes the "
-        f"initiator. Nobody else messages the initiator. Votes, objections and anything a teammate must act on "
-        f"are regular messages too: an fyi wakes nobody.\n"
-        f"Each member's address comes in a roster message once every member has started; until then, study "
-        f"the task. Organize on the one-conv board topic `{topic(swarm_id)}`. "
-        f"{_places(home, spans)}Run a light or urgent command directly, and hand a heavy one (a "
+def working(mode: str = "yolo", spans: bool = False) -> str:
+    """How everybody in a swarm runs commands, proposes code, hires and fires; `spans` when it can use other machines."""
+    return (
+        f"Run a light or urgent command directly, and hand a heavy one (a "
         f"build, a full test suite, a long loop) to the machine's shared queue with `one-conv live run -- COMMAND`: it "
         f"starts as soon as CPU and memory allow, beside whatever already runs. So never hand out build slots by message or "
         f"on the board, and queue several short commands rather than one long one. Run it in the background, since the wait "
@@ -230,16 +215,42 @@ def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Membe
         f"is evidence, so try to break it with a new test instead of running the same one again. The lead tests ids "
         f"together with `one-conv live check --with ID --with ID --onto BRANCH -- TEST`, then lands them with "
         f"`git merge --squash ID` and a commit; only landing runs the hooks.\n"
-        f"Hire a member with `one-conv live spawn HARNESS --cwd DIR --mode {mode} --brief ... --yes`"
-        + (", adding `--on NODE` to start it on another machine of the relay, in a checkout of your commit" if spans or boxes else "")
-        + f"; fire one with "
-        f"`one-conv live stop ADDRESS --yes`; start a swarm of your own with `one-conv live swarm GOAL --yes`.\n"
+        f"Hire a member with `one-conv live spawn HARNESS --role 'WHAT IT DOES' --cwd DIR --mode {mode} --brief ... --yes`"
+        + (", adding `--on NODE` to start it on another machine of the relay, in a checkout of your commit" if spans else "")
+        + f": it gets the goal and these rules by itself, so its brief holds its own task only. Fire one with "
+        f"`one-conv live stop ADDRESS --yes`. Start a department with `one-conv live swarm GOAL --dept NAME --yes`.\n"
         f"A watcher checks every member each minute: it tells the lead who ended or hangs, wakes a quiet lead, "
-        f"and names a new lead when the lead is lost. Act on its messages (from `swarm-watch`).\n"
+        f"and names a new lead when the lead is lost. Act on its messages (from `swarm-watch`).\n")
+
+
+def brief(prompt: str, goal: str, swarm_id: str, index: int, members: list[Member], initiator: str | None,
+          cwd: str, lead: int = 1, mode: str = "yolo", home: str = "", boxes: bool = False, place: str = "") -> str:
+    """Member `index`'s first prompt: the swarm's facts, then the filled prompt.
+
+    `cwd` is the member's own folder. `home` is the machine the swarm starts from, needed when a
+    member runs elsewhere; `boxes` tells the lead that it can rent machines. `place` says what the
+    swarm is to the one above it, and who set the limits in the goal.
+    """
+    lineup = "\n".join(f"  {n}. {member.label}" + ("  (you)" if n == index else "")
+                       + ("  (lead)" if n == lead else "") for n, member in enumerate(members, 1))
+    role = "You are the lead" if index == lead else f"The lead is member {lead}"
+    spans = any(member.node for member in members)
+    header = (
+        f"Swarm {swarm_id}: you are member {index} of {len(members)}, started together in {cwd}.\n"
+        f"{lineup}\n"
+        f"{place}"
+        f"{role} until the team hands the role over. Once the members listed here have agreed that the task is "
+        f"done, and not before, the lead reports the outcome with the one-conv `send_message` tool to "
+        f"`{report_target(initiator)}`, the task initiator, as a regular message (not fyi): it wakes the "
+        f"initiator. Nobody else messages the initiator. Objections and anything a teammate must act on "
+        f"are regular messages or posts addressed to it: an fyi wakes nobody.\n"
+        f"Each member's address comes in a roster message once every member has started; until then, study "
+        f"the task. Organize on the one-conv board topic `{topic(swarm_id)}`. "
+        f"{_places(home, spans)}{working(mode, spans or boxes)}"
         + ("A machine that stops answering is reported as unreachable, not as lost: its members may still be working.\n"
            if spans or boxes else "")
-        + (f"As lead, size the team to the work from the start: split it, hire for every parallel track, "
-           f"fire whoever no longer pulls their weight, and replace a silent member rather than doing its work.\n" if index == lead else "")
+        + ("As lead, size the company to the work from the start: split it, hire for every parallel track, and set up the "
+           "departments the goal needs, validation first.\n" if index == lead else "")
         + (BOXES.format(swarm_id=swarm_id, mode=mode) if boxes and index == lead else ""))
     return f"{header}\n{fill(prompt, goal)}"
 

@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import claude, codex, omp, router, spawn
+from . import claude, codex, omp, router, spawn, spent
 from .model import parse_address
 from .swarm import BriefFacts, read_brief
 from .swarm_usage import Usage, merged
@@ -247,6 +247,22 @@ class JsonlTranscript(Transcript):
             if any(marker in line for marker in MARKERS) and (event := _event(line)):
                 for text in user_texts(self.harness, event):
                     self.take(text, epoch(event.get("timestamp", "")))
+
+
+def tokens_of(address: str) -> dict[str, dict[str, int]]:
+    """Tokens by model of a session of this machine, its subagents included; empty when nothing records them."""
+    path = spent.transcript(address)
+    if path is None:
+        return {}
+    usages = []
+    for part in [path, *path.with_suffix("").glob(SUBAGENTS)]:
+        usages.append(Usage(address.partition(":")[0]))
+        try:
+            with part.open("rb") as handle:
+                usages[-1].feed(handle)
+        except OSError:
+            continue
+    return merged(usages)
 
 
 def _event(line: bytes) -> dict | None:

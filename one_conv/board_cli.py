@@ -69,9 +69,8 @@ def build_board_group() -> click.Group:
         """Shared notes on named topics, kept on the live relay for every machine to read later.
 
         The board holds context, decisions, findings and files that others will need later.
-        Posting wakes nobody and sends no notification: readers pull with `board topics` and
-        `board read`, which remembers what each reader has seen. To ask someone to act now,
-        use `one-conv live send` instead. A topic is a slug (lowercase, digits, dashes) named
+        Posting wakes only those it is addressed to with `--to`: the others pull with `board topics`
+        and `board read`, which remembers what each reader has seen. A topic is a slug (lowercase, digits, dashes) named
         after the project or issue; its first post creates it.
         """
 
@@ -138,11 +137,14 @@ def build_board_group() -> click.Group:
     @click.option("--file", "files", multiple=True, metavar="PATH",
                   help=f"Attach a file (repeatable, at most {board.FILES_PER_POST}, {board.FILE_LIMIT // 1_000_000} MB each).")
     @click.option("--tag", "tags", multiple=True, metavar="TAG", help="Label the post (repeatable); `board read --tag` filters by it.")
+    @click.option("--to", "to", multiple=True, metavar="ADDRESS",
+                  help="Send the post to a session as a message too (repeatable): an address, an @name, and on a swarm's topic "
+                       "`lead` or `team`.")
     @click.option("--title", default="", help="Set the topic's title.")
     @click.option("--yes", is_flag=True, help="Actually post. Without it, prints what would be posted.")
     @click.option("--json", "as_json", is_flag=True, help="Emit the receipt as JSON.")
-    def post_command(topic, text, from_stdin, files, tags, title, yes, as_json):
-        """Post TEXT (and files) to TOPIC, creating it on its first post. Nobody is notified.
+    def post_command(topic, text, from_stdin, files, tags, to, title, yes, as_json):
+        """Post TEXT (and files) to TOPIC, creating it on its first post. It wakes only those named with --to.
 
         Post decisions, findings and artifacts others will need, concisely; never progress
         chatter. The author is this session (or user at a terminal). Repeating the same post
@@ -155,6 +157,7 @@ def build_board_group() -> click.Group:
             prepared = board.plan(topic, text or "", list(tags), list(files))
             session = _session()
             author, name = board.author_for(session, router.origin(sys.stdin.isatty() and not from_stdin))
+            to = board.recipients(prepared["topic"], to, author)
             if not yes:
                 click.echo("DRY-RUN (nothing posted). Re-run with --yes to post.")
                 click.echo(f"  topic:    {prepared['topic']}" + (f"  (title: {title})" if title else ""))
@@ -163,14 +166,20 @@ def build_board_group() -> click.Group:
                            + (f", tagged {', '.join(prepared['tags'])}" if prepared["tags"] else ""))
                 for file in prepared["files"]:
                     click.echo(f"  file:     {file['name']} ({_size(file['size'])}, {file['content_type']})")
+                for target in to:
+                    click.echo(f"  wakes:    {target}")
                 board.client()
                 return
             receipt = board.post(prepared, author, name, board.reader_for(None, session), title)
+            # A repeated post was announced the first time.
+            told = [] if receipt.get("duplicate") else board.announce(prepared, receipt, to, session, router.origin(sys.stdin.isatty()))
         except board.BoardError as error:
             fail(error)
         if as_json:
-            click.echo(json.dumps(receipt))
+            click.echo(json.dumps({**receipt, "told": told} if to else receipt))
             return
+        for row in told:
+            click.echo(f"  {row['to']}: {row.get('status') or 'not told: ' + row['error']}", err="error" in row)
         click.echo(f"{'already posted' if receipt.get('duplicate') else 'posted'}: {receipt['topic']} #{receipt['seq']}"
                    f"  id={receipt['id']}")
 

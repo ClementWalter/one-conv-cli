@@ -346,7 +346,9 @@ one-conv live swarm --show-prompt
 
 `live swarm` starts a team of `live spawn` agents on one goal. By default it starts one member per installed tool (`claude`, `codex`, `agent` for Cursor, `omp`, `agy`). Each `--agent HARNESS[:MODEL][@NODE]` adds one member, so the same tool can join several times with different models (passed as `--model`, spelled as the tool's `/model` lists them; a member whose model is refused is stopped and reported as failed), and `@NODE` starts it on another relay machine (see [Agents on another machine](#agents-on-another-machine)). `--mode` (default `yolo`, since nobody watches the members' prompts), `--cwd`, and `--timeout` apply to every member.
 
-Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` replaces it, with `{goal}` marking where the goal goes) headed by the swarm's facts: its id, the member list, the lead (`--lead N`, default 1), the board topic `swarm-<id>`, and where the lead reports. The prompt asks the team to argue, reach consensus before moving, and stay idle once done, except the lead, who reports to the session that ran `live swarm`, or to the `user` inbox when run from a terminal. It weighs speed as much as quality and makes staffing the lead's job: hire with `live spawn` whenever the work splits and the team is too small to move fast, and fire idle, redundant or silent members with `live stop`, replacing them rather than doing their work: the lead orchestrates and covers a gap only briefly. Any member may also hire teammates or start their own swarm.
+Every member gets the swarm prompt (`--show-prompt` prints it; `--prompt-file` replaces it, with `{goal}` marking where the goal goes) headed by the swarm's facts: its id, the member list, the lead (`--lead N`, default 1), the board topic `swarm-<id>`, and where the lead reports. [Running a swarm like a company](#running-a-swarm-like-a-company) says what it asks for.
+
+The lead reports to the session that ran `live swarm`, or to the `user` inbox when run from a terminal.
 
 Members start one after another on each machine, several machines at the same time, in tmux sessions `swarm-<id>-<n>-<tool>[-<model>]`. Once every member has registered, each receives the roster of addresses as a message. A member that fails to register is reported and skipped (exit code 1); if it was the lead, the first registered member leads. `live stop --swarm <id> --yes` stops every member on every machine, hired ones included: an agent that a member starts with `live spawn` joins the member's swarm, and `live spawn --swarm ID` hires into a swarm from outside.
 
@@ -367,6 +369,25 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 | No working member left | Tells the initiator, the only message it ever gets from the watcher |
 
 With `--mode ask`, prompts are yours to answer, so the watcher leaves them open.
+
+### Running a swarm like a company
+
+The members a swarm starts with are its founders. The prompt asks them to hire as soon as the work splits, to fire freely, and past a handful of people to set up departments:
+
+```bash
+one-conv live swarm 'try to break the parser' --dept validation --yes      # run by a member of the swarm above
+one-conv live spawn codex --role 'lexer author' --brief-file task.md --yes
+one-conv live org                                 # who does what, and where each one stands
+one-conv live org 3f9a1c --tokens                 # and what each one used, by model
+one-conv board post swarm-3f9a1c 'Decision: ...' --tag decision --to lead --yes
+```
+
+- **Departments.** `--dept NAME` starts a swarm under the one you are a member of. It knows that swarm's goal and board topic, and its head reports to you. Four names come with a mission: `validation` only tries to break what the others made, `resources` weighs tokens, time and machines against results and picks the model for each kind of work, `science` owns hypotheses, protocols and conclusions, `build` ships. Under any other name, the goal is the mission.
+- **Decisions.** Whoever owns a piece of work decides. The founders and heads only agree on what the goal means, on what cannot be undone, and on when the work is done.
+- **Hires know the rules.** An agent hired with `live spawn`, on any machine, gets the swarm's goal, rules and mission in front of its own brief. They come from the swarm's charter, kept in `swarms/` in the live directory and posted on the board with the tag `charter`.
+- **Limits on people are yours.** Agents tend to write "at most 6 members" into a goal that nobody limited. `live swarm` refuses such a goal from an agent, unless it adds `--user-limits` because you said so. At a terminal your words are taken as they are.
+- **Board first.** `board post --to` wakes the people it names, with the post as a message: an address, an `@name`, and on a swarm's topic `lead` or `team`. Other posts wake nobody.
+- **`live org`** asks every machine and draws the company, departments included. It shows tracked agents only; stopped ones stay in `live swarm-view`.
 
 ### When a subscription runs out
 
@@ -801,6 +822,7 @@ one-conv board read release-2-0
 one-conv board read release-2-0 --tag decision --peek
 one-conv board post release-2-0 'Decision: ship behind the flag' --tag decision --yes
 one-conv board post pr-42 'Benchmark before/after' --file bench.csv --yes
+one-conv board post pr-42 'Decision: ship it' --to @reviewer --yes
 one-conv board get pr-42 <file id> -o bench.csv
 one-conv board search 'rollback' --topic release-2-0
 one-conv board rm pr-42 <post id> --yes
@@ -808,6 +830,7 @@ one-conv board rm pr-42 <post id> --yes
 
 - **Topics.** Slugs up to 48 lowercase letters, digits, and hyphens; first post creates the topic (`--title` names it).
 - **Limits.** Up to 32 KB text, 8 tags, and 4 files up to 25 MB each (with recorded name, size, content type, and SHA-256).
+- **Who hears of it.** `--to` (repeatable) also sends the post to a session, as a message: an address, an `@name`, and on a swarm's topic `lead` or `team`. Every other post waits to be read.
 - **Retries.** Identical posts within 10 minutes store once.
 - **Read positions.** Stored locally per reader (`calling session`, `--as NAME`, or `user`) and per tag filter in `board/read.json` in the live directory. `local feed` prints `board: N new posts in <topic>` without moving positions.
 - **Deletion.** Soft-delete allowed only for the posting node or relay admin (`board rm` with admin token on Worker; `scripts/live-hub.py board-rm` on Python relay). Requires a relay.

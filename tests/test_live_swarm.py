@@ -5,7 +5,7 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import router, spawn, swarm, swarm_watch
+from one_conv.live import charter, router, spawn, swarm, swarm_watch
 from one_conv.live.cli import build_live_group
 from one_conv.live.model import LiveSession
 
@@ -47,7 +47,7 @@ def test_fill_appends_the_goal_without_a_slot():
 
 
 def test_default_prompt_names_the_initiator_as_judge():
-    assert "the initiator is the almighty judge" in swarm.DEFAULT_PROMPT
+    assert "The initiator weighs the result" in swarm.DEFAULT_PROMPT
 
 
 def test_default_prompt_ends_with_the_goal():
@@ -207,11 +207,24 @@ def test_stop_swarm_stops_only_its_members(run_swarm, monkeypatch):
 
 
 def test_default_prompt_makes_staffing_the_leads_job():
-    assert "Hiring and firing dynamically is part of the lead's quality" in swarm.DEFAULT_PROMPT
+    assert "It sets the direction, splits, staffs" in swarm.DEFAULT_PROMPT
+
+
+def test_default_prompt_forbids_an_invented_cap():
+    assert "a cap on people, agents or sub-swarms counts only where the goal says that the user set it" in swarm.DEFAULT_PROMPT
+
+
+def test_default_prompt_leaves_decisions_to_their_owner():
+    assert "Everything else is decided by one name, never by a vote" in swarm.DEFAULT_PROMPT
+
+
+@pytest.mark.parametrize("department", charter.DEPARTMENTS)
+def test_default_prompt_names_each_department(department):
+    assert f"`{department}`" in swarm.DEFAULT_PROMPT
 
 
 def test_default_prompt_weighs_speed():
-    assert "Speed counts as much as quality" in swarm.DEFAULT_PROMPT
+    assert "A right result delivered late is judged as a slow team" in swarm.DEFAULT_PROMPT
 
 
 def test_brief_tells_how_to_fire():
@@ -219,19 +232,19 @@ def test_brief_tells_how_to_fire():
 
 
 def test_lead_brief_asks_to_size_the_team():
-    assert "size the team to the work" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", lead=1)
+    assert "size the company to the work" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", lead=1)
 
 
 def test_member_brief_leaves_sizing_to_the_lead():
-    assert "size the team to the work" not in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w", lead=1)
+    assert "size the company to the work" not in swarm.brief("p", "g", "ab12", 2, MEMBERS, None, "/w", lead=1)
 
 
 def test_default_prompt_keeps_the_lead_orchestrating():
-    assert "The lead orchestrates the crowd; it does not do the crowd's work" in swarm.DEFAULT_PROMPT
+    assert "The lead runs the company and does not do its work" in swarm.DEFAULT_PROMPT
 
 
-def test_lead_brief_replaces_a_silent_member():
-    assert "replace a silent member" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", lead=1)
+def test_default_prompt_replaces_a_silent_member():
+    assert "A member who goes silent is chased once, then replaced" in swarm.DEFAULT_PROMPT
 
 
 def test_default_prompt_keeps_staffing_from_the_initiator():

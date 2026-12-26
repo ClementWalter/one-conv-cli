@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import click
 
-from . import (agy, box, cursor, harnesses, held, hubclient, names, nodes, relief, remote, router, share, spawn, spawn_remote, swarm, swarm_control,
+from . import (agy, box, charter, cursor, harnesses, held, hubclient, names, nodes, relief, remote, router, share, spawn, spawn_remote, swarm, swarm_control,
                swarm_watch)
 from . import attach as attacher
 from .. import cloud_send
@@ -592,6 +592,12 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                   help="A member; repeat for several, the same harness with several models included. "
                        "@NODE starts it on another machine of the relay, in a checkout of --cwd's commit. "
                        "Default: one of each installed harness (claude, codex, cursor, omp, agy).")
+    @click.option("--dept", "department", default="", metavar="NAME",
+                  help=f"Start a department of the swarm you are a member of: {', '.join(charter.DEPARTMENTS)} come with their "
+                       "mission, any other name with what GOAL says.")
+    @click.option("--user-limits", is_flag=True,
+                  help="GOAL limits the number of people or sub-swarms because the user said so. Without it, an agent cannot start "
+                       "a swarm on such a goal.")
     @click.option("--backup", "backups", multiple=True, metavar="HARNESS[:MODEL]",
                   help="Who takes over from a member whose subscription runs out; repeat in order of preference, `none` for "
                        "nobody. Default: the members' own kinds, then any installed harness that has credit.")
@@ -608,12 +614,14 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
     @click.option("--timeout", default=120.0, show_default=True, help="Seconds to wait for each member to register.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Start the swarm. Without it, only prints the members and a brief.")
-    def swarm_command(goal, goal_file, agents, backups, create, prompt_file, show_prompt, lead, cwd, mode, timeout, as_json, yes):
+    def swarm_command(goal, goal_file, agents, department, user_limits, backups, create, prompt_file, show_prompt, lead, cwd, mode,
+                      timeout, as_json, yes):
         """Start a team of agents, one per harness and model, that work on GOAL until they agree it is done.
 
         Each member is a `live spawn` agent briefed with the swarm prompt (`--show-prompt`):
-        argue, reach consensus, organize on the board topic swarm-<id>, and let the lead
-        report to you once done. Members start one after another on each machine, the
+        run the swarm like a company, hire as the work splits, set up departments, think on
+        the board topic swarm-<id>, and let the lead report to you once done. Agents hired
+        later get the same goal and rules. Members start one after another on each machine, the
         machines side by side; once all have registered, each gets the roster of addresses.
         Stop one with `one-conv live stop ADDRESS --yes`, or all at once, on every machine,
         with `one-conv live stop --swarm <id> --yes`.
@@ -633,9 +641,22 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             raise click.ClickException("No harness is installed: install claude, codex, agent (Cursor), omp or agy.")
         if not 1 <= lead <= len(members):
             raise click.UsageError(f"--lead must be a member number from 1 to {len(members)}.")
-        prompt = prompt_file.read() if prompt_file else swarm.DEFAULT_PROMPT
+        own_prompt = prompt_file.read() if prompt_file else ""
+        prompt = own_prompt or swarm.DEFAULT_PROMPT
         refuse_subagent()
         sender = router.whoami()
+        found = charter.limits_in(text)
+        # At a terminal the goal is the user's own words; an agent has to vouch for them.
+        user_limits = bool(found) and (user_limits or sender is None)
+        if found and not user_limits:
+            raise click.ClickException(
+                f"The goal limits how many people may work on it: {'; '.join(repr(limit) for limit in found)}. Take that out unless the "
+                "user asked for it: the team sizes itself. If the user did, in those words, add --user-limits.")
+        parent = swarm.swarm_of(sender.address, spawn.load_registry()) if sender else ""
+        if department and not parent:
+            raise click.UsageError("--dept starts a department of the swarm you are a member of, and you are in none.")
+        if department and not charter.NAME.fullmatch(department):
+            raise click.UsageError("--dept is a short name of lowercase letters, digits and dashes.")
         home = spawn_remote.own_node()
         members = [dataclasses.replace(member, node="") if member.node == home else member for member in members]
         away = sorted({member.node for member in members if member.node})
@@ -663,9 +684,11 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         def planned():
             return [(index, member, swarm.tmux_name(swarm_id, index, member)) for index, member in enumerate(members, 1)]
         plans = planned()
+        founded = charter.Charter(swarm_id, text.strip(), mode, initiator or "", own_prompt, department, parent, user_limits)
+        place = charter.above(founded, charter.load(parent) if parent else None) + charter.limits(founded)
 
         def brief_of(index, folder):
-            return swarm.brief(prompt, text.strip(), swarm_id, index, members, initiator, folder, lead, mode, home, boxes)
+            return swarm.brief(prompt, text.strip(), swarm_id, index, members, initiator, folder, lead, mode, home, boxes, place)
         for index, member, _ in plans:
             try:
                 # The refusals of a harness are the same on every machine.
@@ -711,6 +734,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             click.echo(_left_behind(dirty), err=True)
         harnesses = {member.node: member.harness for _, member, _ in reversed(plans) if member.node}
         folders = spawn_remote.prepare(away, cwd, create, harnesses, lambda line: click.echo(line, err=True)) if away else {}
+        charter.save(founded)
         if away:
             # A machine that was off answers now that it is on.
             asked = [node for node in away if not isinstance(folders[node], Exception)]
@@ -765,6 +789,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             swarm_watch.start(swarm_id, mode, backups)
         except (RuntimeError, OSError) as error:
             click.echo(f"swarm {swarm_id} runs unwatched: {error}", err=True)
+        charter.publish(founded, sender, router.origin(sys.stdin.isatty()))
         message = swarm.roster(swarm_id, [(index, member, address) for index, member, address, _ in started],
                                acting_lead)
         origin = router.origin(sys.stdin.isatty())
@@ -789,6 +814,29 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             click.echo("Staffing is the lead's job: tell your user about the result, never about stuck, lost or fired members.")
         if failed:
             raise SystemExit(1)
+
+    @live.command("org", context_settings=HELP,
+                  epilog=examples("one-conv live org", "one-conv live org 3f9a1c --tokens", "one-conv live org 3f9a1c --json"))
+    @click.argument("swarm_id", required=False)
+    @click.option("--tokens", is_flag=True, help="Count what each agent used, by model. Takes seconds for long sessions.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    def org_command(swarm_id, tokens, as_json):
+        """Show who works in a swarm, on which model, and where each one stands, departments included.
+
+        Every machine of the relay is asked. Without SWARM_ID: the swarm you are a member of,
+        else every running swarm. `live swarm-view` shows more, stopped agents included.
+        """
+        from . import org
+        sender = router.whoami()
+        own = swarm.swarm_of(sender.address, spawn.load_registry()) if sender else ""
+        wanted = [swarm_id or own] if swarm_id or own else org.running()
+        found = [chart for name in wanted if (chart := org.chart(name, tokens))]
+        if not found:
+            raise click.ClickException(f"No machine tracks a member of swarm {wanted[0]}." if wanted else "No swarm runs.")
+        if as_json:
+            click.echo(json.dumps([chart.to_json() for chart in found], ensure_ascii=False))
+            return
+        click.echo("\n\n".join("\n".join(org.lines(chart, tokens)) for chart in found))
 
     @live.command("subs", context_settings=HELP,
                   epilog=examples("one-conv live subs", "one-conv live subs --all", "one-conv live subs --on build-1 --json"))
@@ -846,14 +894,16 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                   help="Shell and edit approvals: ask (your harness settings), auto (the harness's reviewed "
                        "auto mode), yolo (no prompts). Default: ask here, yolo with --on.")
     @click.option("--session", "tmux_session", help="tmux session name. Default: <harness>-<folder>.")
-    @click.option("--swarm", "swarm_id", help="Swarm to hire the agent into. Default: the swarm you are a member of, if any.")
+    @click.option("--swarm", "swarm_id", help="Swarm to hire the agent into. Default: the swarm you are a member of, if any. "
+                                              "Its goal and rules are put in front of the brief.")
+    @click.option("--role", default="", help="What the agent does in its swarm, in a few words, for `live org`.")
     @click.option("--on", "node", metavar="NODE",
                   help="Start it on another machine of the relay (`one-conv live nodes`), in a checkout of --cwd's commit.")
     @click.option("--create", is_flag=True, help="With --on: rent NODE as a new box when it is not on the relay.")
     @click.option("--timeout", default=120.0, show_default=True, help="Seconds to wait for the agent to register.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Start it. Without it, only prints the command.")
-    def spawn_command(harness, harness_args, cwd, brief, brief_file, mode, tmux_session, swarm_id, node, create, timeout,
+    def spawn_command(harness, harness_args, cwd, brief, brief_file, mode, tmux_session, swarm_id, role, node, create, timeout,
                       as_json, yes):
         """Start an agent in a detached tmux session and return its live address.
 
@@ -877,8 +927,13 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             raise click.UsageError("--create rents the machine named by --on.")
         # Nobody sits at another machine to answer a prompt.
         mode = mode or ("yolo" if node else "ask")
+        if swarm_id is None:
+            swarm_id = swarm.swarm_of(sender.address, spawn.load_registry()) if sender else ""
+        if swarm_id and (joined := charter.load(swarm_id)):
+            by = spawn_remote.qualify(sender.address) if sender and not sender.id.startswith("?") else ""
+            text = charter.hire_brief(joined, by, role, text, spans=bool(node or spawn_remote.own_node()))
         if node:
-            _spawn_on(node, create, harness, list(harness_args), cwd, text, mode, tmux_session, swarm_id, timeout,
+            _spawn_on(node, create, harness, list(harness_args), cwd, text, mode, tmux_session, swarm_id, role, timeout,
                       as_json, yes, sender)
             return
         text = spawn.with_reply_path(text, sender)
@@ -895,18 +950,17 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                 click.echo("  then send it the brief through its inbox once it registers")
             click.echo("Re-run with --yes to start it.")
             return
-        if swarm_id is None:
-            swarm_id = swarm.swarm_of(sender.address, spawn.load_registry()) if sender else ""
         row, session = _start_agent(harness, command, cwd, name, timeout, sender.address if sender else "", swarm_id,
                                     bool(tmux_session))
         name = row.tmux
+        spawn.give_role(name, role)
         if as_json:
             click.echo(json.dumps({**session.to_json(), "tmux": name}))
             return
         click.echo(f"started {session.address} in tmux session {name} (attach: tmux attach -t {name}, "
                    f"stop: one-conv live stop {session.address} --yes)")
 
-    def _spawn_on(node, create, harness, harness_args, cwd, text, mode, tmux_session, swarm_id, timeout, as_json, yes,
+    def _spawn_on(node, create, harness, harness_args, cwd, text, mode, tmux_session, swarm_id, role, timeout, as_json, yes,
                   sender):
         """`live spawn --on NODE`: the machine made ready, the commit sent, the agent started there."""
         if not spawn_remote.own_node():
@@ -936,12 +990,11 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             return
         if dirty:
             click.echo(_left_behind(dirty), err=True)
-        if swarm_id is None:
-            swarm_id = swarm.swarm_of(sender.address, spawn.load_registry()) if sender else ""
         there = spawn_remote.prepare([node], cwd, create, {node: harness}, lambda line: click.echo(line, err=True))[node]
         if isinstance(there, Exception):
             raise click.ClickException(str(there))
         row = _start_on(node, harness, harness_args, text, there, mode, by, swarm_id, name, timeout)
+        spawn.give_role(row.tmux, role)
         if as_json:
             click.echo(json.dumps({"harness": harness, "address": row.address, "node": node, "cwd": there, "tmux": row.tmux}))
             return

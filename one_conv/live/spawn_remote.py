@@ -104,6 +104,8 @@ class Look:
     spent: float | None = None
     # Only its model's own limit did.
     model_only: bool = False
+    # A turn runs.
+    busy: bool = False
 
 
 def look(name: str, lines: int = SCREEN_LINES, harness: str = "", address: str = "") -> Look:
@@ -114,7 +116,8 @@ def look(name: str, lines: int = SCREEN_LINES, harness: str = "", address: str =
     shown = "\n".join(line[:LINE_CHARS] for line in text.splitlines()[-lines:]) if lines else ""
     credit = spent.of(harness, address, text) if harness else None
     return Look(True, spawn.attached(name), shown, hashlib.sha1(text.encode()).hexdigest(), spawn.waits_on_prompt(text),
-                spawn.turn_trouble(harness, text), credit and credit.until, bool(credit and credit.model_only))
+                spawn.turn_trouble(harness, text), credit and credit.until, bool(credit and credit.model_only),
+                spawn.turn_runs(text))
 
 
 # --- on the machine the agents run on -------------------------------------------------------------
@@ -268,11 +271,29 @@ def _describe(row: spawn.Spawned, node: str, lines: int) -> dict:
             "by": row.by, "started": row.started, "swarm": row.swarm, "running": seen.running, "attached": seen.attached,
             "screen": seen.screen, "mark": seen.mark, "prompt": seen.prompt, "model": row.model,
             "relieved_by": qualify(row.relieved_by, node), "relieves": qualify(row.relieves, node),
-            "spent": seen.spent, "model_only": seen.model_only,
+            "spent": seen.spent, "model_only": seen.model_only, "busy": seen.busy,
             "trouble": seen.trouble.replace("on this machine", f"on {node}")}
 
 
+def described(tokens: bool = False) -> list[dict]:
+    """Every agent this machine tracks, as `live org` draws it: what is empty is left out, since answers are bounded."""
+    from .swarm_history import tokens_of
+    registry, node = spawn.load_registry(), own_node()
+    spawn.claim_addresses(registry, router.list_all)
+    found = []
+    for row in registry.values():
+        told = {**_describe(row, node, 0), "by": qualify(row.by, node), "lead": row.lead, "role": row.role, "paused": row.paused}
+        if tokens and row.address and not split(row.tmux)[0]:
+            told["tokens"] = tokens_of(row.address)
+        # A refusal that named no reset is a 0 that says something.
+        found.append({key: value for key, value in told.items()
+                      if (value or (key == "spent" and value is not None)) and key not in ("mark", "cwd")})
+    return found
+
+
 def _list(request: dict, sender: str) -> dict:
+    if request.get("org"):
+        return {"node": own_node(), "rows": described(bool(request.get("tokens")))}
     swarm_id = str(request.get("swarm") or "")
     lines = max(0, min(int(request.get("lines") or 0), LISTED_LINES))
     if request.get("active"):

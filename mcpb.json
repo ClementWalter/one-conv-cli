@@ -105,6 +105,7 @@
     "live install",
     "live spawn",
     "live swarm",
+    "live org",
     "live subs",
     "live checks",
     "live code send",

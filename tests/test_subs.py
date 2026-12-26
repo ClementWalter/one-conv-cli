@@ -88,6 +88,16 @@ def test_agy_state(answer, state):
     assert subs.parse_agy(answer, NOW).state == state
 
 
+def test_agy_without_a_login_is_never_asked_for_its_usage():
+    asked = []
+    subs.read_agy(0, run=lambda command: asked.append(command) or "{}", logged_in=lambda tool: False)
+    assert asked == []
+
+
+def test_agy_without_a_login_is_signed_out():
+    assert subs.read_agy(0, run=lambda command: "{}", logged_in=lambda tool: False).state == subs.SIGNED_OUT
+
+
 def omp_usage(provider, used):
     return {"reports": [{"provider": provider, "metadata": {"accountId": "acct"}, "limits": [
         {"label": "week", "amount": {"usedFraction": used}, "window": {"resetsAt": (NOW + 60) * 1000}}]}]}

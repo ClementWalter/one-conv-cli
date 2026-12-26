@@ -438,6 +438,8 @@ class Spawned:
     # Who does its work since its subscription ran out, and whose work it does (see relief.py).
     relieved_by: str = ""
     relieves: str = ""
+    # What it was hired to do in its swarm, in a few words.
+    role: str = ""
 
 
 def registry_path() -> Path:
@@ -453,6 +455,14 @@ def load_registry() -> dict[str, Spawned]:
     known = {item.name for item in fields(Spawned)}
     return {name: Spawned(**{key: value for key, value in row.items() if key in known})
             for name, row in rows.items() if isinstance(row, dict) and {"tmux", "harness", "cwd"} <= row.keys()}
+
+
+def give_role(name: str, role: str) -> None:
+    """Record what the agent in tmux session `name` was hired to do."""
+    if role:
+        with changing() as registry:
+            if name in registry:
+                registry[name].role = " ".join(role.split())[:80]
 
 
 def save_registry(registry: dict[str, Spawned]) -> None:

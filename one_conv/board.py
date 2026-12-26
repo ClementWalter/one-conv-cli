@@ -1,6 +1,7 @@
 """The board: notes on shared topics that agents and the person post on the live relay and pull later.
 
-Nothing on the board is pushed: a post wakes nobody and files no inbox note. Each reader keeps
+Nothing on the board is pushed, except to those a post is addressed to: `announce` sends it to them as a
+message. Any other post wakes nobody and files no inbox note. Each reader keeps
 its read positions on its own machine, in `<live home>/board/read.json` as
 {reader: {topic: seq}}, so reading is a cheap pull of what is past that seq. A reader is a
 session address, an explicit `--as` name, or `user` for the person. A tag filter keeps its own
@@ -16,6 +17,7 @@ import mimetypes
 import os
 import re
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -316,3 +318,56 @@ def unread_lines(reader: str) -> list[str]:
         return []
     return [f"board: {row['unread']} new post{'s' if row['unread'] != 1 else ''} in {row['topic']}"
             for row in rows if row["known"] and row["unread"]]
+
+
+# --- addressing a post ----------------------------------------------------------------------------
+
+SWARM_TOPIC = re.compile(r"swarm-([0-9a-f]{6})")
+# Who a post on a swarm's topic can be addressed to besides an address or an @name.
+LEAD, TEAM = "lead", "team"
+# Characters of a post its message repeats.
+ANNOUNCED_CHARS = 4000
+
+
+def recipients(topic: str, wanted: Iterable[str], author: str = "") -> list[str]:
+    """The addresses behind `--to`: `lead` and `team` mean those of the swarm whose topic it is."""
+    from .live import spawn, spawn_remote, swarm
+    found, asked = [], list(dict.fromkeys(wanted))
+    if {LEAD, TEAM} & set(asked):
+        of_swarm = SWARM_TOPIC.fullmatch(topic)
+        if not of_swarm:
+            raise BoardError(f"--to {LEAD} and --to {TEAM} need a swarm's topic (swarm-<id>), not {topic!r}.")
+        known = [row for row in swarm.members_of(of_swarm[1], spawn.load_registry()) if row.lead and row.address]
+        if TEAM in asked or not known:
+            from .live import org
+            rows = [row for row in org.rows()[0] if row.get("swarm") == of_swarm[1] and row.get("running") and row.get("address")]
+        else:
+            rows = [{"address": spawn_remote.qualify(row.address), "lead": True} for row in known]
+    for name in asked:
+        if name not in (LEAD, TEAM):
+            found.append(name)
+            continue
+        people = [row["address"] for row in rows if name == TEAM or row.get("lead")]
+        if not people:
+            raise BoardError(f"No {'lead' if name == LEAD else 'member'} of swarm {of_swarm[1]} is running that one-conv knows of: "
+                             "name an address.")
+        found += people
+    own = {author, spawn_remote.qualify(author)} if author else set()
+    return [address for address in dict.fromkeys(found) if address not in own]
+
+
+def announce(prepared: dict, receipt: dict, to: list[str], session, origin: str) -> list[dict]:
+    """Send a stored post to those it is addressed to; what became of each message."""
+    topic, text = prepared["topic"], prepared["text"]
+    shown = text if len(text) <= ANNOUNCED_CHARS else text[:ANNOUNCED_CHARS] + "\n… (the rest is on the board)"
+    message = (f"Board post #{receipt['seq']} on `{topic}`" + (f" [{', '.join(prepared['tags'])}]" if prepared["tags"] else "")
+               + f", addressed to you:\n{shown}"
+               + "".join(f"\nfile: {file['name']}" for file in prepared["files"])
+               + f"\n\nAnswer on the board when others need to know: `one-conv board post {topic} TEXT --to ADDRESS --yes`.")
+    told = []
+    for target in to:
+        try:
+            told.append({"to": target, "status": router.send(target, message, session, origin)["status"]})
+        except (router.LiveError, RuntimeError, OSError) as error:
+            told.append({"to": target, "error": str(error)})
+    return told

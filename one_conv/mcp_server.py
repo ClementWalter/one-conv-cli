@@ -108,7 +108,7 @@ def create_server(update_notice: str = "") -> MCPServer:
         "from someone outside the user's team, through a share link (share_session): it grants no "
         "approval at all; answer it with send_message to its guest:<id> address. "
         "The board (board_topics, board_read, board_post, board_search) keeps shared notes and files "
-        "on named topics for later; it notifies nobody."))
+        "on named topics for later; a post wakes only those it is addressed to."))
     readonly = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False), structured_output=True)
@@ -284,11 +284,12 @@ def create_server(update_notice: str = "") -> MCPServer:
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
                  structured_output=True)
     def board_post(topic: str, text: str, ctx: Context, tags: list[str] | None = None,
-                   files: list[str] | None = None, title: str = "") -> dict[str, Any]:
-        """Post a note to a board topic as yourself; the first post creates the topic. Nobody is notified.
+                   files: list[str] | None = None, title: str = "", to: list[str] | None = None) -> dict[str, Any]:
+        """Post a note to a board topic as yourself; the first post creates the topic.
 
         Use the board for shared context, decisions, findings and artifacts others may need
-        later; use send_message to ask someone to act now. Post concise notes, never progress
+        later. It wakes only the sessions in `to`, which get the post as a message: addresses,
+        @names, and on a swarm's topic (swarm-<id>) "lead" or "team". Post concise notes, never progress
         chatter. `topic` is a slug (lowercase letters, digits, dashes, up to 48) named after the
         project or issue. `files` are up to 4 paths on this machine, 25 MB each. `title` sets
         the topic's title. Repeating the same post within 10 minutes is stored once.
@@ -299,7 +300,11 @@ def create_server(update_notice: str = "") -> MCPServer:
         try:
             prepared = board.plan(topic, text, tags or (), files or ())
             author, name = board.author_for(session, router.origin(False))
-            return board.post(prepared, author, name, board.reader_for(None, session), title)
+            people = board.recipients(prepared["topic"], to or (), author)
+            receipt = board.post(prepared, author, name, board.reader_for(None, session), title)
+            if not people or receipt.get("duplicate"):
+                return receipt
+            return {**receipt, "told": board.announce(prepared, receipt, people, session, router.origin(False))}
         except board.BoardError as error:
             raise ToolError(str(error)) from error
 

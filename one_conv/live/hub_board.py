@@ -2,7 +2,7 @@
 
 A topic is a slug someone chose; it exists from its first post. A post is kept once under its
 client-chosen id with a digest of its payload, so a retry returns the first receipt and a
-different payload under the same id is a conflict. Posting wakes nobody: readers pull, and each
+different payload under the same id is a conflict. The relay wakes nobody: readers pull, and each
 reader keeps its own read position on its own machine.
 
 A file is uploaded on its own first (POST /v1/board/<topic>/files, the raw bytes), then named

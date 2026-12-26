@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import click
 
-from . import (agy, box, cursor, held, hubclient, names, nodes, remote, router, share, spawn, spawn_remote, swarm, swarm_control,
+from . import (agy, box, cursor, harnesses, held, hubclient, names, nodes, relief, remote, router, share, spawn, spawn_remote, swarm, swarm_control,
                swarm_watch)
 from . import attach as attacher
 from .. import cloud_send
@@ -479,16 +479,43 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         for name, address, place in table:
             click.echo(f"{name:<{name_width}}  {address:<{address_width}}  {place}")
 
-    @live.command("install", context_settings=HELP, epilog=examples('one-conv live install', 'one-conv live install --yes', 'one-conv live install --harness omp --yes'))
-    @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness.")
+    @live.command("install", context_settings=HELP, epilog=examples('one-conv live install', 'one-conv live install --yes', 'one-conv live install --harness agy --yes', 'one-conv live install --harness agy --on NODE --yes'))
+    @click.option("--harness", type=click.Choice(HARNESSES), help="Only this harness. It is installed first when it is missing.")
+    @click.option("--on", "node", metavar="NODE", help="Do it on another relay machine that accepts teleports; needs --harness.")
     @click.option("--yes", is_flag=True, help="Apply the missing steps. Without it, only lists them.")
-    def install_command(harness, yes):
+    @click.option("--json", "as_json", is_flag=True, help="With --harness and --yes: emit {harness, done, login} as JSON.")
+    def install_command(harness, node, yes, as_json):
         """Register the MCP server, omp extension, Cursor hook and agy hooks that live relaying needs.
+
+        A harness named with --harness is installed with its official installer when it is missing.
+        Its login stays yours: the command to run is printed.
 
         These reach sessions on this machine. Reaching other machines also needs the bridge:
         `live join` with an invite from a connected machine, or `live serve --hub ...`.
         """
         from . import bridge
+        if (node or as_json) and not harness:
+            raise click.UsageError("--on and --json need --harness.")
+        if as_json and not yes:
+            raise click.UsageError("--json needs --yes.")
+        if harness and (yes or node):
+            here = f" on {node}" if node else ""
+            if not yes:
+                click.echo(f"would install {harness}{here} if it is missing, and connect it to one-conv. Re-run with --yes.")
+                return
+            try:
+                result = (remote.call(node, "harness-install", timeout=harnesses.INSTALL_SECONDS, harness=harness) if node
+                          else harnesses.set_up(harness, launcher))
+            except (harnesses.InstallError, remote.Refused, remote.Unreachable) as error:
+                raise click.ClickException(f"{harness}{here}: {error}") from None
+            if as_json:
+                click.echo(json.dumps(result))
+                return
+            for line in result["done"] or [f"{harness} was already installed and connected{here}"]:
+                click.echo(f"  {line}")
+            if result["login"]:
+                click.echo(f"{harness} has no login{here}. Only you can log it in: run `{result['login']}` in a terminal{here or ' here'}.")
+            return
         steps = [step for step in installer.plan(launcher) if harness in (None, step.harness)]
         for step in steps:
             if not step.available():
@@ -565,6 +592,9 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
                   help="A member; repeat for several, the same harness with several models included. "
                        "@NODE starts it on another machine of the relay, in a checkout of --cwd's commit. "
                        "Default: one of each installed harness (claude, codex, cursor, omp, agy).")
+    @click.option("--backup", "backups", multiple=True, metavar="HARNESS[:MODEL]",
+                  help="Who takes over from a member whose subscription runs out; repeat in order of preference, `none` for "
+                       "nobody. Default: the members' own kinds, then any installed harness that has credit.")
     @click.option("--create", is_flag=True, help="Rent as new boxes the NODEs that are not on the relay.")
     @click.option("--prompt-file", type=click.File("r"),
                   help="Replace the swarm prompt; `{goal}` marks where the goal goes, else it is appended.")
@@ -578,7 +608,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
     @click.option("--timeout", default=120.0, show_default=True, help="Seconds to wait for each member to register.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
     @click.option("--yes", is_flag=True, help="Start the swarm. Without it, only prints the members and a brief.")
-    def swarm_command(goal, goal_file, agents, create, prompt_file, show_prompt, lead, cwd, mode, timeout, as_json, yes):
+    def swarm_command(goal, goal_file, agents, backups, create, prompt_file, show_prompt, lead, cwd, mode, timeout, as_json, yes):
         """Start a team of agents, one per harness and model, that work on GOAL until they agree it is done.
 
         Each member is a `live spawn` agent briefed with the swarm prompt (`--show-prompt`):
@@ -596,6 +626,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             raise click.UsageError("Give the swarm a GOAL, or --goal-file.")
         try:
             members = [swarm.parse_member(spec) for spec in agents] or swarm.installed()
+            swarm.parse_backups(backups)
         except ValueError as error:
             raise click.UsageError(str(error)) from None
         if not members:
@@ -612,6 +643,14 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             raise click.UsageError("--create rents the machines named with @NODE.")
         if away and not home:
             raise click.ClickException("@NODE needs the relay: join one with `one-conv live join`.")
+        leader = members[lead - 1]
+        members, staffing = relief.staffed(members, {"": spawn_remote.subscriptions()}, swarm.parse_backups(backups), bool(agents))
+        if not members:
+            raise click.ClickException("No installed harness can work now: " + "; ".join(staffing) + ".")
+        if not agents:
+            lead = members.index(leader) + 1 if leader in members else 1
+        for line in staffing:
+            click.echo(line, err=True)
         try:
             commit, dirty = spawn_remote.commit_of(cwd) if away else ("", 0)
         except ValueError as error:
@@ -620,7 +659,10 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         by = (spawn_remote.qualify(sender.address) if away else sender.address) if sender else ""
         initiator = by if sender and not sender.id.startswith("?") else None
         swarm_id, boxes = swarm.new_id(), _rentable(bool(away))
-        plans = [(index, member, swarm.tmux_name(swarm_id, index, member)) for index, member in enumerate(members, 1)]
+
+        def planned():
+            return [(index, member, swarm.tmux_name(swarm_id, index, member)) for index, member in enumerate(members, 1)]
+        plans = planned()
 
         def brief_of(index, folder):
             return swarm.brief(prompt, text.strip(), swarm_id, index, members, initiator, folder, lead, mode, home, boxes)
@@ -671,6 +713,13 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         folders = spawn_remote.prepare(away, cwd, create, harnesses, lambda line: click.echo(line, err=True)) if away else {}
         if away:
             # A machine that was off answers now that it is on.
+            asked = [node for node in away if not isinstance(folders[node], Exception)]
+            with ThreadPoolExecutor(max_workers=len(away)) as pool:
+                known = dict(zip(asked, pool.map(spawn_remote.subscriptions, asked), strict=True))
+            members, staffing = relief.staffed(members, known, swarm.parse_backups(backups), chosen=True)
+            for line in staffing:
+                click.echo(line, err=True)
+            plans = planned()
             refuse_unaccepted(ask=True)
 
         def start_one(index, member, name):
@@ -713,7 +762,7 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         acting_lead = lead if any(index == lead for index, *_ in started) else started[0][0]
         swarm.make_lead(swarm_id, next(name for index, _, _, name in started if index == acting_lead))
         try:
-            swarm_watch.start(swarm_id, mode)
+            swarm_watch.start(swarm_id, mode, backups)
         except (RuntimeError, OSError) as error:
             click.echo(f"swarm {swarm_id} runs unwatched: {error}", err=True)
         message = swarm.roster(swarm_id, [(index, member, address) for index, member, address, _ in started],
@@ -741,13 +790,45 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         if failed:
             raise SystemExit(1)
 
+    @live.command("subs", context_settings=HELP,
+                  epilog=examples("one-conv live subs", "one-conv live subs --all", "one-conv live subs --on build-1 --json"))
+    @click.option("--on", "node", metavar="NODE", help="Another machine of the relay instead of this one.")
+    @click.option("--all", "everywhere", is_flag=True, help="This machine and every other one online on the relay.")
+    @click.option("--refresh", is_flag=True, help="Ask the harnesses again instead of taking a reading of the last 10 minutes.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    def subs_command(node, everywhere, refresh, as_json):
+        """Show what is left of the subscription behind each coding tool, and when it starts over.
+
+        Read from the tools themselves, for no token. Cursor tells only whether it is logged in.
+        ACCOUNT is the same on two lines that draw on one subscription: they run out together.
+        """
+        from . import subs
+        own = spawn_remote.own_node()
+        away = [node] if node and node != own else []
+        if everywhere:
+            hub = hubclient.configured()
+            away = [row["node"] for row in nodes.listed(hub) if row.get("online") and row["node"] != own] if hub else []
+        with ThreadPoolExecutor(max_workers=len(away) + 1) as pool:
+            there = {name: pool.submit(spawn_remote.subscriptions, name) for name in away}
+            found = {} if node and away and not everywhere else {own or "this machine": subs.here(0 if refresh else subs.FRESH_SECONDS)}
+            found |= {name: answer.result() for name, answer in there.items()}
+        if as_json:
+            click.echo(json.dumps({name: [dataclasses.asdict(sub) for sub in known] for name, known in found.items()}))
+            return
+        for name, known in found.items():
+            click.echo(name + ("" if known else ": no answer, or a version of one-conv that cannot tell"))
+            for sub in known:
+                scoped = [f"{w.scope} {w.used:.0f}% of its {w.name}" for w in sub.windows if w.scope]
+                click.echo(f"  {sub.account or '-':<8}  {subs.describe(sub)}" + (f"  [{'; '.join(scoped)}]" if scoped else ""))
+
     @live.command("swarm-watch", context_settings=HELP, hidden=True)
     @click.argument("swarm_id")
+    @click.option("--backup", "backups", multiple=True, metavar="HARNESS[:MODEL]", help="As in `live swarm`.")
     @click.option("--mode", type=click.Choice(spawn.MODES), default="yolo", show_default=True,
                   help="Mode the swarm runs in; in `ask` its prompts are left to you.")
-    def swarm_watch_command(swarm_id, mode):
+    def swarm_watch_command(swarm_id, backups, mode):
         """Watch a swarm until its last member stops; `live swarm` starts this for every swarm."""
-        swarm_watch.run(swarm_id, mode)
+        swarm_watch.run(swarm_id, mode, swarm.parse_backups(backups))
 
     @live.command("spawn", context_settings={**HELP, "ignore_unknown_options": True},
                   epilog=examples("one-conv live spawn codex --cwd ../review --brief-file brief.md --yes",

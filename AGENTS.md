@@ -318,7 +318,9 @@ Claude Code in `yolo` mode needs your consent once per machine. Until you give i
 | Codex | `-c mcp_servers.one-conv.tools.<tool>.approval_mode="approve"` | Trusted for this run via `-c projects=...` |
 | Cursor | `Mcp(one-conv:<tool>)` in `~/.cursor/cli-config.json` (written by `live install`) | `--trust` |
 | Oh My Pi | Not pre-approved; own settings apply | Decided by Oh My Pi |
-| `agy` | Not pre-approved; own settings apply | Decided by `agy`; started with `--csrf_token` like `live agy` |
+| `agy` | `--settings`, for this session only; your own rules still apply | Trusted for this session via `--settings`; started with `--csrf_token` like `live agy` |
+
+An organization can restrict `agy`: `--mode yolo` then behaves like `auto`, and `agy` still asks before some actions.
 
 When Codex asks to review new or changed hooks, `live spawn` answers "Continue without trusting" so hooks stay off. Trust them interactively in `codex` if spawned agents should run them.
 
@@ -358,10 +360,44 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 | A lead that ended or ignores the wake-up | Makes the first working member the lead and tells the team |
 | A member whose machine has not answered for 5 minutes | Tells the lead to repair the box before replacing anyone |
 | A member that cannot take a turn because its login or its model is refused | Tells the lead why and what cures it |
+| A member whose subscription ran out of credit | Has an agent on another subscription [take over](#when-a-subscription-runs-out) |
+| A subscription at 90% of a limit | Tells the lead once, with what the others have left |
+| Every member without credit | Tells you once, then wakes them when a limit starts over |
 | A lead whose machine has not answered for 20 minutes | Makes a member whose machine answers the lead, and tells the old lead once it is back |
 | No working member left | Tells the initiator, the only message it ever gets from the watcher |
 
 With `--mode ask`, prompts are yours to answer, so the watcher leaves them open.
+
+### When a subscription runs out
+
+```bash
+one-conv live subs                 # what each coding tool has left on this machine
+one-conv live subs --all           # on every machine of the relay
+one-conv live subs --on build-1 --json
+one-conv live swarm 'port the parser' --agent claude:opus --backup agy --backup codex --yes
+```
+
+`live subs` costs no tokens. It asks each tool itself, at most every 10 minutes (`--refresh` asks now): Claude Code, Codex, `agy` and Oh My Pi report the share of each limit used and when it starts over. Cursor only says whether somebody is logged in. The 8 characters in front name the account: two tools with the same ones share one limit.
+
+`live swarm` checks this before it starts. A default member that has no credit or no login is left out. One you named with `--agent` is replaced on the same machine, and the command says so.
+
+When a member runs out in the middle of its work, the watcher starts another agent within a minute or two, without the lead:
+
+- The successor runs on the first `--backup HARNESS[:MODEL]` that has credit. Without `--backup`, that is the swarm's own lineup, then any installed tool. `--backup none` turns takeovers off.
+- It works in the same folder, uncommitted files included. It gets its predecessor's brief and is told to read its conversation first. Its tmux session is `<old name>-by-<tool>`.
+- Messages to the predecessor reach the successor, from every machine whose `one-conv` is recent enough. A successor of the lead leads.
+- If nobody on that machine can take over, the work moves to another relay machine, in a checkout with the uncommitted files. That only works for members on the watcher's machine.
+- Nobody takes over when the credit is back within 10 minutes.
+- Once its credit is back, the predecessor is woken, gets its own messages again, and is free for other work.
+
+A takeover needs a second coding tool, installed and logged in, on the machine. To add one:
+
+```bash
+one-conv live install --harness agy --yes                  # here
+one-conv live install --harness agy --on build-1 --yes     # on another relay machine
+```
+
+That runs the tool's official installer when it is missing, connects it to `one-conv`, and prints the login command if one is needed. Only you can log in. The other machine must run its bridge with `--accept-teleport`.
 
 ### Pausing or stopping a swarm
 
@@ -547,7 +583,7 @@ Agents call MCP `teleport` (`check_only=true` first).
 2. **Check.** Target's bridge checks each item (`ok`, `missing`, `unknown`), including repository match by normalized remote URL under project roots and commit fetchability.
 3. **Provisioning brief.** Gaps never block a move. Both machines save `<live dir>/teleport-briefs/<id>.md` explaining why each missing item is needed and how to install or configure it (Homebrew, `uv tool`, `pipx`, `npm -g`, `cargo install`, `go install`, git checkout, Linux equivalents, redacted MCP config with `<set me>`, skill remote, clone command, and login commands). Secrets are never read or copied.
 4. **Snapshot.** Commits uncommitted and untracked files (outside `.gitignore`) as `wip(teleport): <id>` in a temporary index with no hooks and pushes with unpushed commits to `teleport/<id>`, leaving your working tree, index, and branch untouched. Secret-like files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*.json`, `*.p12`) and files over 10 MB stay behind and are listed in the brief.
-5. **Move.** Syncs the session to the archive. Target installs missing Claude Code or Codex via `npm`, clones missing repos, and checks out the commit (reusing a clean clone already at that commit, otherwise creating a worktree under `~/worktrees/<repo>/teleport-<id>` without touching existing checkouts). Starts the same coding tool in tmux with the same model, approvals mode (or `--mode`), and conversation brief, moving `@name` over.
+5. **Move.** Syncs the session to the archive. Target installs a missing coding tool (Claude Code and Codex via `npm`, the others with their official installer), clones missing repos, and checks out the commit (reusing a clean clone already at that commit, otherwise creating a worktree under `~/worktrees/<repo>/teleport-<id>` without touching existing checkouts). Starts the same coding tool in tmux with the same model, approvals mode (or `--mode`), and conversation brief, moving `@name` over.
 6. **Confirm and provision.** Continuation sends `teleported: now NODE/<tool>:id in DIR at BRANCH@SHA; continuing from: ...`, runs Step 0 from the brief, sends one `user` note (tag `teleport`) for human-only logins or secrets, and resumes the task. Origin stops working on the task.
 
 Blockers are missing `tmux`, an un-auto-installable coding tool, or a `--cwd` in another repository (unless `--force`).
@@ -606,7 +642,9 @@ A swarm runs in `yolo` mode by default. A rented box takes over the answer you g
 
 #### Agent logins on a box
 
-A new box has no Claude Code or Codex login. Give it tokens as `op://` references to 1Password: the machine that manages the box reads the values with `op` and sends them over ssh stdin into the box's tmux server, so no file holds them. They last until the VM or that tmux server restarts, and the next `box start` or `spawn --on` sends them again. Codex would save them in its shell snapshots, so `one-conv` lists their names under `shell_environment_policy.exclude` in the box's `~/.codex/config.toml`.
+A new box gets Claude Code and Codex, and `agy` and Cursor as spare tools. It has no login for any of them. `box create` lists the missing ones with the command to run.
+
+Claude Code and Codex can log in with a token. Give it tokens as `op://` references to 1Password: the machine that manages the box reads the values with `op` and sends them over ssh stdin into the box's tmux server, so no file holds them. They last until the VM or that tmux server restarts, and the next `box start` or `spawn --on` sends them again. Codex would save them in its shell snapshots, so `one-conv` lists their names under `shell_environment_policy.exclude` in the box's `~/.codex/config.toml`.
 
 Create each token once, for all your boxes:
 

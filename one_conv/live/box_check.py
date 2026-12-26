@@ -113,6 +113,7 @@ def login_failure(node: str, harness: str, references: dict[str, str], detail: s
     renew = {
         "CLAUDE_CODE_OAUTH_TOKEN": "run `claude setup-token` in your own terminal",
         "ANTHROPIC_API_KEY": "create a new API key in the Claude Console",
+        "CURSOR_API_KEY": "create an API key in the Cursor dashboard",
         "CODEX_ACCESS_TOKEN": "create a Codex access token in ChatGPT Admin > Access tokens",
     }
     fixes = []
@@ -228,7 +229,7 @@ class Checker:
     """One run against `node`; `link` is remote.py, `item` the registered box when this machine manages it."""
 
     def __init__(self, node: str, link, caller: CallerProbe, item: box.Box | None = None, peer: str = "",
-                 harnesses: tuple[str, ...] = tuple(box_create.LOGINS), cwd: str = "", commit: str = "",
+                 harnesses: tuple[str, ...] = ("claude", "codex"), cwd: str = "", commit: str = "",
                  identity: str = "", digest: str = "", fresh_reboot: bool = False,
                  read: Callable[[str], str] = lambda address: "", say: Callable[[str], None] = lambda line: None,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,

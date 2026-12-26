@@ -1137,3 +1137,24 @@ def test_spawn_names_the_missing_login_of_an_agent_that_never_registers(started,
     result = CliRunner().invoke(build_live_group(["one-conv"]),
                                 ["spawn", "codex", "--cwd", str(tmp_path), "--brief", "b", "--timeout", "0", "--yes"])
     assert "it has no login (codex login --device-auth)" in result.output
+
+
+@pytest.fixture
+def agy_rules(tmp_path, monkeypatch):
+    """What agy is told for a session in /w, when the user's own settings deny a tool and trust a folder."""
+    (tmp_path / "settings.json").write_text(json.dumps({"permissions": {"deny": ["mcp(x/y)"]}, "trustedWorkspaces": ["/mine"]}))
+    monkeypatch.setenv("ONE_CONV_AGY_HOME", str(tmp_path))
+    argv = spawn.launch("agy", "brief", "/w", []).argv
+    return json.loads(argv[argv.index("--settings") + 1])
+
+
+def test_agy_trusts_the_folder_it_is_started_in(agy_rules):
+    assert "/w" in agy_rules["trustedWorkspaces"]
+
+
+def test_agy_may_call_the_one_conv_tools(agy_rules):
+    assert "mcp(one-conv/send_message)" in agy_rules["permissions"]["allow"]
+
+
+def test_agy_keeps_the_users_own_denials(agy_rules):
+    assert agy_rules["permissions"]["deny"] == ["mcp(x/y)"]

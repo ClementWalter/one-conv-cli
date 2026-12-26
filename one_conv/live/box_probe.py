@@ -346,7 +346,7 @@ def start_agent(harness: str) -> dict:
     name = "check-agent-" + uuid.uuid4().hex[:12]
     folder = check_folder() / name
     folder.mkdir()
-    command = spawn.launch(harness, AGENT_BRIEF, str(folder), AGENT_ARGS[harness], "ask")
+    command = spawn.launch(harness, AGENT_BRIEF, str(folder), AGENT_ARGS.get(harness, []), "ask")
     try:
         row, session = spawn.start_agent(harness, command, str(folder), name, 120, exact_name=True)
     except spawn.NoLogin:

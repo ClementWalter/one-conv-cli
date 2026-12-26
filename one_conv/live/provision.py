@@ -19,14 +19,13 @@ without a harness it can install, or with a --cwd that is another repository (un
 import json
 import logging
 import os
-import shlex
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import names, router, spawn
+from . import harnesses, names, router, spawn
 from .inventory import remote_key
 from .model import live_home
 
@@ -45,8 +44,6 @@ DEFAULT_WORKTREES = "~/worktrees"
 ROOT_DEPTH = 2
 SKIPPED_DIRS = frozenset({"node_modules", "Library", "target", "build", "dist", "venv", ".venv"})
 HARNESS_BINARY = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "omp", "agy": "agy"}
-# Harnesses the bridge installs itself when missing: npm needs no prompt for them.
-NPM_HARNESS = {"claude": "@anthropic-ai/claude-code", "codex": "@openai/codex"}
 # A request older than this when the bridge sees it is refused: its sender has stopped waiting.
 REQUEST_TTL = 60.0
 SPAWN_TIMEOUT = 150.0
@@ -273,20 +270,13 @@ def clone_target(repo: dict, settings: dict) -> Path:
     return root / (Path(repo.get("key") or repo.get("root") or "repo").name or "repo")
 
 
-def harness_install(harness: str) -> str:
-    """The command that installs `harness` here without a prompt, or '' when there is none."""
-    package = NPM_HARNESS.get(harness)
-    return f"npm install -g {package}" if package and shutil.which("npm") else ""
-
-
 def probe(inventory: dict, settings: dict, cwd: str | None = None, fetch_ref: str = "") -> dict:
     """Each item of the origin's inventory as ok / missing / unknown on this machine, with this machine's platform."""
     harness = str(inventory.get("harness") or "")
     status, version = harness_version(harness)
     harness_row = row("harness", harness, status, version)
-    if status == "missing" and harness_install(harness):
-        harness_row.update(install=harness_install(harness),
-                           detail=f"{version}; the teleport installs it with `{harness_install(harness)}`")
+    if status == "missing" and (command := harnesses.install_command(harness)):
+        harness_row.update(install=command, detail=f"{version}; the teleport installs it with `{command}`")
     rows = [harness_row, row("tmux", "tmux", "ok" if shutil.which("tmux") else "missing")]
     folder, located = locate(inventory, settings, cwd)
     rows += located
@@ -419,19 +409,11 @@ def _harness_args(harness: str, model: str) -> list[str]:
 
 def ensure_harness(harness: str, node: str) -> str:
     """Install the harness when it is missing and installs without a prompt; returns what was done ('' if nothing)."""
-    if shutil.which(HARNESS_BINARY[harness]):
-        return ""
-    command = harness_install(harness)
-    if not command:
-        raise ProvisionError(f"`{HARNESS_BINARY[harness]}` is not installed on {node} and cannot be installed without "
-                             "a person: see the provisioning brief")
     try:
-        result = subprocess.run(shlex.split(command), capture_output=True, text=True, timeout=600, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise ProvisionError(f"`{command}` failed on {node}: {error}") from None
-    if result.returncode or not shutil.which(HARNESS_BINARY[harness]):
-        raise ProvisionError(f"`{command}` failed on {node}: {(result.stderr or result.stdout).strip()[-500:]}")
-    return f"installed {harness} with `{command}`"
+        command = harnesses.install(harness)
+    except harnesses.InstallError as error:
+        raise ProvisionError(f"on {node}: {error}") from None
+    return f"installed {harness} with `{command}`" if command else ""
 
 
 def place_session(request: dict, settings: dict, short: str) -> dict:

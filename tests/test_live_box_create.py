@@ -480,7 +480,7 @@ def test_one_conv_on_the_box_is_checked_out_at_the_callers_commit():
 
 def test_a_rejected_token_is_reported_as_a_missing_login(monkeypatch):
     item = box.Box("review-1", "coder", "me/review-1", "", env={"CODEX_ACCESS_TOKEN": REFERENCE})
-    monkeypatch.setattr(box, "run_on", lambda item, command, timeout: done(code="codex" in command and 1))
+    monkeypatch.setattr(box, "run_on", lambda item, command, timeout: done("codex\n"))
     assert box_create.missing_logins(item) == {"codex": "codex login --device-auth"}
 
 

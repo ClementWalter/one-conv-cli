@@ -8,7 +8,7 @@ import uuid
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import router, spawn, spawn_remote, swarm, swarm_watch
+from one_conv.live import remote, router, spawn, spawn_remote, swarm, swarm_watch
 from one_conv.live.cli import build_live_group
 from one_conv.live.model import LiveSession
 
@@ -24,6 +24,28 @@ class StubTerminal:
     def __init__(self):
         self.screens, self.pressed, self.attachments, self.cut, self.active, self.troubles = {}, [], set(), set(), [], {}
         self.paused = False
+        self.spent, self.subs, self.heirs, self.asked, self.reinstated = {}, [], [], [], []
+
+    def subscriptions(self, node):
+        return self.subs
+
+    def relieve(self, row, facts, backups, mode, until, model_only):
+        self.asked.append((row.tmux, facts, backups))
+        if not self.heirs:
+            raise remote.Refused("agy: not logged in")
+        harness = self.heirs.pop(0)
+        heir = spawn.Spawned(f"{row.tmux}-by-{harness}", harness, row.cwd, f"{harness}:{row.tmux}", row.by, 9.0, swarm=facts.swarm_id)
+        spawn.record(heir)
+        self.screens[heir.tmux] = IDLE
+        with spawn.changing() as registry:
+            registry[row.tmux].relieved_by = heir.address
+        return heir
+
+    def reinstate(self, row):
+        self.reinstated.append(row.tmux)
+        with spawn.changing() as registry:
+            registry[row.tmux].relieved_by = ""
+        return True
 
     def keep_paused(self, swarm_id):
         return self.paused
@@ -33,7 +55,8 @@ class StubTerminal:
         rows = swarm.members_of(swarm_id, spawn.load_registry())
         return rows, {row.tmux: None if row.tmux in self.cut else spawn_remote.Look(
             row.tmux in self.screens, row.tmux in self.attachments, self.screens.get(row.tmux, ""),
-            prompt=spawn.waits_on_prompt(self.screens.get(row.tmux, "")), trouble=self.troubles.get(row.tmux, ""))
+            prompt=spawn.waits_on_prompt(self.screens.get(row.tmux, "")), trouble=self.troubles.get(row.tmux, ""),
+            spent=self.spent.get(row.tmux))
             for row in rows}
 
     def refuse(self, row):

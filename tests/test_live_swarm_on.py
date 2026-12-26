@@ -118,12 +118,16 @@ class World:
         self.dirty, self.rentable, self.asked_rentable = 0, False, 0
         # The machines on the relay and whether each is on; `unaccepted` are those where the user
         # never accepted Claude Code's warning about running without permission prompts.
+        # What the harnesses of a machine have left, as it reports it.
+        self.subscriptions = {}
         self.on, self.unaccepted, self.checked = {"box-1": True, "box-2": True}, set(), []
 
     def call(self, node, kind, timeout=60, **fields):
         if kind == "agent-check":
             self.checked.append(node)
             return {"node": node, "refusal": f"never allowed on {node}" if node in self.unaccepted else ""}
+        if kind == "subscriptions":
+            return {"subscriptions": self.subscriptions.get(node, [])}
         self.asked.append((node, kind, fields))
         answer = self.answers.get((node, kind))
         if isinstance(answer, Exception):
@@ -176,7 +180,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(box_create, "can_create", result.can_create)
     monkeypatch.setattr(box_create, "logged_in", lambda: True)
     monkeypatch.setattr(swarm, "new_id", lambda: "ab12cd")
-    monkeypatch.setattr(swarm_watch, "start", lambda swarm_id, mode: None)
+    monkeypatch.setattr(swarm_watch, "start", lambda swarm_id, mode, backups=(): None)
     return result
 
 

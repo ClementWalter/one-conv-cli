@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from .model import LiveSession, is_session_id, live_home, pid_alive
@@ -225,6 +226,22 @@ def launch_command(args: list[str]) -> tuple[list[str], dict]:
     """argv and environment for an agy whose language server takes a token one-conv knows."""
     token = str(uuid.uuid4())
     return ["agy", f"--csrf_token={token}", *args], {**os.environ, TOKEN_ENV: token}
+
+
+def session_settings(cwd: str, tools: Iterable[str]) -> dict:
+    """agy's settings for one session that nobody watches: `cwd` is trusted and the one-conv `tools` need no answer.
+
+    A key given for a session replaces the saved one, so the user's own rules are repeated: a denied tool stays denied.
+    """
+    try:
+        saved = json.loads((agy_home() / "settings.json").read_text())
+    except (OSError, ValueError):
+        saved = {}
+    rules = saved.get("permissions") or {}
+    # agy compares the folder's name as it was given, which differs from the real one behind a link.
+    folders = [*(saved.get("trustedWorkspaces") or []), cwd, os.path.realpath(cwd)]
+    allowed = [*(rules.get("allow") or []), *(f"mcp(one-conv/{tool})" for tool in tools)]
+    return {"trustedWorkspaces": list(dict.fromkeys(folders)), "permissions": {**rules, "allow": list(dict.fromkeys(allowed))}}
 
 
 def hook_command(python: str, script: Path) -> str:

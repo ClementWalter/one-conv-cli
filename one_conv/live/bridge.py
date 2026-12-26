@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import claude, held, hubclient, names, provision, router, shared, tunnel
+from . import claude, held, hubclient, names, provision, router, shared, spawn, tunnel
 from .stream import InboxStream, StreamUnsupported
 from .model import envelope, guest_envelope, live_home, parse_address
 
@@ -244,6 +244,14 @@ def deliver_inbound(item: dict, directory: dict[str, dict] | None = None, fetch=
     A push with when=idle to a busy session is stored in held.py and reported `held`.
     """
     target, sender_route = str(item.get("to", "")), str(item.get("from", ""))
+    heir = spawn.heir(target)
+    if item.get("kind") != "guest" and heir != target:
+        if not parse_address(heir)[0]:
+            # Whoever took over runs on another machine: the relay lets this one speak only for itself.
+            receipt = router.send(heir, f"Sent by {sender_route} to {target}, whose work is yours:\n{item['text']}", None,
+                                  "unknown", fyi=item.get("mode") == "fyi", reply=item.get("reply", "expected"))
+            return "accepted", f"passed on to {heir}: {receipt['status']}"
+        target = heir
     harness, _ = parse_address(target)
     if harness is None:
         return "refused", f"{target!r} is not a session address"

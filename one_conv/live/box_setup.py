@@ -7,6 +7,8 @@ only fills what is missing.
 import shlex
 import subprocess
 
+from . import harnesses
+
 REPO = "https://github.com/ClementWalter/one-conv-cli"
 PACKAGES = "git tmux curl jq ripgrep sqlite3 build-essential unzip python3 ca-certificates gh"
 NODE_MAJOR = 22
@@ -110,12 +112,14 @@ echo "uv $(uv --version | cut -d' ' -f2), claude $(claude --version | cut -d' ' 
 
 
 def tools_script(name: str, email: str) -> str:
-    """As the box user: uv, Claude Code, prek, git identity and the one-conv checkout."""
+    """As the box user: uv, Claude Code, agy and Cursor as its spare tools, prek, git identity and the one-conv checkout."""
     # pipefail: bash succeeds on the empty script a failed download leaves it.
     return f"""set -eo pipefail
 export PATH=$HOME/.local/bin:$PATH
 command -v uv >/dev/null || {FETCH} https://astral.sh/uv/install.sh | sh >/dev/null
 command -v claude >/dev/null || {FETCH} https://claude.ai/install.sh | bash >/dev/null
+{harnesses.script("agy")}
+{harnesses.script("cursor")}
 command -v prek >/dev/null || uv tool install -q prek
 git config --global user.name {shlex.quote(name)}
 git config --global user.email {shlex.quote(email)}

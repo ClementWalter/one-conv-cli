@@ -13,6 +13,11 @@ says nothing about its members: they are away, not lost, and the lead is told so
 only once their machine says they ended, or the relay no longer knows the machine. While members
 still move, each machine is told that the swarm works, so that it stays on for those who wait.
 
+A member whose subscription ran out of credit is no trouble of its own: another agent takes over from it,
+on another subscription, in the same folder (see relief.py). No agent is needed for that, since the
+lead often sits on the same empty subscription. If nobody can take over, the member is woken once its
+credit is back; so is one that was relieved, which is then free for other work.
+
 Of a paused swarm nothing is judged: the watcher only keeps it paused.
 """
 
@@ -21,7 +26,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import router, spawn, spawn_remote, swarm, swarm_control
+from . import relief, remote, router, spawn, spawn_remote, subs, swarm, swarm_control
 from .service import LAUNCHER
 
 logger = logging.getLogger(__name__)
@@ -40,6 +45,14 @@ AWAY_CHECKS = 5
 AWAY_LEAD_CHECKS = 20
 # Checks after the last movement of any member during which the swarm counts as working.
 ACTIVE_CHECKS = 30
+# Checks between two attempts to relieve a member, and between two looks at what the subscriptions have left.
+CREDIT_CHECKS = 10
+# A member whose credit is back this soon waits for it: a successor needs as long to catch up.
+SHORT_WAIT_SECONDS = 600
+# Seconds after a limit starts over before its members are woken: clocks differ.
+RESET_MARGIN = 60
+# Checks a woken member gets to take the turn that shows whether its credit is back.
+WAKING_CHECKS = 3
 
 waits_on_prompt = spawn.waits_on_prompt
 
@@ -63,6 +76,8 @@ class Sight:
     away: int = 0  # checks in a row without an answer from its machine
     away_told: bool = False  # the lead knows it is away
     back: bool = False  # it answered again after the lead was told it was away
+    spent: float | None = None  # its subscription refused its last turn: until when, 0 when nothing says
+    model_only: bool = False  # only its model's own limit did
 
 
 class Terminal:
@@ -83,6 +98,18 @@ class Terminal:
         """Press Escape in the member's session; False when its machine did not take it."""
         return spawn_remote.press(row)
 
+    def subscriptions(self, node: str) -> list[subs.Sub]:
+        """What the harnesses of a machine have left; empty when it cannot tell."""
+        return spawn_remote.subscriptions(node)
+
+    def relieve(self, row: spawn.Spawned, facts: relief.Facts, backups: list[swarm.Member], mode: str, until: float,
+                model_only: bool) -> spawn.Spawned:
+        """The agent that took over from `row`; `remote.Refused` when nobody can."""
+        return relief.anywhere(row, facts, backups, mode, until, model_only)
+
+    def reinstate(self, row: spawn.Spawned) -> bool:
+        return spawn_remote.reinstate(row)
+
 
 def _send(address: str, text: str) -> None:
     """A message from the watcher, which is no session: the relay carries one only as from `unknown`."""
@@ -99,10 +126,24 @@ def _minutes(checks: int) -> int:
 class Watch:
     """One swarm's watcher; `check` is one look at every member."""
 
-    def __init__(self, swarm_id: str, refuse_prompts: bool = True, terminal: Terminal | None = None,
-                 send: Callable[[str, str], None] = _send):
+    def __init__(self, swarm_id: str, mode: str = "yolo", terminal: Terminal | None = None,
+                 send: Callable[[str, str], None] = _send, backups: list[swarm.Member] | None = None,
+                 now: Callable[[], float] = time.time):
         self.swarm_id = swarm_id
-        self.refuse_prompts = refuse_prompts
+        self.mode = mode
+        self.refuse_prompts = mode != "ask"
+        # Who may take over from a member without credit: None for the lineup, then any harness.
+        self.backups = backups
+        self.now = now
+        self.checks = 0
+        # Per member without credit: the check at which another attempt to relieve or wake it is due.
+        self.credit_due: dict[str, int] = {}
+        self.woken: dict[str, int] = {}
+        # What the lead is to hear about credit, kept while no lead can be told.
+        self.credit_news: list[str] = []
+        self.told_spent: set[str] = set()
+        self.told_low: set[tuple] = set()
+        self.told_still = False
         self.terminal = terminal or Terminal()
         self.send = send
         self.sights: dict[str, Sight] = {}
@@ -126,11 +167,19 @@ class Watch:
         # Across machines a member is named by the address every machine can write to.
         self.spans = any(spawn_remote.split(row.tmux)[0] for row in rows)
         self.since_move += 1
+        self.checks += 1
         lead = swarm.lead_of(rows)
         vanished = self.lead if self.lead is not None and not any(
             row.lead or row.tmux == self.lead.tmux for row in rows) else None
         self.refused_unreported += [row.tmux for row in rows if self._look(row, looks.get(row.tmux), lead)]
-        usable = [row for row in rows if row.address and not self._sight(row).lost]
+        rows = self._mind_credit(rows, lead)
+        if not vanished:
+            lead = next((row for row in rows if row.lead), lead)
+        usable = [row for row in rows if row.address and not self._sight(row).lost and not self._is_idled(row)]
+        if not usable and any(self._sight(row).spent is not None and not self._sight(row).lost for row in rows):
+            self._stand_still(rows)
+            return True
+        self.told_still = False
         if not usable:
             self._tell(lead.by or "user", f"Swarm {self.swarm_id} has no working member left. Its goal is unfinished "
                        "unless the lead reported it done: start a new swarm on what remains.")
@@ -142,7 +191,9 @@ class Watch:
                 # Nobody can be told: the first member whose machine answers takes the lead.
                 self.lead = former
                 return True
-            lead = self._hand_over(former, usable, present, "is gone" if vanished else "is lost")
+            lead = self._hand_over(former, usable, present, "is gone" if vanished else
+                                   f"is out of credit{subs.until_words(self._sight(former).spent or 0)}"
+                                   if self._sight(former).spent is not None else "is lost")
         elif self._sight(lead).away >= AWAY_LEAD_CHECKS and present:
             lead = self._hand_over(lead, usable, present, f"has not answered for {_minutes(self._sight(lead).away)} "
                                    "minutes: its machine is cut off, and it is a member again once it is back")
@@ -156,7 +207,8 @@ class Watch:
         # A lead whose machine does not answer is told once it is back, or its successor is.
         if not self._sight(lead).away:
             self._report(lead, rows)
-            self._nudge(lead, rows)
+            self._warn_low(lead, usable)
+            self._nudge(lead, usable)
         return True
 
     def _sight(self, row: spawn.Spawned) -> Sight:
@@ -178,6 +230,12 @@ class Watch:
         if not seen.running:
             sight.lost = sight.ended = True
             return False
+        if seen.spent is not None:
+            # It cannot move: neither its prompt nor its silence says anything about it.
+            self.sights[row.tmux] = Sight(seen.screen, seen.mark, seen.prompt, back=sight.back, spent=seen.spent,
+                                          model_only=seen.model_only)
+            return False
+        sight.spent = None
         told = sight.trouble_told and bool(seen.trouble)
         if (seen.screen, seen.mark) != (sight.screen, sight.mark):
             self.moved_since_nudge |= row is not lead
@@ -203,6 +261,123 @@ class Watch:
         sight.refused = True
         return True
 
+    # --- credit ---------------------------------------------------------------------------------------
+
+    def _is_idled(self, row: spawn.Spawned) -> bool:
+        """Whether the member does not work for want of credit, or because somebody does its work."""
+        return bool(row.relieved_by) or self._sight(row).spent is not None
+
+    def _mind_credit(self, rows: list[spawn.Spawned], lead: spawn.Spawned) -> list[spawn.Spawned]:
+        """Relieves the members that ran out of credit and wakes those that have some again; the rows as they are then."""
+        # The lead first: whoever takes over from it directs the others.
+        for row in sorted(rows, key=lambda row: row.tmux != lead.tmux):
+            sight = self._sight(row)
+            if sight.lost or sight.away or not row.address:
+                continue
+            if sight.spent is None:
+                if row.relieved_by:
+                    # It works again without this watcher: somebody typed in its terminal.
+                    self._wake(row, lead)
+                self.credit_due.pop(row.tmux, None)
+                self.woken.pop(row.tmux, None)
+                self.told_spent.discard(row.tmux)
+                continue
+            if self.checks < self.credit_due.get(row.tmux, 0):
+                continue
+            if self._has_credit_again(row, sight.spent):
+                self._wake(row, lead)
+                # Its next turn shows whether that is true; a message it did not take is sent again, ever later.
+                self.woken[row.tmux] = self.woken.get(row.tmux, 0) + 1
+                self.credit_due[row.tmux] = self.checks + WAKING_CHECKS * 2 ** self.woken[row.tmux]
+                continue
+            left = sight.spent - self.now()
+            due = CREDIT_CHECKS if left <= 0 else min(CREDIT_CHECKS, int((left + RESET_MARGIN) // CHECK_SECONDS) + 1)
+            self.credit_due[row.tmux] = self.checks + due
+            if not row.relieved_by and not 0 < left <= SHORT_WAIT_SECONDS:
+                lead = self._relieve(row, rows, lead)
+        return sorted(swarm.members_of(self.swarm_id, spawn.load_registry()), key=lambda row: row.started)
+
+    def _has_credit_again(self, row: spawn.Spawned, until: float) -> bool:
+        """Whether the limit has started over, or its owner raised it meanwhile."""
+        if until and self.now() >= until + RESET_MARGIN:
+            return True
+        if row.tmux not in self.credit_due:
+            return False  # Refused a moment ago: a reading from before that would say otherwise.
+        known = self.terminal.subscriptions(spawn_remote.split(row.tmux)[0])
+        sub = next((sub for sub in known if sub.harness == row.harness), None)
+        return sub is not None and sub.for_model(row.model).state in (subs.OK, subs.LOW)
+
+    def _relieve(self, row: spawn.Spawned, rows: list[spawn.Spawned], lead: spawn.Spawned) -> spawn.Spawned:
+        """Has another agent take over from `row`; the lead afterwards."""
+        sight, was_lead = self._sight(row), row.tmux == lead.tmux
+        backups = relief.default_backups(rows) if self.backups is None else self.backups
+        ended = f"{self._name(row)} ran out of credit{subs.until_words(sight.spent or 0, self.now())}"
+        try:
+            heir = self.terminal.relieve(row, relief.Facts(self.swarm_id, was_lead, lead.by), backups, self.mode,
+                                         sight.spent or 0.0, sight.model_only)
+        except (remote.Unreachable, RuntimeError, OSError) as error:
+            logger.warning("swarm %s: %s was not relieved: %s", self.swarm_id, row.tmux, error)
+            if row.tmux not in self.told_spent:
+                self.told_spent.add(row.tmux)
+                self.credit_news.append(f"- {ended}, and nobody took over: {error}. It is woken when its credit is back: hand "
+                                        "over what cannot wait.")
+            return lead
+        row.relieved_by = heir.address
+        news = (f"{ended}. {self._name(heir)} ({swarm.Member(heir.harness, heir.model).kind}) took over its work and gets its "
+                "messages")
+        if not was_lead:
+            self.credit_news.append(f"- {news}: replace nobody.")
+            return lead
+        swarm.make_lead(self.swarm_id, heir.tmux)
+        heir.lead, row.lead = True, False
+        for member in rows:
+            if member.tmux != row.tmux and member.address and not self._is_idled(member) and not self._sight(member).away:
+                self._tell(member.address, f"Swarm {self.swarm_id}: the lead {news}. It leads from now on, with the whole role: "
+                           "staffing, direction, and the final report to the task initiator.")
+        return heir
+
+    def _wake(self, row: spawn.Spawned, lead: spawn.Spawned) -> None:
+        """Tells a member that its credit is back; one that was relieved gets its own messages again first."""
+        if self._sight(row).prompt:
+            self.terminal.refuse(row)
+        what = "carry on with your task where it stopped. A command you waited for may have ended meanwhile."
+        if row.relieved_by:
+            if not self.terminal.reinstate(row):
+                return
+            what = (f"{row.relieved_by} took over your work when it ran out and goes on with it, so leave that work and its files "
+                    "alone. You are free for other work: tell the lead so.")
+            row.relieved_by = ""
+        role = "You lead" if row.tmux == lead.tmux else f"The lead is {self._name(lead)}"
+        self._tell(row.address, f"Swarm {self.swarm_id}: your subscription has credit again: {what} {role}.")
+
+    def _stand_still(self, rows: list[spawn.Spawned]) -> None:
+        """Tells the person, once, that no subscription is left to work on."""
+        if self.told_still:
+            return
+        self.told_still = True
+        known = [until for row in rows if (until := self._sight(row).spent or 0) > self.now()]
+        self._tell(router.USER, f"Swarm {self.swarm_id} stands still: every subscription it can use is out of credit. It goes on by "
+                   "itself " + (f"at {subs.clock(min(known), self.now())}" if known else "once one has credit again")
+                   + "; until then only a raised limit or a login to another harness helps.")
+
+    def _warn_low(self, lead: spawn.Spawned, usable: list[spawn.Spawned]) -> None:
+        """Tells the lead once when a subscription its members run on is about to run out, and what else is left."""
+        if self.checks % CREDIT_CHECKS != 1:
+            return
+        for node in sorted({spawn_remote.split(row.tmux)[0] for row in usable if not self._sight(row).away}):
+            known = self.terminal.subscriptions(node)
+            for sub in known:
+                there = [self._name(row) for row in usable if row.harness == sub.harness and spawn_remote.split(row.tmux)[0] == node]
+                key = (node, sub.harness, *sorted(int(window.resets) for window in sub.windows))
+                if sub.state != subs.LOW or not there or key in self.told_low:
+                    continue
+                self.told_low.add(key)
+                spare = [subs.describe(other, self.now()) for other in known if other.state == subs.OK]
+                self._tell(lead.address, f"Swarm {self.swarm_id}: a subscription is about to run out"
+                           + (f" on {node}" if node else "") + f". {subs.describe(sub, self.now())}. On it: {', '.join(there)}. "
+                           "Somebody on another subscription takes over from each once it is empty; that costs a handover, so give "
+                           f"new work to the others now. What is left: {'; '.join(spare) or 'nothing else'}.")
+
     def _hand_over(self, old: spawn.Spawned, usable: list[spawn.Spawned], present: list[spawn.Spawned],
                    why: str) -> spawn.Spawned:
         """Makes the first member that answers the lead and tells the team; who does not answer hears it later."""
@@ -219,7 +394,8 @@ class Watch:
         """Tells the lead which members need it, once per incident."""
         lines = [f"- {self._name(row)} sat on a prompt nobody answers. It was refused, so that turn stopped: "
                  "give the work to someone, or fire it." for row in rows if row.tmux in self.refused_unreported]
-        self.refused_unreported = []
+        lines += self.credit_news
+        self.refused_unreported, self.credit_news = [], []
         for row in rows:
             sight, node = self._sight(row), spawn_remote.split(row.tmux)[0]
             if sight.lost and not sight.told:
@@ -271,12 +447,13 @@ def session_name(swarm_id: str) -> str:
     return f"watch-{swarm_id}"
 
 
-def start(swarm_id: str, mode: str) -> None:
+def start(swarm_id: str, mode: str, backups: tuple[str, ...] = ()) -> None:
     """Runs the watcher in its own tmux session, which ends with the swarm."""
-    spawn.start_detached(session_name(swarm_id), [str(LAUNCHER), "live", "swarm-watch", swarm_id, "--mode", mode])
+    spawn.start_detached(session_name(swarm_id), [str(LAUNCHER), "live", "swarm-watch", swarm_id, "--mode", mode,
+                                                  *(part for spec in backups for part in ("--backup", spec))])
 
 
-def run(swarm_id: str, mode: str, sleep: Callable[[float], None] = time.sleep) -> None:
-    watch = Watch(swarm_id, refuse_prompts=mode != "ask")
+def run(swarm_id: str, mode: str, backups: list[swarm.Member] | None = None, sleep: Callable[[float], None] = time.sleep) -> None:
+    watch = Watch(swarm_id, mode, backups=backups)
     while watch.check():
         sleep(CHECK_SECONDS)

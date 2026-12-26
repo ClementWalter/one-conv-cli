@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import remote, router, spawn, spent
+from . import remote, router, slots, spawn, spent
 from .model import live_home
 
 if TYPE_CHECKING:
@@ -137,8 +137,14 @@ def _active_path() -> Path:
 def active_ago(now: float | None = None) -> float | None:
     """Seconds since a swarm's watcher last said its members here are needed; None when none ever did.
 
-    A member that waits for a teammate is idle, yet its machine must stay on while its swarm works.
+    A member that waits for a teammate is idle, yet its machine must stay on while its swarm works,
+    and so must one whose queue has commands: they can belong to another machine's agent.
     """
+    try:
+        if slots.tickets():
+            return 0.0
+    except slots.SlotError:
+        pass
     try:
         return max(0.0, (now or time.time()) - _active_path().stat().st_mtime)
     except OSError:

@@ -452,7 +452,9 @@ one-conv live run -- cargo clippy --release --all-targets      # run a heavy com
 one-conv live run -- git commit -m 'fix(api): reject empty names'
 one-conv live check -- cargo nextest run --release -p api      # test my diff, get an id to share
 one-conv live check --with 3f9a1c2b4d5e --with 77ab01c2d3e4 --onto main -- make check
+one-conv live check --on any -- cargo nextest run --release    # test it on whichever machine has room
 one-conv live checks                                           # who runs, who waits, latest results
+one-conv live checks --all                                     # the queues of every machine
 ```
 
 **`live run`** hands a command to the machine's shared queue. Using it is a choice: agents run light or urgent commands directly and queue what is heavy or can wait. The number of commands that run at once is not fixed. The oldest waiting one starts, beside those already running, when all of this holds:
@@ -473,7 +475,14 @@ If no queued command runs, the next one starts at once, so a machine kept busy b
 
 `--with ID` (repeatable) merges changes onto `--onto REF` (default `HEAD`) without a checkout, tests the result once, and names the files when they conflict. Custom merge drivers are not used, because they can resolve a real conflict in silence. A command that passed on the same files in the last 24 hours, with the same program and folder, is answered from that result; `--again` tests anew, which you want when the command depends on a network, such as a fork test. Failures always run again.
 
-Nothing lands by itself. Whoever integrates runs `git merge --squash ID` and commits, and the repository's hooks run there. Changes, results and logs are kept 14 days, unused checkouts 7 days. Changes are local to the clone and are never pushed. macOS and Linux only.
+**`live check --on NODE|any`** makes one queue of all your relay machines. `any` tests here when there is room, else on the machine that can start first, one that already has the repository before the others. The change travels as Git objects, submodules included, so the other machine needs no git login. It waits in that machine's own queue and builds in a warm checkout there; the verdict, the end of the log and the change id come back here.
+
+- The other machine must accept requests (`live serve --accept-teleport`) and have the command's program installed.
+- The answer names the machine. A Mac and a Linux box can disagree about the same files, so a pass elsewhere never answers a check here.
+- Interrupting the command stops the test there. If the connection is lost instead, the test goes on: run the same command again to read its verdict.
+- A rented box stays on while its queue has commands.
+
+Nothing lands by itself. Whoever integrates runs `git merge --squash ID` and commits, and the repository's hooks run there. Changes, results and logs are kept 14 days, unused checkouts 7 days. Changes are never pushed to a remote. macOS and Linux only.
 
 ### Watching a swarm
 

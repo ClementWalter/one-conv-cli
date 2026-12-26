@@ -104,7 +104,8 @@ def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "as
         # omp can leave a command-line prompt unsent in its editor; its extension inbox always delivers.
         return Launch(["omp", *extra], {}, brief)
     if harness == "agy":
-        argv, env = agy.launch_command([*extra, "--prompt-interactive", brief])
+        settings = json.dumps(agy.session_settings(cwd, TOOLS))
+        argv, env = agy.launch_command(["--settings", settings, *extra, "--prompt-interactive", brief])
         return Launch(argv, {agy.TOKEN_ENV: env[agy.TOKEN_ENV]})
     raise ValueError(f"cannot spawn {harness!r}")
 
@@ -432,6 +433,11 @@ class Spawned:
     interrupted: bool = False
     # Whether its process is a child of the pane's, so that it can be frozen (see HOLDER).
     held: bool = False
+    # The model it was started with; empty for its harness's default.
+    model: str = ""
+    # Who does its work since its subscription ran out, and whose work it does (see relief.py).
+    relieved_by: str = ""
+    relieves: str = ""
 
 
 def registry_path() -> Path:
@@ -458,17 +464,24 @@ def save_registry(registry: dict[str, Spawned]) -> None:
 
 
 @contextmanager
+def locked(name: str) -> Iterator[None]:
+    """The lock file `name` of the live folder, held by this process alone."""
+    path = live_home() / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
 def changing() -> Iterator[dict[str, Spawned]]:
     """The registry as it is now, held locked while the caller changes it, then saved.
 
     Every change goes through here: agents start and stop side by side, and a change made on a
     copy read earlier would undo the others'.
     """
-    path = registry_path().with_name("spawned.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as lock:
-        if fcntl is not None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+    with locked("spawned.lock"):
         registry = load_registry()
         yield registry
         save_registry(registry)
@@ -477,6 +490,25 @@ def changing() -> Iterator[dict[str, Spawned]]:
 def record(row: Spawned) -> None:
     with changing() as registry:
         registry[row.tmux] = row
+
+
+def heir(address: str) -> str:
+    """Who gets the messages of the agent at `address` of this machine: whoever took over from it, else itself."""
+    rows, seen = {row.address: row for row in load_registry().values() if row.address}, {address}
+    while (row := rows.get(address)) and row.relieved_by and row.relieved_by not in seen:
+        address = row.relieved_by
+        seen.add(address)
+    return address
+
+
+def model_in(args: list[str]) -> str:
+    """The model a harness command names; empty when it leaves the choice to the harness."""
+    for index, arg in enumerate(args):
+        if arg in ("--model", "-m") and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--model="):
+            return arg.partition("=")[2]
+    return ""
 
 
 def node_of(name: str) -> str:
@@ -562,9 +594,13 @@ class NoLogin(NoTurn):
     """The reason is its harness's login, missing or refused."""
 
 
+class NoCredit(NoTurn):
+    """The reason is its subscription, which has nothing left."""
+
+
 # Footer lines a prompt can take; text higher on the screen is conversation.
 FOOTER_LINES = 6
-_PROMPT = re.compile(r"\besc to (?:cancel|skip|go back|dismiss)\b|\(esc or ", re.IGNORECASE)
+_PROMPT = re.compile(r"\besc (?:to (?:cancel|skip|go back|dismiss)|back)\b|\(esc or ", re.IGNORECASE)
 
 
 def waits_on_prompt(text: str) -> bool:
@@ -587,7 +623,8 @@ REFUSED_MODEL = {"claude": re.compile(r"^\W*There's an issue with the selected m
 # How `turn_trouble` words it, for those who must tell it from a login.
 MODEL_REFUSED = "was refused its model"
 # The variables a harness reads its token from, in the order it prefers them.
-LOGIN_VARIABLES = {"claude": ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"), "codex": ("CODEX_ACCESS_TOKEN",)}
+LOGIN_VARIABLES = {"claude": ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"), "codex": ("CODEX_ACCESS_TOKEN",),
+                   "cursor": ("CURSOR_API_KEY",), "agy": ()}
 # Lines at the bottom of a screen that are the harness's interface; a brief shows higher up.
 INTERFACE_LINES = 12
 # How long a registered agent gets to show that its login works; a machine that just booted is slow.
@@ -599,27 +636,35 @@ SETTLED_SECONDS = 3.0
 _TURN_RUNS = re.compile(r"\besc to interrupt\b", re.IGNORECASE)
 
 
-def _notice(marker: re.Pattern | None, text: str) -> re.Match | None:
+def turn_runs(text: str) -> bool:
+    """Whether the interface at the bottom of screen `text` shows a turn that runs."""
+    return bool(_TURN_RUNS.search(_interface(text)))
+
+
+def _interface(text: str) -> str:
+    return "\n".join([line for line in text.splitlines() if line.strip()][-INTERFACE_LINES:])
+
+
+def notice(marker: re.Pattern | None, text: str) -> re.Match | None:
     """`marker` in the harness's own interface at the bottom of screen `text`, while no turn runs."""
-    bottom = "\n".join([line for line in text.splitlines() if line.strip()][-INTERFACE_LINES:])
-    return marker.search(bottom) if marker and not _TURN_RUNS.search(bottom) else None
+    return marker.search(_interface(text)) if marker and not turn_runs(text) else None
 
 
 def no_login(harness: str, text: str) -> str:
     """The command that logs `harness` in when the bottom of screen `text` says it has no login; empty otherwise."""
     marker, command = NO_LOGIN.get(harness, (None, ""))
-    return command if _notice(marker, text) else ""
+    return command if notice(marker, text) else ""
 
 
 def refused_login(harness: str, text: str) -> str:
     """The error status when the bottom of screen `text` shows the service refused the harness's login; empty otherwise."""
-    found = _notice(REFUSED_LOGIN.get(harness), text)
+    found = notice(REFUSED_LOGIN.get(harness), text)
     return found[1] if found else ""
 
 
 def refused_model(harness: str, text: str) -> bool:
     """Whether the bottom of screen `text` shows that the service does not offer the agent's model."""
-    return bool(_notice(REFUSED_MODEL.get(harness), text))
+    return bool(notice(REFUSED_MODEL.get(harness), text))
 
 
 def turn_trouble(harness: str, text: str) -> str:
@@ -636,7 +681,22 @@ def turn_trouble(harness: str, text: str) -> str:
     return ""
 
 
-def first_turn_trouble(name: str, harness: str, wait: float = FIRST_TURN_SECONDS,
+# How `first_turn_trouble` words an empty subscription, for those who must tell it from a login.
+OUT_OF_CREDIT = "is out of credit"
+
+
+def credit_trouble(harness: str, address: str, text: str) -> str:
+    """Why the agent cannot take a turn when its subscription is the reason; recorded for whoever starts the next one."""
+    from . import spent, subs
+    found = spent.of(harness, address, text)
+    if found is None:
+        return ""
+    if not found.model_only:
+        subs.observe(harness, found.until)
+    return f"{harness} {OUT_OF_CREDIT} on this machine{subs.until_words(found.until)}"
+
+
+def first_turn_trouble(name: str, harness: str, address: str = "", wait: float = FIRST_TURN_SECONDS,
                        sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> str:
     """`turn_trouble` of a registered agent once its screen shows one; empty once a turn is seen to work.
 
@@ -649,7 +709,7 @@ def first_turn_trouble(name: str, harness: str, wait: float = FIRST_TURN_SECONDS
     deadline, running_since, settled_since, last = clock() + wait, None, None, ""
     while True:
         text, now = screen(name, lines=40), clock()
-        if trouble := turn_trouble(harness, text):
+        if trouble := turn_trouble(harness, text) or credit_trouble(harness, address, text):
             return trouble
         running = bool(_TURN_RUNS.search(text))
         running_since = (now if running_since is None else running_since) if running else None
@@ -683,7 +743,8 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
         else:
             name = start_free(name, cwd, command)
         # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
-        row = registry[name] = Spawned(name, harness, cwd, "", by, started or time.time(), sorted(before), swarm_id, held=True)
+        row = registry[name] = Spawned(name, harness, cwd, "", by, started or time.time(), sorted(before), swarm_id, held=True,
+                                       model=model_in(flags_of(command.argv)))
 
     def claim(session: LiveSession) -> bool:
         """Take the session for this agent, unless an agent started at the same time owns it."""
@@ -707,8 +768,8 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
                        on_poll=prompt_answerer(name, harness), accept=claim)
     if session is None:
         raise NotRegistered(row, timeout, tmux_taken(name), screen(name))
-    if trouble := first_turn_trouble(name, harness):
+    if trouble := first_turn_trouble(name, harness, session.address):
         stop(row)
-        raise (NoTurn if MODEL_REFUSED in trouble else NoLogin)(f"{trouble}. The agent was stopped.")
+        raise (NoTurn if MODEL_REFUSED in trouble else NoCredit if OUT_OF_CREDIT in trouble else NoLogin)(f"{trouble}. The agent was stopped.")
     send_inbox_brief(command, session, adapter.deliver)
     return row, session

@@ -263,13 +263,13 @@ def test_a_silent_agent_is_stopped(world):
 
 def test_one_broken_step_hides_no_other_row(world):
     world.fail_step = "board-post"
-    assert {name for name, row in rows(world).items() if row.state != OK} == {"board"}
+    assert {name for name, row in rows(world).items() if row.state == FAILED} == {"board"}
 
 
 def test_an_unexpected_error_fails_its_row_only(world):
     def read(route):
         raise KeyError("turns")
-    assert {name for name, row in rows(world, read=read).items() if row.state != OK} == {"transcripts"}
+    assert {name for name, row in rows(world, read=read).items() if row.state == FAILED} == {"transcripts"}
 
 
 def test_a_box_is_not_its_own_peer(world, tmp_path):

@@ -542,10 +542,24 @@ def _send_cloud(target: str, text: str, sender: LiveSession | None, origin: str,
             "via": "claude.ai", "delivery": product, "status": "replied"}
 
 
+def _receiver(target: str, sender: LiveSession | None) -> LiveSession | None:
+    """The session here that takes a message to `target`, which may be its predecessor's; None when it runs elsewhere."""
+    heir = spawn.heir(target)
+    # Whoever took over writes to its predecessor itself, not to its own inbox.
+    own = sender is not None and heir == sender.address
+    session = resolve(heir if parse_address(heir)[0] and not own else target, exclude=sender)
+    heir = spawn.heir(session.address)
+    if heir == session.address or (sender is not None and heir == sender.address):
+        return session
+    return resolve(heir, exclude=sender) if parse_address(heir)[0] else None
+
+
 def _send_one(target: str, text: str, sender: LiveSession | None, origin: str, fyi: bool,
               reply: str, message_id: str, when: str = "now") -> dict:
     """Deliver to a session on this machine, or hold it for the bridge while the session is busy or not running."""
-    session = resolve(target, exclude=sender)
+    session = _receiver(target, sender)
+    if session is None:
+        return send(spawn.heir(resolve(target, exclude=sender).address), text, sender, origin, fyi, reply, message_id, when=when)
     queued = not fyi and session.harness == "claude" and session.status == claude.NOT_RUNNING
     paused = session.status == held.PAUSED and not fyi
     holding = paused or (when == "idle" and not fyi and held.is_busy(session))

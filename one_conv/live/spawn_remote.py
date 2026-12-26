@@ -13,6 +13,7 @@ the node is gone, ends one.
 """
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -23,11 +24,15 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import remote, router, spawn
+from . import remote, router, spawn, spent
 from .model import live_home
+
+if TYPE_CHECKING:
+    from . import relief, subs, swarm
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +55,8 @@ MAX_NEEDS = 16
 VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 # How long the machine that registered a box gets to wake it and give it its variables again.
 RESTORE_SECONDS = 300.0
+# A reading of every harness's usage, then a few starts one after another.
+RELIEF_SECONDS = 540.0
 # A machine's own words about an agent's login are built from fixed text; anything longer is not that.
 TROUBLE_CHARS = 400
 # A machine's sentence on a mode it cannot start alone is shown whole, a stranger's text is not.
@@ -93,16 +100,21 @@ class Look:
     prompt: bool = False
     # `spawn.turn_trouble` of the screen: why the agent cannot take a turn.
     trouble: str = ""
+    # Its subscription refused its last turn: when that ends, 0 when nothing says; None while it has credit.
+    spent: float | None = None
+    # Only its model's own limit did.
+    model_only: bool = False
 
 
-def look(name: str, lines: int = SCREEN_LINES, harness: str = "") -> Look:
+def look(name: str, lines: int = SCREEN_LINES, harness: str = "", address: str = "") -> Look:
     """What tmux session `name` of this machine, running `harness`, shows now."""
     if not spawn.tmux_taken(name):
         return Look(False)
     text = spawn.screen(name, lines=SCREEN_LINES)
     shown = "\n".join(line[:LINE_CHARS] for line in text.splitlines()[-lines:]) if lines else ""
+    credit = spent.of(harness, address, text) if harness else None
     return Look(True, spawn.attached(name), shown, hashlib.sha1(text.encode()).hexdigest(), spawn.waits_on_prompt(text),
-                spawn.turn_trouble(harness, text))
+                spawn.turn_trouble(harness, text), credit and credit.until, bool(credit and credit.model_only))
 
 
 # --- on the machine the agents run on -------------------------------------------------------------
@@ -251,10 +263,12 @@ def _describe(row: spawn.Spawned, node: str, lines: int) -> dict:
     there = split(row.tmux)[0]
     if there:
         return {"tmux": row.tmux, "node": there, "swarm": row.swarm}
-    seen = look(row.tmux, lines, row.harness)
+    seen = look(row.tmux, lines, row.harness, row.address)
     return {"tmux": row.tmux, "node": node, "harness": row.harness, "cwd": row.cwd, "address": qualify(row.address, node),
             "by": row.by, "started": row.started, "swarm": row.swarm, "running": seen.running, "attached": seen.attached,
-            "screen": seen.screen, "mark": seen.mark, "prompt": seen.prompt,
+            "screen": seen.screen, "mark": seen.mark, "prompt": seen.prompt, "model": row.model,
+            "relieved_by": qualify(row.relieved_by, node), "relieves": qualify(row.relieves, node),
+            "spent": seen.spent, "model_only": seen.model_only,
             "trouble": seen.trouble.replace("on this machine", f"on {node}")}
 
 
@@ -299,8 +313,40 @@ def _check(request: dict, sender: str) -> dict:
     return {"node": own_node(), "refusal": spawn.unaccepted_mode(harness, flags, own_node())}
 
 
+def _relieve(request: dict, sender: str) -> dict:
+    """Not under the registry's lock: the successor is recorded while it starts."""
+    from . import relief
+    with _recorded(request) as row:
+        pass
+    try:
+        return relief.handle(request, row)
+    except relief.NoRelief as error:
+        raise remote.Refused(f"nobody on {own_node()} can take over: {error}") from None
+
+
+def _subscriptions(request: dict, sender: str) -> dict:
+    from . import subs
+    return {"node": own_node(), "subscriptions": [asdict(sub) for sub in subs.here()]}
+
+
+def _harness_install(request: dict, sender: str) -> dict:
+    """Installs a coding tool for this user, connected to the one-conv on disk here."""
+    from . import harnesses
+    from .service import LAUNCHER
+    harness = request.get("harness")
+    if harness not in spawn.SPAWNABLE:
+        raise remote.Refused(f"{harness!r} is no coding tool one-conv starts")
+    result = subprocess.run([str(LAUNCHER), "live", "install", "--harness", harness, "--yes", "--json"], capture_output=True,
+                            text=True, check=False, stdin=subprocess.DEVNULL, timeout=harnesses.INSTALL_SECONDS)
+    if result.returncode:
+        raise remote.Refused(result.stderr.strip().removeprefix("Error: ")[-500:] or f"{harness} was not installed")
+    return json.loads(result.stdout)
+
+
 HANDLERS = {"agent-start": _start, "agent-stop": _stop, "agents": _list, "agent-screen": _screen, "agent-press": _press,
-            "agent-check": _check, "agent-pause": _on_swarm, "agent-resume": _on_swarm}
+            "agent-check": _check, "agent-pause": _on_swarm, "agent-resume": _on_swarm,
+            "agent-relieve": _relieve, "subscriptions": _subscriptions,
+            "harness-install": _harness_install}
 
 
 def handle(request: dict, sender: str) -> dict:
@@ -459,7 +505,7 @@ def start(node: str, harness: str, args: list[str], brief: str, cwd: str, mode: 
 
 def _start_once(node: str, harness: str, args: list[str], brief: str, cwd: str, mode: str, by: str, swarm_id: str,
                 name: str, timeout: float) -> spawn.Spawned:
-    row = spawn.Spawned(f"{node}:{name}", harness, cwd, "", by, time.time(), None, swarm_id)
+    row = spawn.Spawned(f"{node}:{name}", harness, cwd, "", by, time.time(), None, swarm_id, model=spawn.model_in(args))
     with spawn.changing() as registry:
         if row.tmux in registry:
             raise spawn.NameTaken(f"an agent is recorded as {row.tmux} already: pick another session name")
@@ -501,6 +547,14 @@ def stop(row: spawn.Spawned) -> bool:
     return any(item.get("was_running") for item in answer.get("stopped", []))
 
 
+def _pointer(name: str, item: dict) -> spawn.Spawned:
+    """This machine's row for an agent as its own machine describes it."""
+    def text(key: str) -> str:
+        return str(item.get(key) or "")
+    return spawn.Spawned(name, text("harness"), text("cwd"), text("address"), text("by"), float(item.get("started") or 0.0),
+                         None, text("swarm"), model=text("model"), relieved_by=text("relieved_by"), relieves=text("relieves"))
+
+
 def _reconcile(node: str, known: dict[str, float], listed: list[dict]) -> None:
     """Make this machine's pointer rows for `node` match what `node` said runs there.
 
@@ -520,11 +574,11 @@ def _reconcile(node: str, known: dict[str, float], listed: list[dict]) -> None:
                 continue
             if current is None or (current.started != started and known.get(name) == current.started):
                 # An agent a member hired there, or one that took the name of an agent that ended.
-                registry[name] = spawn.Spawned(name, str(item.get("harness") or ""), str(item.get("cwd") or ""),
-                                               str(item.get("address") or ""), str(item.get("by") or ""), started,
-                                               None, str(item.get("swarm") or ""))
-            elif current.started == started and item.get("address") and current.address != item["address"]:
-                current.address = item["address"]
+                registry[name] = _pointer(name, item)
+            elif current.started == started:
+                current.address = str(item.get("address") or "") or current.address
+                current.model = str(item.get("model") or "") or current.model
+                current.relieved_by, current.relieves = str(item.get("relieved_by") or ""), str(item.get("relieves") or "")
         for name, started in known.items():
             if name not in there and name in registry and registry[name].started == started:
                 del registry[name]
@@ -566,14 +620,15 @@ def survey(swarm_id: str, lines: int = 0, active: bool = False,
         for item in there:
             seen_there[f"{node}:{item['tmux']}", float(item.get("started") or 0.0)] = Look(
                 bool(item.get("running")), bool(item.get("attached")), str(item.get("screen") or ""),
-                str(item.get("mark") or ""), bool(item.get("prompt")), str(item.get("trouble") or "")[:TROUBLE_CHARS])
+                str(item.get("mark") or ""), bool(item.get("prompt")), str(item.get("trouble") or "")[:TROUBLE_CHARS],
+                float(item["spent"]) if isinstance(item.get("spent"), (int, float)) else None, bool(item.get("model_only")))
         pending |= {str(item.get("node")) for item in rows if item.get("node") != node} - asked - {own, ""}
     members = sorted(swarm.members_of(swarm_id, spawn.load_registry()), key=lambda row: row.started)
     looks: dict[str, Look | None] = {}
     for row in members:
         node = split(row.tmux)[0]
         if not node:
-            looks[row.tmux] = look(row.tmux, SCREEN_LINES, row.harness)
+            looks[row.tmux] = look(row.tmux, SCREEN_LINES, row.harness, row.address)
         elif node in gone:
             looks[row.tmux] = Look(False)
         else:
@@ -592,6 +647,52 @@ def press(row: spawn.Spawned, key: str = "Escape") -> bool:
         remote.call(node, "agent-press", timeout=ASK_SECONDS, tmux=name, started=row.started, key=key)
     except (remote.Unreachable, remote.Refused):
         return False
+    return True
+
+
+def subscriptions(node: str = "", timeout: float = 90.0) -> list["subs.Sub"]:
+    """What the harnesses of a machine have left; empty when it does not answer, or cannot tell."""
+    from . import subs
+    if not node or node == own_node():
+        return subs.here()
+    try:
+        answer = remote.call(node, "subscriptions", timeout=timeout)
+    except (remote.Unreachable, remote.Refused):
+        return []
+    return [subs.from_json(row) for row in answer.get("subscriptions") or [] if isinstance(row, dict) and row.get("harness")]
+
+
+def relieve(old: spawn.Spawned, facts: "relief.Facts", backups: list["swarm.Member"], mode: str, until: float,
+            model_only: bool) -> spawn.Spawned:
+    """Have another agent take over from `old` on the machine it runs on; `remote.Refused` when nobody there can."""
+    from . import relief
+    node, name = split(old.tmux)
+    if not node:
+        try:
+            return relief.relieve(old, facts, backups, mode, until, model_only)
+        except relief.NoRelief as error:
+            raise remote.Refused(f"nobody on this machine can take over: {error}") from None
+    answer = remote.call(node, "agent-relieve", timeout=RELIEF_SECONDS, tmux=name, started=old.started, swarm=facts.swarm_id,
+                         lead=facts.lead, initiator=facts.initiator, backups=[member.spec for member in backups], mode=mode,
+                         until=until, model_only=model_only)
+    row = _pointer(f"{node}:{answer['tmux']}", answer)
+    with spawn.changing() as registry:
+        registry[row.tmux] = row
+        if old.tmux in registry:
+            registry[old.tmux].relieved_by = row.address
+    return row
+
+
+def reinstate(old: spawn.Spawned) -> bool:
+    """Give `old` its own messages again; False when its machine did not take it."""
+    from . import relief
+    node, name = split(old.tmux)
+    if node:
+        try:
+            remote.call(node, "agent-relieve", timeout=ASK_SECONDS, tmux=name, started=old.started, reinstate=True)
+        except (remote.Unreachable, remote.Refused):
+            return False
+    relief.reinstate(old)
     return True
 
 

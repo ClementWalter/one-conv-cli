@@ -36,9 +36,13 @@ task is done. Once the team is done, everyone stays idle but the lead, who repor
 Staffing stays inside the team. The initiator wants the goal reached, not the team's troubles: never tell it \
 that a member died, got stuck, hit a limit or was fired, never ask it to unblock one, and never leave work \
 waiting on a person. Unstick the member, or replace it and hand its work over. A prompt nobody in the team \
-may approve is refused, and the work takes another route. Hire only harnesses and models from your lineup, unless the \
-goal names others. The lead writes to the initiator for two things only: the finished result, or a \
+may approve is refused, and the work takes another route. The lead writes to the initiator for two things only: the finished result, or a \
 decision about the goal itself that only a person can take, while everything else moves on.
+
+Every member draws on a subscription, and a subscription runs out: `one-conv live subs` shows what each harness has \
+left on this machine. Keep the team on several of them, so that no single one stops it. When one runs out, an agent on \
+another takes over by itself, in the same folder and with the same messages: replace nobody for that, and do not wait \
+for the credit to come back. Hire on whatever has credit, your lineup first, unless the goal says who may work.
 
 A board post wakes nobody: whatever a teammate must act on also goes to it as a message.
 
@@ -74,6 +78,11 @@ class Member:
         return f"{self.harness} {self.model}" if self.model else self.harness
 
     @property
+    def spec(self) -> str:
+        """The member as `parse_member` reads it."""
+        return self.harness + (f":{self.model}" if self.model else "") + (f"@{self.node}" if self.node else "")
+
+    @property
     def label(self) -> str:
         return f"{self.kind} on {self.node}" if self.node else self.kind
 
@@ -91,6 +100,13 @@ def parse_member(spec: str) -> Member:
     if at and not NODE_NAME.fullmatch(node):
         raise ValueError(f"{node!r} in {spec!r} is no machine name: see `one-conv live nodes`")
     return Member(harness, model.strip(), node)
+
+
+def parse_backups(specs: tuple[str, ...]) -> list[Member] | None:
+    """Who may take over from a member without credit, in order; None to leave the choice to `relief.default_backups`."""
+    if not specs:
+        return None
+    return [] if specs == ("none",) else [parse_member(spec) for spec in specs]
 
 
 def installed(which=shutil.which) -> list[Member]:

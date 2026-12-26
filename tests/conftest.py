@@ -43,6 +43,13 @@ def isolated_session_vault(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_usage(monkeypatch):
+    """No test may start the developer's own harnesses to read what their subscriptions have left."""
+    from one_conv.live import subs
+    monkeypatch.setattr(subs, "READERS", {name: lambda max_age, name=name: subs.Sub(name, read=1.0) for name in subs.READERS})
+
+
+@pytest.fixture(autouse=True)
 def no_configured_archive(monkeypatch):
     """Commands run by tests must never sync to the developer's own archive."""
     monkeypatch.delenv("ONE_CONV_ARCHIVE_URL", raising=False)

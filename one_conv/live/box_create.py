@@ -27,7 +27,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .. import update_check
-from . import attach, box, box_setup, bridge, check, hubclient, invite, nodes, service, snapshot, spawn
+from . import attach, box, box_setup, bridge, check, harnesses, hubclient, invite, nodes, service, snapshot, spawn
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +48,7 @@ NAME = re.compile(r"[a-z0-9](?:-?[a-z0-9]){0,31}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 # Per harness: the check that it is logged in, how a person logs it in, and the variables that replace a login.
 LOGINS = {
-    "claude": ("claude auth status", "claude auth login", ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")),
-    "codex": ("codex login status", "codex login --device-auth", ("CODEX_ACCESS_TOKEN",)),
+    harness: (*harnesses.LOGINS[harness], variables) for harness, variables in spawn.LOGIN_VARIABLES.items()
 }
 Say = Callable[[str], None]
 
@@ -235,8 +234,11 @@ def missing_logins(item: box.Box) -> dict[str, str]:
     names = " ".join(item.env)
     # A variable absent from tmux prints an error on stderr and leaves nothing to evaluate.
     take = f'for name in {names}; do eval "$(tmux show-environment -g -s "$name" 2>/dev/null)"; done; ' if names else ""
-    return {harness: login for harness, (status, login, _) in LOGINS.items()
-            if box.run_on(item, f"{take}command -v {harness} >/dev/null && {status} >/dev/null 2>&1", timeout=60).returncode}
+    # Prints a line for a tool that is there without a login: a spare one that is not installed misses nothing.
+    asked = "; ".join(f"! command -v {spawn.HARNESS_CLI[harness]} >/dev/null || {{ {status}; }} >/dev/null 2>&1 || echo {harness}"
+                      for harness, (status, _, _) in LOGINS.items())
+    missing = box.checked(item, "asking for its logins", take + asked, timeout=120).split()
+    return {harness: login for harness, (_, login, _) in LOGINS.items() if harness in missing}
 
 
 def free_name(node: str, client: hubclient.HubClient) -> None:

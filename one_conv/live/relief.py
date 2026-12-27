@@ -119,11 +119,13 @@ def brief(old: spawn.Spawned, facts: Facts, until: float, folder: str = "", node
         f"credit in the middle of the work.{back} It has stopped and will not touch this work again. You run on another "
         f"{place}Messages sent to it reach you.\n{role}"
         f"Catch up before you act:\n"
-        f"1. Its conversation, which says what is done, decided and open: `one-conv local thread {address if node else old.address} "
-        f"--limit {TURNS} --no-mark-read`, with a higher limit for more and --raw for its commands. Where your shell cannot run one-conv, "
-        f'use its tool: read_conversation(query="{address if node else old.address}", namespace="local", limit={TURNS}).\n'
+        # The tool first: it needs no approval, where a shell command can stop at a prompt nobody answers.
+        f"1. Its conversation, which says what is done, decided and open. Use the one-conv tool: "
+        f'read_conversation(query="{address if node else old.address}", namespace="local", limit={TURNS}), with a higher limit '
+        f"for more. Only without that tool, run `one-conv local thread {address if node else old.address} --limit {TURNS} "
+        f"--no-mark-read`; --raw shows its commands.\n"
         f"2. The state of the code: `git status`, `git diff`, `git log -5`.\n"
-        f"3. The swarm's board topic `{swarm.topic(facts.swarm_id)}`.\n"
+        f"3. The swarm's board topic: board_read(topic=\"{swarm.topic(facts.swarm_id)}\").\n"
         f"4. Commands it left running, which are yours now: `one-conv live checks`.\n"
         f"Do not start over what it finished, and do not undo what you would have done otherwise. Then tell "
         f"{'the team' if facts.lead else 'the lead'} in one message what you take up, and carry on.\n\n"

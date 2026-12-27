@@ -393,7 +393,12 @@ class Watch:
     def _report(self, lead: spawn.Spawned, rows: list[spawn.Spawned]) -> None:
         """Tells the lead which members need it, once per incident."""
         lines = [f"- {self._name(row)} sat on a prompt nobody answers. It was refused, so that turn stopped: "
-                 "give the work to someone, or fire it." for row in rows if row.tmux in self.refused_unreported]
+                 "give the work to someone, or fire it." for row in rows
+                 if row.tmux in self.refused_unreported and row.tmux != lead.tmux]
+        if lead.tmux in self.refused_unreported:
+            lines.insert(0, "- You sat on a prompt nobody answers. It was refused, so your turn stopped: carry on another "
+                            "way, with the one-conv tools instead of shell commands, or give that step to a member "
+                            "whose tool does not ask.")
         lines += self.credit_news
         self.refused_unreported, self.credit_news = [], []
         for row in rows:

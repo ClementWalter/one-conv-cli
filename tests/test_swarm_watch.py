@@ -116,6 +116,18 @@ def test_the_lead_hears_of_a_refused_prompt(team):
     assert "claude:m2 sat on a prompt" in team.told("claude:lead")[0]
 
 
+def test_a_lead_whose_own_prompt_was_refused_is_told_to_carry_on(team):
+    team.terminal.screens["lead"] = PROMPT
+    team.check(3)
+    assert "You sat on a prompt" in team.told("claude:lead")[0]
+
+
+def test_a_lead_whose_own_prompt_was_refused_is_not_told_to_fire_itself(team):
+    team.terminal.screens["lead"] = PROMPT
+    team.check(3)
+    assert "fire it" not in team.told("claude:lead")[0]
+
+
 def test_an_attached_terminal_gets_longer_to_answer(team):
     team.terminal.screens["m2"] = PROMPT
     team.terminal.attachments = {"m2"}

@@ -14,7 +14,8 @@ only as far as they are independent, and sampling should stop once more of it ch
 The weights and thresholds are conventions, not measurements: they order the claims and tell when to stop, and
 an error that every voter shares stays invisible to them.
 
-A vote is a post tagged `vote` and with its claim; a claimed piece of work is one tagged `claim`. Everything
+A vote is a post tagged `vote` and with its claim; a claimed piece of work is one tagged `claim`. People who search
+alone name the same thing differently: a post tagged `same` joins the names, and their votes. Everything
 is read back from the posts, so every machine computes the same state.
 """
 
@@ -22,13 +23,16 @@ import math
 import re
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-VOTE, CLAIM = "vote", "claim"
+VOTE, CLAIM, SAME = "vote", "claim", "same"
 # The tag of a post that reports something new.
 FINDING = "finding"
 # What a vote rests on, and what it weighs.
 HOW = {"ran": 1.0, "read": 0.5, "guess": 0.15}
+# Things found by two people before the estimate of what nobody found means anything: with fewer, the same thing may still
+# go by two names.
+OVERLAPS = 3
 # How alike two voters on one coding tool are: 0 for independent, 1 for the same opinion twice.
 LIKENESS = 0.5
 SETTLED = 0.95
@@ -48,17 +52,22 @@ DRY_FINDS, DRY_SECONDS, DRY_POSTS = 5, 5400, 20
 LATE_POSTS = 5
 DECISIONS = ("decision", "ruling")
 # Tags that give a post its meaning here, so nothing voted on or claimed can bear their name.
-RESERVED = {VOTE, CLAIM, FINDING, *DECISIONS}
+RESERVED = {VOTE, CLAIM, SAME, FINDING, *DECISIONS}
 # Tags that name a kind of post, not its subject.
 KINDS = {*RESERVED, "charter", "verdict", "plan", "result", "resources", "state", "status", "review",
          "agree", "debate", "ledger", "ready", "taken", "handover", "landed", "proposal", "design", "validation", "milestone", "done",
          "signoff", "build", "docs", "progress", "draft", "roster", "staffing", "correction", "infra", "test", "tests"}
 _VOTE = re.compile(r"vote (?P<item>\S+): (?P<p>[01](?:\.\d+)?) \((?P<how>ran|read|guess)(?P<found>, found it myself)?\)\n?(?P<why>.*)", re.DOTALL)
+_SAME = re.compile(r"same (?P<kept>\S+): (?P<others>\S+(?: \S+)*)")
 _CLAIM = re.compile(r"(?P<what>claim|release) (?P<item>\S+)(?:: (?P<note>.*))?", re.DOTALL)
 
 
 def vote_text(item: str, p: float, how: str, found: bool, why: str) -> str:
     return f"vote {item}: {p:g} ({how}{', found it myself' if found else ''})\n{why.strip()}"
+
+
+def same_text(kept: str, others: list[str]) -> str:
+    return f"same {kept}: {' '.join(others)}"
 
 
 def claim_text(item: str, note: str = "", release: bool = False) -> str:
@@ -137,16 +146,32 @@ def _logit(p: float) -> float:
     return math.log(p / (1 - p))
 
 
+def names(posts: list[dict]) -> dict[str, str]:
+    """Claim -> the name it goes by, for those that somebody recognized as another one under a different name."""
+    joined: dict[str, str] = {}
+    for post in posts:
+        found = _SAME.fullmatch(post.get("text") or "") if SAME in (post.get("tags") or []) else None
+        if found:
+            kept = joined.get(found["kept"], found["kept"])
+            for other in found["others"].split():
+                other = joined.get(other, other)
+                if other != kept:
+                    joined = {name: kept if now == other else now for name, now in joined.items()} | {other: kept}
+    return joined
+
+
 def items(posts: list[dict]) -> dict[str, Item]:
+    joined = names(posts)
     last: dict[tuple[str, str], Vote] = {}
     found_first: set[tuple[str, str]] = set()
     for post in posts:
         if vote := read_vote(post):
+            vote = replace(vote, item=joined.get(vote.item, vote.item))
             key = (vote.item, vote.by)
             if vote.found:
                 found_first.add(key)
             # A changed mind does not undo having found it.
-            last[key] = vote if vote.found or key not in found_first else Vote(**{**vote.__dict__, "found": True})
+            last[key] = vote if vote.found or key not in found_first else replace(vote, found=True)
     result: dict[str, Item] = {}
     for vote in sorted(last.values(), key=lambda vote: vote.seq):
         result.setdefault(vote.item, Item(vote.item)).votes.append(vote)
@@ -281,7 +306,9 @@ def lines(found: State, topic: str, reader: str = "") -> list[str]:
                                        + (f" ({headline(claim.note, 60)})" if claim.note else "") for claim in found.claims.values()]))
     if found.unseen:
         more, once, twice = found.unseen
-        said.append(f"search: {once} found by one person only, {twice} by two; about {more:.0f} more are likely still unfound")
+        said.append(f"search: {once} found by one person only, {twice} by two; " + (
+            f"about {more:.0f} more are likely still unfound" if twice >= OVERLAPS else
+            "too few found twice to tell what is left: join the names that mean the same, or let somebody else search"))
     if found.dry:
         said.append(f"dry: nothing new for {found.dry[0] / 3600:.1f} h, {found.dry[1]} posts since")
     for post in found.decisions:
@@ -299,7 +326,8 @@ def to_json(found: State, reader: str = "") -> dict:
             "claims": [claim.__dict__ for claim in found.claims.values()],
             "hot": [{"subject": tag, "posts": posts, "people": people} for tag, (posts, people) in found.hot.items()],
             "late": found.late, "dry": {"seconds": round(found.dry[0]), "posts": found.dry[1]} if found.dry else None,
-            "unseen": {"estimate": round(found.unseen[0], 1), "found_once": found.unseen[1], "found_twice": found.unseen[2]}
+            "unseen": {"estimate": round(found.unseen[0], 1), "found_once": found.unseen[1], "found_twice": found.unseen[2],
+                       "reliable": found.unseen[2] >= OVERLAPS}
             if found.unseen else None,
             "decisions": [{"seq": post["seq"], "text": headline(post["text"])} for post in found.decisions]}
 
@@ -312,7 +340,8 @@ def alerts(found: State) -> dict[str, str]:
              "test; everybody else goes back to other work." for tag, (posts, people) in found.hot.items()}
     told |= {f"late {name}": f"- {name} is settled, and {more} posts followed. Stop it." for name, more in found.late.items()}
     if found.dry:
-        rest = (f" About {found.unseen[0]:.0f} more are likely out there." if found.unseen else "")
+        rest = (f" About {found.unseen[0]:.0f} more are likely out there."
+                if found.unseen and found.unseen[2] >= OVERLAPS else "")
         told["dry"] = (f"- Nothing new came up for {found.dry[0] / 3600:.1f} hours, while {found.dry[1]} posts were written.{rest} "
                        "End the search and finish, or send fewer people to look in another way: other inputs, another tool, another model.")
     return told

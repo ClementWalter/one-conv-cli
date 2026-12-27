@@ -57,7 +57,8 @@ do not copy each other, until more of it changes nothing. So put a claim that ma
 number is right) to several people on different models, who start from different ends and do not talk. Each checks it \
 alone, then says how likely it is to hold: `one-conv board vote TOPIC CLAIM 0.9 'what I saw' --how ran --yes`. Votes stay \
 hidden from you until yours is in, because an opinion read first is copied. What you find goes there the same way and at once, never to the lead as a list by message: it anchors nobody, because it is \
-hidden. Look in `board state` whether it has a name already, add `--found`, and pass several at once with `--stdin`. How \
+hidden. Look in `board state` whether it has a name already, add `--found`, and pass several at once with `--stdin`. Two names \
+for one thing are joined with `one-conv board same TOPIC KEPT OTHER --yes`, by the lead or whoever sees it first. How \
 often two people find the same thing tells how much nobody has found yet. Ten who agree after reading each other are \
 one. A settled claim is closed: nobody confirms it again, and only new evidence reopens it. On a split one, more \
 opinions are worth nothing: find the one experiment that tells the two sides apart and run it. When a search finds \

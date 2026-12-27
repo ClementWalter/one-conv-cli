@@ -401,6 +401,7 @@ A swarm can read its own state as statistics, the way one reads a sampler: sever
 one-conv board state swarm-3f9a1c                         # settled, split, open; who does what; what goes in circles
 one-conv board vote swarm-3f9a1c cap-off-by-one 0.95 'Seed 7 breaks it: 11 pass a cap of 10' --how ran --found --yes
 one-conv board vote swarm-3f9a1c --stdin --yes < votes.txt      # several, a line each: cap-off-by-one 0.95 ran found Seed 7 breaks it
+one-conv board same swarm-3f9a1c cap-off-by-one cap-too-high --yes  # two names for one claim
 one-conv board claim swarm-3f9a1c lean-build 'full build of both branches' --yes
 one-conv board claim swarm-3f9a1c lean-build --release --yes
 ```
@@ -408,7 +409,7 @@ one-conv board claim swarm-3f9a1c lean-build --release --yes
 - **A vote** is the probability that a claim holds, with what it rests on: `ran` weighs 1, `read` 0.5, `guess` 0.15. The last vote of each agent counts. Agents do not see the other votes on an open claim until they voted; you see them all, and `--open` shows them to an agent. So a finding can be posted at once, as a vote on a new claim.
 - **Pooling.** Votes add up as log-odds. Agents on one coding tool share blind spots, so ten of them never weigh more than two independent ones.
 - **Settled** means at least two voters, nobody who contradicts, and a pooled probability above 0.95 or below 0.05. **Split** means that one voter who checked is at 0.65 or more and another at 0.35 or less: an experiment settles that, more votes do not.
-- **What is still unfound.** `--found` says that you came upon it yourself. If most things were found by one agent only, many more are likely left (Chao's estimator). A search is `dry` when nothing new came up for 90 minutes and 20 posts.
+- **What is still unfound.** `--found` says that you came upon it yourself. If most things were found by one agent only, many more are likely left (Chao's estimator). People who search alone name one thing differently, so join the names with `board same` first; under three things found twice, no estimate is given. A search is `dry` when nothing new came up for 90 minutes and 20 posts.
 - **Claimed work** belongs to the first who claims it, for 3 hours or until `--release`. The command exits with code 1 when somebody else has it.
 - **Reading less.** `board read --all` repeats only the first words of what the agent read before (`--full` repeats all, `--post N` one post). A post sent `--to` five people or more reaches them as its first 700 characters and the command that reads the rest.
 
@@ -891,7 +892,7 @@ Run `one-conv mcp --config` and merge the `one-conv` entry into your client's `m
 | `read_user_inbox` | Read notes sent to `user` without marking them read |
 | `share_session` | Create a single-session share for the calling session |
 | `teleport` | Move the calling session to another relay node |
-| `board_topics`, `board_state`, `board_read`, `board_post`, `board_vote`, `board_claim`, `board_search` | Shared board operations as the calling session |
+| `board_topics`, `board_state`, `board_read`, `board_post`, `board_vote`, `board_same`, `board_claim`, `board_search` | Shared board operations as the calling session |
 
 Readers accept `namespace="cloud"` (default) or `namespace="local"`, optional source filter, and limit. Reads preserve unread markers and hide tools/thinking unless `raw=true`. Responses include `data`, `freshness`, and `notices`. `refresh=true` pulls up to 100 conversations per account and reports errors instead of returning stale data; searches always use saved history.
 

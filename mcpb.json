@@ -130,6 +130,7 @@
     "board read",
     "board state",
     "board vote",
+    "board same",
     "board claim",
     "board post",
     "board get",

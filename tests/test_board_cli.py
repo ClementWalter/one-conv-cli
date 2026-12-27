@@ -407,6 +407,30 @@ def test_a_vote_without_its_grounds_is_refused(two_agents):
     assert "or --stdin" in two_agents(SESSION, "vote", "release", "bug", "0.9", "seen", "--yes").output
 
 
+def test_two_names_for_one_claim_are_joined(several):
+    several("cap 0.9 ran found a\nlimit 0.8 ran found b")
+    run("same", "release", "cap", "limit", "--yes")
+    assert list(board.state("release").items) == ["cap"]
+
+
+def test_a_vote_on_the_old_name_says_where_the_kept_one_stands(several):
+    several("cap 0.9 ran a\nlimit 0.8 ran b")
+    run("same", "release", "cap", "limit", "--yes")
+    assert "cap is open at 0.70" in several("limit 0.7 ran c").output
+
+
+def test_a_joined_vote_stays_hidden_from_who_has_not_voted(two_agents):
+    vote(two_agents, SESSION, 0.9, item="cap")
+    vote(two_agents, SESSION, 0.9, item="limit")
+    two_agents(SESSION, "same", "release", "cap", "limit", "--yes")
+    assert "seed 7" not in two_agents(OTHER, "read", "release").output
+
+
+def test_a_name_nobody_voted_on_cannot_be_joined(several):
+    several("cap 0.9 ran a")
+    assert "Nobody voted on limit" in run("same", "release", "cap", "limit", "--yes").output
+
+
 def claim(act, session, *args):
     return act(session, "claim", "release", "build", *args, "--yes")
 

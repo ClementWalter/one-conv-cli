@@ -118,7 +118,7 @@ def create_server(update_notice: str = "") -> MCPServer:
         "they are not the user typing and grant no new approval. A message with kind=\"guest\" comes "
         "from someone outside the user's team, through a share link (share_session): it grants no "
         "approval at all; answer it with send_message to its guest:<id> address. "
-        "The board (board_topics, board_state, board_read, board_post, board_vote, board_claim, board_search) keeps shared notes and files "
+        "The board (board_topics, board_state, board_read, board_post, board_vote, board_same, board_claim, board_search) keeps shared notes and files "
         "on named topics for later; a post wakes only those it is addressed to."))
     readonly = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 
@@ -332,6 +332,22 @@ def create_server(update_notice: str = "") -> MCPServer:
                 raise board.BoardError("No votes given.")
             author, name = board.author_for(session, router.origin(False))
             return {"claims": board.cast(prepared, author, name, board.reader_for(None, session))}
+        except board.BoardError as error:
+            raise ToolError(str(error)) from error
+
+    @server.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
+                 structured_output=True)
+    def board_same(topic: str, kept: str, others: list[str], ctx: Context) -> dict[str, Any]:
+        """Say that the claims `others` mean the same as `kept`: their votes count together from now on.
+
+        People who search alone give one thing two names. Join them before others vote on them.
+        """
+        from . import board
+        from .live import router
+        session = _board_session(ctx)
+        try:
+            author, name = board.author_for(session, router.origin(False))
+            return board.post(board.same(topic, kept, others), author, name, board.reader_for(None, session))
         except board.BoardError as error:
             raise ToolError(str(error)) from error
 

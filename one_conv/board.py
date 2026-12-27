@@ -267,10 +267,17 @@ def cast(prepared: list[dict], author: str, name: str, reader: str) -> list[dict
     from .live import pulse
     for each in prepared:
         post(each, author, name, reader)
-    known = state(prepared[0]["topic"]).items
     return [{"item": item.name, "status": item.status, "p": round(item.p, 3), "weight": round(item.weight, 2),
              "votes": [{"by": vote.by, "p": vote.p, "how": vote.how, "why": pulse.headline(vote.why)} for vote in item.votes]}
-            for item in (known[name] for name in dict.fromkeys(each["tags"][-1] for each in prepared))]
+            for item in _standing(prepared[0]["topic"], [each["tags"][-1] for each in prepared])]
+
+
+def _standing(topic: str, voted: list[str]) -> list:
+    """The claims behind the names in `voted`, each once."""
+    from .live import pulse
+    posts = read_all(topic)
+    known, joined = pulse.items(posts), pulse.names(posts)
+    return [known[name] for name in dict.fromkeys(joined.get(name, name) for name in voted)]
 
 
 def _anew(prepared: dict) -> dict:
@@ -282,6 +289,19 @@ def voter(reader: str) -> str:
     """The reader as posts name it, `NODE/harness:id`; empty for the person, from whom nothing is hidden."""
     from .live import spawn_remote
     return "" if reader == USER else spawn_remote.qualify(reader)
+
+
+def same(topic: str, kept: str, others: Iterable[str]) -> dict:
+    """The checked post that joins claims which mean the same under the name `kept`; BoardError for one nobody voted on."""
+    from .live import pulse
+    posts = read_all(check_topic(topic))
+    voted = {found.item for row in posts if (found := pulse.read_vote(row))}
+    others = [name for name in dict.fromkeys(others) if name != kept]
+    if missing := [name for name in (kept, *others) if name not in voted]:
+        raise BoardError(f"Nobody voted on {', '.join(missing)}: see `one-conv board state {topic}`.")
+    if not others:
+        raise BoardError("Name the claim to keep, then those that mean the same.")
+    return _anew(plan(topic, pulse.same_text(kept, others), [pulse.SAME, kept]))
 
 
 def _item(name: str) -> str:
@@ -336,10 +356,13 @@ def sealed(topic: str, rows: list[dict], reader: str) -> list[dict]:
     votes, me = [found for row in rows if (found := pulse.read_vote(row))], voter(reader)
     if not me or not votes:
         return rows
-    known = state(topic).items
-    closed = {name for name, item in known.items() if item.status == "open" and all(cast.by != me for cast in item.votes)}
+    posts = read_all(topic)
+    joined = pulse.names(posts)
+    closed = {name for name, item in pulse.items(posts).items()
+              if item.status == "open" and all(cast.by != me for cast in item.votes)}
+    votes = {found.item: joined.get(found.item, found.item) for found in votes}
     return [{**row, "text": f"vote on {found.item}, hidden until yours: `one-conv board vote {topic} {found.item} P WHY --how HOW --yes`"}
-            if (found := pulse.read_vote(row)) and found.item in closed else row for row in rows]
+            if (found := pulse.read_vote(row)) and votes[found.item] in closed else row for row in rows]
 
 
 def sealed_results(rows: list[dict], reader: str) -> list[dict]:

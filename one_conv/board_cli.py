@@ -235,6 +235,32 @@ def build_board_group() -> click.Group:
             for each in row["votes"] if len(standing) == 1 or len(row["votes"]) > 1 else []:
                 click.echo(f"  {each['p']:.2f} {each['how']:<5} {each['by']}: {each['why']}")
 
+    @group.command("same", context_settings=HELP, epilog=examples(
+        "one-conv board same swarm-3f9a1c cap-per-account cap-shared cap-keyed-by-day --yes"))
+    @click.argument("topic")
+    @click.argument("kept")
+    @click.argument("others", nargs=-1, required=True)
+    @click.option("--yes", is_flag=True, help="Actually join them. Without it, prints what would be posted.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit the receipt as JSON.")
+    def same_command(topic, kept, others, yes, as_json):
+        """Say that OTHERS mean the same claim as KEPT: their votes count together from now on.
+
+        People who search alone give one thing two names. Join them before the claims are voted on by others:
+        until then nothing seems found twice, and the estimate of what is still unfound means nothing.
+        """
+        from .live import router
+        try:
+            prepared = board.same(topic, kept, others)
+            if not yes:
+                click.echo(f"DRY-RUN (nothing posted). Re-run with --yes to post:\n  {prepared['text']}")
+                return
+            session = _session()
+            author, name = board.author_for(session, router.origin(sys.stdin.isatty()))
+            receipt = board.post(prepared, author, name, board.reader_for(None, session))
+        except board.BoardError as error:
+            fail(error)
+        click.echo(json.dumps(receipt) if as_json else f"{kept} now includes {', '.join(others)}")
+
     @group.command("claim", context_settings=HELP, epilog=examples(
         "one-conv board claim swarm-3f9a1c lean-build 'full build of both branches' --yes",
         "one-conv board claim swarm-3f9a1c lean-build --release --yes"))

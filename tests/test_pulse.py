@@ -105,6 +105,43 @@ def test_a_guess_contradicts_nobody(topic):
     assert topic.item().status == "settled"
 
 
+# --- one claim under two names ------------------------------------------------------------------------
+
+@pytest.fixture
+def twins(topic):
+    """One bug found by two people under two names."""
+    return topic.vote("mac/claude:a", "cap", 0.95, found=True).vote("mac/codex:b", "limit", 0.95, found=True)
+
+
+def test_joined_names_count_as_one_claim(twins):
+    twins.post("mac/claude:a", pulse.same_text("cap", ["limit"]), pulse.SAME, "cap")
+    assert [(item.name, item.status) for item in twins.state().items.values()] == [("cap", "settled")]
+
+
+def test_what_two_people_named_differently_was_found_twice(twins):
+    twins.post("mac/claude:a", pulse.same_text("cap", ["limit"]), pulse.SAME, "cap")
+    assert twins.state().unseen == (0.0, 0, 1)
+
+
+def test_a_vote_on_the_old_name_counts_for_the_kept_one(twins):
+    twins.post("mac/claude:a", pulse.same_text("cap", ["limit"]), pulse.SAME, "cap").vote("mac/omp:c", "limit", 0.9)
+    assert len(twins.item("cap").votes) == 3
+
+
+def test_names_join_through_each_other(twins):
+    twins.post("x", pulse.same_text("cap", ["limit"]), pulse.SAME).post("x", pulse.same_text("quota", ["cap"]), pulse.SAME)
+    assert pulse.names(twins.posts) == {"limit": "quota", "cap": "quota"}
+
+
+def test_joining_both_ways_keeps_the_first_name(twins):
+    twins.post("x", pulse.same_text("cap", ["limit"]), pulse.SAME).post("x", pulse.same_text("limit", ["cap"]), pulse.SAME)
+    assert pulse.names(twins.posts) == {"limit": "cap"}
+
+
+def test_too_little_overlap_gives_no_estimate(twins):
+    assert "too few found twice to tell what is left" in "\n".join(pulse.lines(twins.state(), "t"))
+
+
 # --- claimed work -----------------------------------------------------------------------------------
 
 def test_the_first_to_claim_has_the_work(topic):

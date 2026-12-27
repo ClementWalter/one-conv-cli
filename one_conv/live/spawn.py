@@ -57,7 +57,7 @@ HARNESS_CLI = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "
 # The tools an agent needs to report, ask, follow its peers and share notes; the cloud account tools stay gated.
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
          "pack_conversations", "find_conversations", "board_topics", "board_read", "board_post", "board_search",
-         "board_state", "board_vote", "board_claim")
+         "board_state", "board_vote", "board_same", "board_claim")
 
 # The one-conv commands that touch nothing but one-conv's own notes and messages. agy holds them back because their files lie
 # outside the folder. None of them runs another command: `live run`, `live check` and `live spawn` stay with agy's reviewer.

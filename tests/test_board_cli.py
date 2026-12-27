@@ -9,7 +9,7 @@ from click.testing import CliRunner
 from mcp import Client
 
 from one_conv import board, board_cli, mcp_server
-from one_conv.live import router
+from one_conv.live import pulse, router
 from one_conv.live.model import LiveSession
 from one_conv_cli import cli
 from test_live_hub import call, hub  # noqa: F401  (fixture)
@@ -295,3 +295,193 @@ def test_an_unknown_sender_is_still_refused(relay, monkeypatch):
     monkeypatch.setattr(router, "list_all", lambda harness=None: [])
     with pytest.raises(board.BoardError, match="this node published"):
         board.post(board.plan("swarm-ab12", "hello"), "claude:ghost", "ghost", "claude:ghost")
+
+
+# --- votes, claimed work, and where a topic stands ------------------------------------------------------
+
+OTHER = LiveSession("codex", "bbb", title="second opinion")
+
+
+@pytest.fixture
+def two_agents(relay, monkeypatch):
+    """`act(session, *args)` runs a board command as that agent; both are published by this node."""
+    url, token = relay
+    call(url, "/v1/sessions", token, "PUT", {"sessions": [{"address": "claude:aaa"}, {"address": "codex:bbb"}]})
+
+    def act(session, *args):
+        monkeypatch.setattr(board_cli, "_session", lambda: session)
+        return run(*args)
+    return act
+
+
+def vote(act, session, p, item="bug"):
+    return act(session, "vote", "release", item, str(p), "seed 7 breaks it", "--how", "ran", "--yes")
+
+
+def test_a_vote_without_yes_posts_nothing(two_agents):
+    two_agents(SESSION, "vote", "release", "bug", "0.9", "seen", "--how", "ran")
+    assert run("topics", "--json").output.strip() == "[]"
+
+
+def test_a_vote_says_where_the_claim_stands(two_agents):
+    assert "bug is open at 0.90: 1 votes" in vote(two_agents, SESSION, 0.9).output
+
+
+def test_two_votes_settle_a_claim(two_agents):
+    vote(two_agents, SESSION, 0.96)
+    assert "bug is settled" in vote(two_agents, OTHER, 0.96).output
+
+
+def test_a_mind_changed_back_counts(two_agents):
+    for p in (0.9, 0.2, 0.9):
+        result = vote(two_agents, SESSION, p)
+    assert "bug is open at 0.90" in result.output
+
+
+@pytest.mark.parametrize("p", ["1.2", "-1"])
+def test_a_vote_is_a_probability(two_agents, p):
+    assert "from 0 to 1" in two_agents(SESSION, "vote", "release", "bug", "--how", "ran", "--", p, "seen").output
+
+
+def test_a_vote_names_a_claim_not_a_kind_of_post(two_agents):
+    assert "Name it in one lowercase word" in vote(two_agents, SESSION, 0.9, item="decision").output
+
+
+def test_a_vote_on_an_open_claim_is_hidden_from_who_has_not_voted(two_agents):
+    vote(two_agents, SESSION, 0.9)
+    assert "seed 7" not in two_agents(OTHER, "read", "release", "--all", "--full").output
+
+
+def test_search_hides_the_same_vote(two_agents):
+    vote(two_agents, SESSION, 0.9)
+    assert "0.9" not in two_agents(OTHER, "search", "seed 7").output
+
+
+def test_a_vote_shows_the_others_afterwards(two_agents):
+    vote(two_agents, SESSION, 0.9)
+    assert "0.90 ran   mac/claude:aaa: seed 7 breaks it" in vote(two_agents, OTHER, 0.7).output
+
+
+def test_the_person_reads_every_vote(two_agents):
+    vote(two_agents, SESSION, 0.9)
+    assert "seed 7" in two_agents(None, "read", "release", "--all").output
+
+
+def test_state_hides_an_estimate_until_the_agent_voted(two_agents):
+    vote(two_agents, SESSION, 0.9)
+    assert "bug (1 vote, hidden until yours)" in two_agents(OTHER, "state", "release").output
+
+
+def test_state_open_shows_it(two_agents):
+    vote(two_agents, SESSION, 0.9)
+    assert "bug 0.90" in two_agents(OTHER, "state", "release", "--open").output
+
+
+def claim(act, session, *args):
+    return act(session, "claim", "release", "build", *args, "--yes")
+
+
+def test_claimed_work_is_refused_to_another_agent(two_agents):
+    claim(two_agents, SESSION)
+    assert claim(two_agents, OTHER).exit_code == 1
+
+
+def test_free_work_can_be_claimed_on_a_new_topic(two_agents):
+    assert claim(two_agents, SESSION).exit_code == 0
+
+
+def test_a_topic_without_posts_has_no_state(two_agents):
+    assert "no topic named release" in two_agents(SESSION, "state", "release").output
+
+
+def test_the_refusal_names_who_has_it(two_agents):
+    claim(two_agents, SESSION, "both branches")
+    assert "build is taken by mac/claude:aaa" in claim(two_agents, OTHER).output
+
+
+def test_an_agent_can_renew_its_claim(two_agents):
+    claim(two_agents, SESSION)
+    assert claim(two_agents, SESSION).output == "yours: build\n"
+
+
+def test_released_work_can_be_claimed_again_at_once(two_agents):
+    for extra in ((), ("--release",), ()):
+        claim(two_agents, SESSION, *extra)
+    assert claim(two_agents, OTHER).exit_code == 1
+
+
+def test_the_loser_of_a_race_is_refused(two_agents, monkeypatch):
+    claim(two_agents, SESSION)
+    states = [pulse.state([]), board.state("release")]
+    monkeypatch.setattr(board, "state", lambda topic: states.pop(0))
+    assert claim(two_agents, OTHER).exit_code == 1
+
+
+def test_all_repeats_only_the_first_words_of_what_was_read(relay):
+    posted("release", "word " * 200)
+    run("read", "release", "--as", "r")
+    assert len(read_json("release", "--as", "r", "--all")["posts"][0]["text"]) == 160
+
+
+def test_full_repeats_it_all(relay):
+    posted("release", "word " * 200)
+    run("read", "release", "--as", "r")
+    assert len(read_json("release", "--as", "r", "--all", "--full")["posts"][0]["text"]) == 1000
+
+
+def test_all_shows_unread_posts_in_full(relay):
+    posted("release", "word " * 200)
+    assert len(read_json("release", "--as", "r", "--all")["posts"][0]["text"]) == 1000
+
+
+def test_one_post_is_read_by_its_number(relay):
+    posted("release", "one")
+    seq = posted("release", "two")["seq"]
+    posted("release", "three")
+    assert [p["text"] for p in read_json("release", "--post", str(seq))["posts"]] == ["two"]
+
+
+def test_a_number_without_a_post_is_refused(relay):
+    posted("release", "one")
+    assert "No live post #999" in run("read", "release", "--post", "999").output
+
+
+@pytest.fixture
+def announced(relay, monkeypatch):
+    """The characters each of `people` gets of a post of 3000."""
+    sent = []
+    monkeypatch.setattr(router, "send", lambda target, message, *a, **k: sent.append(message) or {"status": "delivered"})
+
+    def to(people):
+        prepared = board.plan("release", "x" * 3000)
+        board.announce(prepared, {"seq": 7}, [f"claude:{n}" for n in range(people)], None, "user")
+        return sent[0].count("x")
+    return to
+
+
+def test_a_post_reaches_a_few_people_whole(announced):
+    assert announced(board.BROADCAST - 1) >= 3000
+
+
+def test_a_post_to_many_reaches_them_as_its_beginning(announced):
+    assert announced(board.BROADCAST) < 800
+
+
+def test_the_state_tool_answers_in_words(relay):
+    posted("release", "ship it", "--tag", "decision")
+    assert "decision #1: ship it" in call_tool("board_state", {"topic": "release"})[1]["summary"]
+
+
+def test_the_vote_tool_says_where_the_claim_stands(relay):
+    answer = call_tool("board_vote", {"topic": "release", "item": "bug", "probability": 0.9, "why": "seen", "how": "ran"})
+    assert answer[1]["status"] == "open"
+
+
+def test_the_claim_tool_takes_the_work(relay):
+    call_tool("board_claim", {"topic": "release", "work": "build"})
+    assert board.state("release").claims["build"].by == "mac/claude:aaa"
+
+
+def test_the_read_tool_returns_one_post(relay):
+    seq = posted("release", "one")["seq"]
+    assert call_tool("board_read", {"topic": "release", "posts": [seq]})[1]["posts"][0]["text"] == "one"

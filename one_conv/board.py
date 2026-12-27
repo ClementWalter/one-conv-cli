@@ -16,6 +16,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import time
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -38,6 +39,8 @@ TAGS_PER_POST = 8
 PAGE = 200
 READER_LIMIT = 200
 USER = "user"
+# Characters of a vote's reasons, and of a post an agent gets again in full.
+VOTE_CHARS, REPEATED_CHARS = 700, 200
 # Retries of one post within this window reuse its id, so the relay stores it once.
 IDEMPOTENCY_WINDOW_SECONDS = 600
 # A board file may be 25 MB: give its transfer more than a message's time.
@@ -48,6 +51,10 @@ NO_RELAY = ("The board lives on the live relay, and this machine has no relay co
 
 class BoardError(Exception):
     """A board request that cannot go through, in words the caller can act on."""
+
+
+class NoTopic(BoardError):
+    """Nobody has posted on the topic."""
 
 
 def client() -> hubclient.HubClient:
@@ -63,7 +70,9 @@ def client() -> hubclient.HubClient:
 def _call(method: str, path: str, body: dict | None = None) -> dict:
     try:
         return client().request(method, path, body)
-    except (hubclient.HubRefused, hubclient.HubUnavailable) as error:
+    except hubclient.HubRefused as error:
+        raise (NoTopic if error.status == 404 and "no topic" in str(error) else BoardError)(str(error)) from None
+    except hubclient.HubUnavailable as error:
         raise BoardError(str(error)) from None
 
 
@@ -167,7 +176,7 @@ def read(topic: str, reader: str, tags=(), limit: int = 50, peek: bool = False, 
          after: int | None = None) -> dict:
     """Posts past the reader's position (or `after`), oldest first, then marked read unless `peek`.
 
-    `show_all` returns the newest `limit` posts, read or not, and moves nothing. An explicit
+    `show_all` returns the newest `limit` posts, read or not, and moves nothing; `seen` is the position then. An explicit
     `after` reads from there and moves nothing either.
     """
     tags, limit = check_tags(tags), max(1, min(limit, PAGE))
@@ -178,7 +187,7 @@ def read(topic: str, reader: str, tags=(), limit: int = 50, peek: bool = False, 
             page = _page(topic, cursor, tags, PAGE)
             newest = (newest + page["posts"])[-limit:]
             if len(page["posts"]) < PAGE:
-                return {**page, "posts": newest, "reader": reader}
+                return {**page, "posts": newest, "reader": reader, "seen": int(positions(reader).get(key, 0))}
             cursor = page["posts"][-1]["seq"]
     with _positions() as data:
         mine = _mine(data, reader)
@@ -199,6 +208,117 @@ def read_all(topic: str) -> list[dict]:
         posts += page
         if len(page) < PAGE:
             return posts
+
+
+def shown(rows: list[dict], reader: str, seen: int, full: bool = False) -> list[dict]:
+    """The posts as an agent gets them again: those it read before as a headline, since every repeat costs it a full reading."""
+    from .live import pulse
+    if full or reader == USER:
+        return rows
+    return [{**row, "text": pulse.headline(row["text"]), "read_before": True}
+            if row["seq"] <= seen and len(row.get("text") or "") > REPEATED_CHARS else row for row in rows]
+
+
+def numbered(topic: str, wanted: Iterable[int]) -> list[dict]:
+    """The posts with these numbers, in full; moves no position."""
+    found = []
+    for seq in dict.fromkeys(wanted):
+        rows = [row for row in _page(topic, seq - 1, [], 1)["posts"] if row["seq"] == seq]
+        if not rows:
+            raise BoardError(f"No live post #{seq} on {topic}.")
+        found += rows
+    return found
+
+
+# --- what the topic knows -------------------------------------------------------------------------
+
+
+def vote(topic: str, item: str, p: float, why: str, how: str, found: bool = False) -> dict:
+    """The checked post of a vote: the probability that claim `item` holds, and what it rests on."""
+    from .live import pulse
+    if how not in pulse.HOW:
+        raise BoardError(f"A vote rests on one of {', '.join(pulse.HOW)}, not {how!r}.")
+    if not 0 <= p <= 1:
+        raise BoardError(f"A vote is a probability from 0 to 1, not {p:g}.")
+    if not why.strip() or len(why) > VOTE_CHARS:
+        raise BoardError(f"Say in at most {VOTE_CHARS} characters what you saw that makes you vote so. Attach or post the rest.")
+    return _anew(plan(topic, pulse.vote_text(_item(item), p, how, found, why), [pulse.VOTE, item]))
+
+
+def _anew(prepared: dict) -> dict:
+    """A post that counts even when it repeats one of minutes ago: work taken again, a mind changed back."""
+    return {**prepared, "once": [secrets.token_hex(8)]}
+
+
+def voter(reader: str) -> str:
+    """The reader as posts name it, `NODE/harness:id`; empty for the person, from whom nothing is hidden."""
+    from .live import spawn_remote
+    return "" if reader == USER else spawn_remote.qualify(reader)
+
+
+def _item(name: str) -> str:
+    from .live import pulse
+    if not TAG.fullmatch(name) or name in pulse.RESERVED:
+        raise BoardError(f"Name it in one lowercase word (letters, digits, dashes, at most 32) that is not a kind of post, unlike {name!r}.")
+    return name
+
+
+def state(topic: str):
+    """`pulse.State` of the topic."""
+    from .live import pulse
+    return pulse.state(read_all(check_topic(topic)))
+
+
+def holder(topic: str, item: str):
+    """The `pulse.Claim` on a piece of work, None when it is free, also on a topic nobody has posted on."""
+    try:
+        return state(topic).claims.get(item)
+    except NoTopic:
+        return None
+
+
+def claim(topic: str, item: str, author: str, name: str, reader: str, note: str = "", release: bool = False) -> dict:
+    """Take a piece of work, or give it back; BoardError when somebody else has it.
+
+    The relay numbers posts, so of two that claim at once the lower number has it, whichever machine asks.
+    """
+    from .live import pulse, spawn_remote
+    _item(item)
+    me = spawn_remote.qualify(author)
+
+    def other():
+        held = holder(topic, item)
+        return held if held and held.by != me else None
+
+    def taken(held) -> BoardError:
+        return BoardError(f"{item} is taken by {held.by} since {time.strftime('%H:%M', time.localtime(held.at))}"
+                          + (f" ({pulse.headline(held.note, 80)})" if held.note else "") + ". Take other work, or ask them.")
+    if held := other():
+        raise taken(held)
+    text = pulse.claim_text(item, note, release)
+    receipt = post(_anew(plan(topic, text, [pulse.CLAIM, item])), author, name, reader)
+    if not release and (held := other()):
+        raise taken(held)
+    return receipt
+
+
+def sealed(topic: str, rows: list[dict], reader: str) -> list[dict]:
+    """The posts, without the votes on an open claim that `reader` has not voted on: an opinion read first is copied."""
+    from .live import pulse
+    votes, me = [found for row in rows if (found := pulse.read_vote(row))], voter(reader)
+    if not me or not votes:
+        return rows
+    known = state(topic).items
+    closed = {name for name, item in known.items() if item.status == "open" and all(cast.by != me for cast in item.votes)}
+    return [{**row, "text": f"vote on {found.item}, hidden until yours: `one-conv board vote {topic} {found.item} P WHY --how HOW --yes`"}
+            if (found := pulse.read_vote(row)) and found.item in closed else row for row in rows]
+
+
+def sealed_results(rows: list[dict], reader: str) -> list[dict]:
+    """`sealed` for search results, which come from several topics."""
+    kept = {row["id"]: row for topic in {row["topic"] for row in rows}
+            for row in sealed(topic, [row for row in rows if row["topic"] == topic], reader)}
+    return [kept[row["id"]] for row in rows]
 
 
 def _digest(path: Path) -> str:
@@ -237,7 +357,7 @@ def post_id(author: str, prepared: dict, title: str, at: float) -> str:
     """The same post from the same author within the window gets the same id, so a retry is stored once."""
     files = [[f["name"], f["sha256"]] for f in prepared["files"]]
     payload = [author, prepared["topic"], title, prepared["text"], prepared["tags"], files,
-               int(at // IDEMPOTENCY_WINDOW_SECONDS)]
+               int(at // IDEMPOTENCY_WINDOW_SECONDS), *prepared.get("once", [])]
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()[:32]
 
 
@@ -325,8 +445,8 @@ def unread_lines(reader: str) -> list[str]:
 SWARM_TOPIC = re.compile(r"swarm-([0-9a-f]{6})")
 # Who a post on a swarm's topic can be addressed to besides an address or an @name.
 LEAD, TEAM = "lead", "team"
-# Characters of a post its message repeats.
-ANNOUNCED_CHARS = 4000
+# Characters of a post its message repeats, and of one that goes to BROADCAST people or more: each of them pays for it.
+ANNOUNCED_CHARS, BROADCAST_CHARS, BROADCAST = 4000, 700, 5
 
 
 def recipients(topic: str, wanted: Iterable[str], author: str = "") -> list[str]:
@@ -359,7 +479,9 @@ def recipients(topic: str, wanted: Iterable[str], author: str = "") -> list[str]
 def announce(prepared: dict, receipt: dict, to: list[str], session, origin: str) -> list[dict]:
     """Send a stored post to those it is addressed to; what became of each message."""
     topic, text = prepared["topic"], prepared["text"]
-    shown = text if len(text) <= ANNOUNCED_CHARS else text[:ANNOUNCED_CHARS] + "\n… (the rest is on the board)"
+    size = BROADCAST_CHARS if len(to) >= BROADCAST else ANNOUNCED_CHARS
+    shown = text if len(text) <= size else (text[:size] + f"\n… (the rest: `one-conv board read {topic} --post {receipt['seq']}`, if it "
+                                            "concerns your work)")
     message = (f"Board post #{receipt['seq']} on `{topic}`" + (f" [{', '.join(prepared['tags'])}]" if prepared["tags"] else "")
                + f", addressed to you:\n{shown}"
                + "".join(f"\nfile: {file['name']}" for file in prepared["files"])

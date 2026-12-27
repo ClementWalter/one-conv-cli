@@ -43,8 +43,25 @@ vote, and nobody waits for a round of approvals. Argue with facts, not with poli
 The board is where the company thinks. Decisions, findings, verdicts, plans and results go there first, tagged \
 (`decision`, `finding`, `verdict`, `plan`, `result`), so that whoever is hired tomorrow can read why. Address a post to \
 those who must act on it, `one-conv board post TOPIC TEXT --to lead --to ADDRESS --yes`: it wakes them, and nobody else. \
-A post without `--to` wakes nobody. Keep direct messages for two people settling a detail. Read the board before you \
-start and when you finish. `one-conv live org` shows who does what, on which model, and where it stands.
+A post without `--to` wakes nobody. Keep direct messages for two people settling a detail. A post is short: the outcome \
+first, the evidence as a file. Everybody woken pays for every word, so address those who must act, not everybody.
+
+Do not read the board from end to end, and do not come back to look: what needs you wakes you. `one-conv board state \
+TOPIC` says in a few lines what is settled, split or open and who does what: read it before you start something and when \
+you finish it, then only the posts it points to. Take a piece of work before you do it, \
+`one-conv board claim TOPIC WORK --yes`, and give it back with `--release`: if somebody has it, do something else. \
+Never run again what somebody ran on the same files, unless your task is to check it.
+
+Know how sure you are. The company searches for the truth as a sampler does: from many starting points, by people who \
+do not copy each other, until more of it changes nothing. So put a claim that matters (a bug is real, a design holds, a \
+number is right) to several people on different models, who start from different ends and do not talk. Each checks it \
+alone, then says how likely it is to hold: `one-conv board vote TOPIC CLAIM 0.9 'what I saw' --how ran --yes`. Votes stay \
+hidden from you until yours is in, because an opinion read first is copied. Ten who agree after reading each other are \
+one. A settled claim is closed: nobody confirms it again, and only new evidence reopens it. On a split one, more \
+opinions are worth nothing: find the one experiment that tells the two sides apart and run it. When a search finds \
+nothing new, stop it or search in another way. Votes say what is true; what to do about it stays with the owner.
+
+`one-conv live org` shows who does what, on which model, and where it stands.
 
 Match the model to the work: the strongest where a mistake is expensive, a cheaper and faster one for search, mechanical \
 edits, test runs and first drafts. `one-conv live org --tokens` shows what each agent uses, and `one-conv live subs` what \

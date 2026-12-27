@@ -747,6 +747,9 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
     sharing = shared.Sharing(urlsplit(hub).netloc) if hub.startswith("https://") else None
     holding = HeldDelivery()
     holding.start()
+    from . import prompts
+    guard = prompts.Guard()
+    guard.start()
     listing = Listing()
     listing.start()
     _report(hub=hub, node=node, started=time.time(), last_error=None)
@@ -804,6 +807,7 @@ def serve(hub: str, node: str, token: str, hub_port: int = 8789, stopping=None,
         return 0
     finally:
         holding.stop()
+        guard.stop()
         listing.stop()
         archive.stop()
         if sharing:

@@ -5,8 +5,9 @@ prompt nobody answers, is reported to the lead, who replaces it or reassigns its
 goes quiet is woken; a lead that is lost is replaced by the first member still working. The
 initiator hears from the watcher once at most: when no member is left to lead.
 
-A prompt left open is refused with Escape, the answer that approves nothing and changes no setting.
-In `ask` mode prompts belong to the person, so the watcher leaves them open and reports nothing.
+A question on a member's screen is refused with Escape, the answer that approves nothing and changes no
+setting: within seconds, by prompts.py, which also sends the member on. The check here is the net below
+it, for a machine that did not. In `ask` mode questions belong to the person, so the watcher leaves them open.
 
 Members on other machines are seen through their machine's bridge. A machine that does not answer
 says nothing about its members: they are away, not lost, and the lead is told so. They are lost
@@ -26,7 +27,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import relief, remote, router, spawn, spawn_remote, subs, swarm, swarm_control
+from . import prompts, relief, remote, router, spawn, spawn_remote, subs, swarm, swarm_control
 from .service import LAUNCHER
 
 logger = logging.getLogger(__name__)
@@ -458,7 +459,13 @@ def start(swarm_id: str, mode: str, backups: tuple[str, ...] = ()) -> None:
                                                   *(part for spec in backups for part in ("--backup", spec))])
 
 
-def run(swarm_id: str, mode: str, backups: list[swarm.Member] | None = None, sleep: Callable[[float], None] = time.sleep) -> None:
-    watch = Watch(swarm_id, mode, backups=backups)
+def run(swarm_id: str, mode: str, backups: list[swarm.Member] | None = None, sleep: Callable[[float], None] = time.sleep,
+        refuser: prompts.Refuser | None = None) -> None:
+    watch, refuser = Watch(swarm_id, mode, backups=backups), refuser or prompts.Refuser()
     while watch.check():
-        sleep(CHECK_SECONDS)
+        for _ in range(round(CHECK_SECONDS / prompts.GLANCE_SECONDS)):
+            sleep(prompts.GLANCE_SECONDS)
+            try:
+                refuser.glance(lambda row: row.swarm == swarm_id)
+            except (OSError, RuntimeError) as error:
+                logger.warning("swarm %s: could not look for open questions: %s", swarm_id, error)

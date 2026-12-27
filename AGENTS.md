@@ -320,7 +320,9 @@ Claude Code in `yolo` mode needs your consent once per machine. Until you give i
 | Oh My Pi | Not pre-approved; own settings apply | Decided by Oh My Pi |
 | `agy` | `--settings`, for this session only; your own rules still apply | Trusted for this session via `--settings`; started with `--csrf_token` like `live agy` |
 
-An organization can restrict `agy`: `--mode yolo` then behaves like `auto`, and `agy` still asks before some actions.
+An organization can restrict `agy`: `--mode yolo` then behaves like `auto`. `agy` runs commands in its sandbox without asking, reviews by itself those that need to leave it, and asks about the few it holds back. In a swarm such a question is refused within seconds, so it never waits for you. Only the organization's admin can lift the limit, with the Turbo permission preset in the Gemini Admin Console.
+
+Without its sandbox, `agy` asks before every command. Ubuntu 23.10 and later block it: `live install` then adds an AppArmor profile that lets `agy` alone start it (`/etc/apparmor.d/one-conv-agy`, needs `sudo` without a password).
 
 When Codex asks to review new or changed hooks, `live spawn` answers "Continue without trusting" so hooks stay off. Trust them interactively in `codex` if spawned agents should run them.
 
@@ -356,7 +358,7 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 
 | It sees | It does |
 | --- | --- |
-| A prompt unanswered for 2 checks (15 while a terminal is attached) | Refuses it with Escape, which approves nothing, and tells the lead to reassign the work |
+| A question on a member's screen | Refuses it within about 10 seconds with Escape, which approves nothing, and tells the member to go on another way. While a terminal is attached, you get 15 minutes to answer |
 | A member that ended, or that ignores Escape | Tells the lead to clear and replace it |
 | A lead quiet for 15 minutes while others moved | Wakes it with the list of quiet members |
 | A lead that ended or ignores the wake-up | Makes the first working member the lead and tells the team |

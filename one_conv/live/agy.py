@@ -253,8 +253,8 @@ def launch_command(args: list[str]) -> tuple[list[str], dict]:
     return ["agy", f"--csrf_token={token}", *args], {**os.environ, TOKEN_ENV: token}
 
 
-def session_settings(cwd: str, tools: Iterable[str]) -> dict:
-    """agy's settings for one session that nobody watches: `cwd` is trusted and the one-conv `tools` need no answer.
+def session_settings(cwd: str, tools: Iterable[str], commands: Iterable[str] = ()) -> dict:
+    """agy's settings for one session that nobody watches: `cwd` is trusted, the one-conv `tools` and shell `commands` need no answer.
 
     A key given for a session replaces the saved one, so the user's own rules are repeated: a denied tool stays denied.
     """
@@ -265,7 +265,8 @@ def session_settings(cwd: str, tools: Iterable[str]) -> dict:
     rules = saved.get("permissions") or {}
     # agy compares the folder's name as it was given, which differs from the real one behind a link.
     folders = [*(saved.get("trustedWorkspaces") or []), cwd, os.path.realpath(cwd)]
-    allowed = [*(rules.get("allow") or []), *(f"mcp(one-conv/{tool})" for tool in tools)]
+    allowed = [*(rules.get("allow") or []), *(f"mcp(one-conv/{tool})" for tool in tools),
+               *(f"command({command})" for command in commands)]
     return {"trustedWorkspaces": list(dict.fromkeys(folders)), "permissions": {**rules, "allow": list(dict.fromkeys(allowed))}}
 
 

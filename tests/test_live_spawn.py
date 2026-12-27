@@ -142,7 +142,8 @@ def test_agy_launch_passes_its_language_server_token(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["auto", "yolo"])
 def test_an_agy_nobody_watches_is_told_to_use_the_tools(mode):
-    assert spawn.launch("agy", "brief", "/w", [], mode).argv[-1] == f"brief\n\n{spawn.AGY_UNWATCHED}"
+    command = spawn.launch("agy", "brief", "/w", [], mode)
+    assert command.argv[-1] == f"brief\n\n{spawn.AGY_UNWATCHED.format(scratch=command.scratch)}"
 
 
 def test_an_agy_whose_user_answers_gets_its_brief_alone():
@@ -545,6 +546,8 @@ def test_claim_leaves_a_session_that_runs_in_another_spawns_pane(monkeypatch):
 def _refusing(taken):
     """A tmux that refuses to start a session whose name is in `taken`, as tmux does, and starts any other."""
     def tmux(*args):
+        if args[0] == "set-option":
+            return subprocess.CompletedProcess(args, 0, "", "")
         name = args[args.index("-s") + 1]
         if name in taken:
             return subprocess.CompletedProcess(args, 1, "", f"duplicate session: {name}")

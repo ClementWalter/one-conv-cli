@@ -245,6 +245,34 @@ def vote(topic: str, item: str, p: float, why: str, how: str, found: bool = Fals
     return _anew(plan(topic, pulse.vote_text(_item(item), p, how, found, why), [pulse.VOTE, item]))
 
 
+_VOTE_LINE = re.compile(r"(?P<item>\S+)\s+(?P<p>[\d.]+)\s+(?P<how>\w+)(?P<found>\s+found\b)?\s+(?P<why>\S.*)")
+
+
+def votes(topic: str, text: str) -> list[dict]:
+    """The checked votes of `text`, one a line: ITEM P ran|read|guess [found] WHY. All are checked before any is sent."""
+    prepared = []
+    for line in filter(None, map(str.strip, text.splitlines())):
+        found = _VOTE_LINE.fullmatch(line)
+        try:
+            prepared.append(vote(topic, found["item"], float(found["p"]), found["why"], found["how"], bool(found["found"])))
+        except (TypeError, ValueError):
+            raise BoardError(f"A line is `ITEM P ran|read|guess [found] WHY`, not {line[:80]!r}.") from None
+    if not prepared:
+        raise BoardError("No votes given.")
+    return prepared
+
+
+def cast(prepared: list[dict], author: str, name: str, reader: str) -> list[dict]:
+    """Post votes of one agent on one topic; where each claim stands then."""
+    from .live import pulse
+    for each in prepared:
+        post(each, author, name, reader)
+    known = state(prepared[0]["topic"]).items
+    return [{"item": item.name, "status": item.status, "p": round(item.p, 3), "weight": round(item.weight, 2),
+             "votes": [{"by": vote.by, "p": vote.p, "how": vote.how, "why": pulse.headline(vote.why)} for vote in item.votes]}
+            for item in (known[name] for name in dict.fromkeys(each["tags"][-1] for each in prepared))]
+
+
 def _anew(prepared: dict) -> dict:
     """A post that counts even when it repeats one of minutes ago: work taken again, a mind changed back."""
     return {**prepared, "once": [secrets.token_hex(8)]}

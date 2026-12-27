@@ -1,8 +1,8 @@
 """Refuses the questions nobody will answer, seconds after they appear, and sends the agent on.
 
 An agent in `auto` or `yolo` mode has no person at its screen, yet its harness can still ask: an
-organization's policy, a file outside the folder, a command its reviewer holds back. Escape
-approves nothing. The agent is then told to go on, since a refusal ends its turn.
+organization's policy, a file outside the folder, a command its reviewer holds back. Escape, or
+the menu's own No where Escape does nothing, approves nothing. The agent is then told to go on, since a refusal ends its turn.
 
 Each machine minds its own screens: a swarm's watcher on the machine it runs on, the bridge everywhere
 else. The watcher's slower check stays behind both, for a machine whose bridge is older or down.
@@ -12,11 +12,13 @@ import logging
 import threading
 from collections.abc import Callable
 
-from . import router, spawn, spawn_remote
+from . import charter, router, spawn, spawn_remote
 
 logger = logging.getLogger(__name__)
 
 GLANCE_SECONDS = 5.0
+# What a watcher that glances notes on its own tmux session, in place of an agent's mode.
+GLANCES = "glances"
 GO_ON = ("You asked for a permission. Nobody answers questions here, so it was refused, and asking again ends the same way. "
          "Go on now, another way: one simple command at a time, files inside your folder, the one-conv tools instead of "
          "`one-conv` in the shell. If a step cannot do without that permission, hand it to a teammate whose coding tool does "
@@ -33,30 +35,35 @@ class Refuser:
     def __init__(self, tell: Callable[[str, str], None] = _tell):
         self.tell = tell
         self.open: dict[str, str] = {}  # tmux session -> the question on its screen at the last glance
-        self.refused: dict[str, str] = {}  # tmux session -> the question that got its Escape
+        self.refused: dict[str, tuple[str, int]] = {}  # tmux session -> the question that was refused, and how often
 
     def glance(self, minded: Callable[[spawn.Spawned], bool]) -> list[str]:
         """The tmux sessions whose question was refused now, among the agents `minded` says yes to."""
-        waiting, done = {}, []
+        waiting, done, running = {}, [], spawn.running()
         for name, row in spawn.load_registry().items():
-            if spawn_remote.split(name)[0] or row.mode not in ("auto", "yolo") or row.paused or not minded(row):
+            if spawn_remote.split(name)[0] or name not in running or row.paused or not minded(row):
                 continue
             text = spawn.screen(name, lines=spawn_remote.SCREEN_LINES)
-            if not spawn.waits_on_prompt(text):
+            if not spawn.waits_on_prompt(text) or mode_of(row, running[name]) not in ("auto", "yolo"):
                 continue
             waiting[name] = text
-            if self.open.get(name) == text and self.refused.get(name) != text and self._refuse(row):
+            question, times = self.refused.get(name, ("", 0))
+            times = times if question == text else 0
+            # A question that Escape did not close gets its own No, once.
+            key = spawn.refusal(text, again=times == 1)
+            if self.open.get(name) == text and (times == 0 or (times == 1 and key != "Escape")) and self._refuse(row, key, times == 0):
                 done.append(name)
-        self.refused = {name: text for name, text in self.refused.items() if name in waiting} | {name: waiting[name] for name in done}
+                self.refused[name] = (text, times + 1)
+        self.refused = {name: seen for name, seen in self.refused.items() if name in waiting}
         self.open = waiting
         return done
 
-    def _refuse(self, row: spawn.Spawned) -> bool:
+    def _refuse(self, row: spawn.Spawned, key: str, first: bool) -> bool:
         # A person at the terminal may be reading it; a harness out of credit offers a menu that cures nothing.
         if spawn.attached(row.tmux) or spawn_remote.look(row.tmux, 0, row.harness, row.address).spent is not None:
             return False
-        spawn.press(row.tmux, "Escape")
-        if row.address:
+        spawn.press(row.tmux, key)
+        if row.address and first:
             try:
                 self.tell(row.address, GO_ON)
             except (router.LiveError, RuntimeError, OSError) as error:
@@ -64,10 +71,18 @@ class Refuser:
         return True
 
 
+def mode_of(row: spawn.Spawned, noted: str) -> str:
+    """How the agent approves: `noted` on its tmux session, else its registry row, which an older version may have cut, else its swarm's."""
+    if mode := noted or row.mode:
+        return mode
+    founded = charter.load(row.swarm) if row.swarm else None
+    return founded.mode if founded else ""
+
+
 def watched_here(row: spawn.Spawned) -> bool:
-    """Whether the agent's swarm has its watcher on this machine."""
+    """Whether the agent's swarm has a watcher on this machine that glances at questions; one from an older version does not."""
     from . import swarm_watch
-    return bool(row.swarm) and spawn.tmux_taken(swarm_watch.session_name(row.swarm))
+    return bool(row.swarm) and spawn.running().get(swarm_watch.session_name(row.swarm)) == GLANCES
 
 
 class Guard:

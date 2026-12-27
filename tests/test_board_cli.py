@@ -377,6 +377,36 @@ def test_state_open_shows_it(two_agents):
     assert "bug 0.90" in two_agents(OTHER, "state", "release", "--open").output
 
 
+@pytest.fixture
+def several(relay, monkeypatch):
+    """Post votes from lines of text as the person; returns the result."""
+    return lambda text: run("vote", "release", "--stdin", "--yes", stdin=text)
+
+
+def test_several_votes_go_in_one_command(several):
+    several("bug 0.9 ran found seed 7\n\nleak 0.4 read line 40\n")
+    assert list(board.state("release").items) == ["bug", "leak"]
+
+
+def test_a_line_says_who_found_it(several):
+    several("bug 0.9 ran found seed 7")
+    assert board.state("release").items["bug"].votes[0].found
+
+
+def test_a_line_without_the_word_found_was_not_found(several):
+    several("bug 0.9 ran foundations are fine")
+    assert board.state("release").items["bug"].votes[0].why == "foundations are fine"
+
+
+def test_one_bad_line_posts_nothing(several):
+    several("bug 0.9 ran seed 7\nleak maybe read line 40")
+    assert run("topics", "--json").output.strip() == "[]"
+
+
+def test_a_vote_without_its_grounds_is_refused(two_agents):
+    assert "or --stdin" in two_agents(SESSION, "vote", "release", "bug", "0.9", "seen", "--yes").output
+
+
 def claim(act, session, *args):
     return act(session, "claim", "release", "build", *args, "--yes")
 
@@ -473,8 +503,8 @@ def test_the_state_tool_answers_in_words(relay):
 
 
 def test_the_vote_tool_says_where_the_claim_stands(relay):
-    answer = call_tool("board_vote", {"topic": "release", "item": "bug", "probability": 0.9, "why": "seen", "how": "ran"})
-    assert answer[1]["status"] == "open"
+    answer = call_tool("board_vote", {"topic": "release", "votes": [{"item": "bug", "probability": 0.9, "why": "seen", "how": "ran"}]})
+    assert answer[1]["claims"][0]["status"] == "open"
 
 
 def test_the_claim_tool_takes_the_work(relay):

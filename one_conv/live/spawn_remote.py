@@ -322,7 +322,7 @@ def _press(request: dict, sender: str) -> dict:
     if key not in KEYS:
         raise remote.Refused(f"only {', '.join(KEYS)} can be pressed in an agent's session, not {key!r}")
     with _recorded(request) as row:
-        spawn.press(row.tmux, key)
+        spawn.press(row.tmux, spawn.refusal(spawn.screen(row.tmux, SCREEN_LINES)))
     return {}
 
 
@@ -665,10 +665,13 @@ def survey(swarm_id: str, lines: int = 0, active: bool = False,
 
 
 def press(row: spawn.Spawned, key: str = "Escape") -> bool:
-    """Press `key` in the agent's session, wherever it runs; False when its machine did not take it."""
+    """Refuse what the agent's session asks, wherever it runs, with Escape or the key that stands in for it there.
+
+    False when its machine did not take it.
+    """
     node, name = split(row.tmux)
     if not node:
-        spawn.press(name, key)
+        spawn.press(name, spawn.refusal(spawn.screen(name, SCREEN_LINES)))
         return True
     try:
         remote.call(node, "agent-press", timeout=ASK_SECONDS, tmux=name, started=row.started, key=key)

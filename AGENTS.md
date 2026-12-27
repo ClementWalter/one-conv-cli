@@ -320,7 +320,7 @@ Claude Code in `yolo` mode needs your consent once per machine. Until you give i
 | Oh My Pi | Not pre-approved; own settings apply | Decided by Oh My Pi |
 | `agy` | `--settings`, for this session only; your own rules still apply | Trusted for this session via `--settings`; started with `--csrf_token` like `live agy` |
 
-An organization can restrict `agy`: `--mode yolo` then behaves like `auto`. `agy` runs commands in its sandbox without asking, reviews by itself those that need to leave it, and asks about the few it holds back. In a swarm such a question is refused within seconds, so it never waits for you. Only the organization's admin can lift the limit, with the Turbo permission preset in the Gemini Admin Console.
+An organization can restrict `agy`: `--mode yolo` then behaves like `auto`. `agy` runs commands in its sandbox without asking, reviews by itself those that need to leave it, and asks about the few it holds back. In a swarm such a question is refused within seconds, so it never waits for you. Each unwatched `agy` also gets a temporary folder of its own, where it writes scratch files without a question. Only the organization's admin can lift the limit, with the Turbo permission preset in the Gemini Admin Console.
 
 Without its sandbox, `agy` asks before every command. Ubuntu 23.10 and later block it: `live install` then adds an AppArmor profile that lets `agy` alone start it (`/etc/apparmor.d/one-conv-agy`, needs `sudo` without a password).
 
@@ -358,7 +358,7 @@ A swarm needs no supervision. `live swarm` starts a watcher in tmux session `wat
 
 | It sees | It does |
 | --- | --- |
-| A question on a member's screen | Refuses it within about 10 seconds with Escape, which approves nothing, and tells the member to go on another way. While a terminal is attached, you get 15 minutes to answer |
+| A question on a member's screen | Refuses it within about 10 seconds with Escape, or with the menu's own No where Escape does nothing. That approves nothing. It then tells the member to go on another way. While a terminal is attached, you get 15 minutes to answer |
 | A member that ended, or that ignores Escape | Tells the lead to clear and replace it |
 | A lead quiet for 15 minutes while others moved | Wakes it with the list of quiet members |
 | A lead that ended or ignores the wake-up | Makes the first working member the lead and tells the team |
@@ -400,11 +400,12 @@ A swarm can read its own state as statistics, the way one reads a sampler: sever
 ```bash
 one-conv board state swarm-3f9a1c                         # settled, split, open; who does what; what goes in circles
 one-conv board vote swarm-3f9a1c cap-off-by-one 0.95 'Seed 7 breaks it: 11 pass a cap of 10' --how ran --found --yes
+one-conv board vote swarm-3f9a1c --stdin --yes < votes.txt      # several, a line each: cap-off-by-one 0.95 ran found Seed 7 breaks it
 one-conv board claim swarm-3f9a1c lean-build 'full build of both branches' --yes
 one-conv board claim swarm-3f9a1c lean-build --release --yes
 ```
 
-- **A vote** is the probability that a claim holds, with what it rests on: `ran` weighs 1, `read` 0.5, `guess` 0.15. The last vote of each agent counts. Agents do not see the other votes on an open claim until they voted; you see them all, and `--open` shows them to an agent.
+- **A vote** is the probability that a claim holds, with what it rests on: `ran` weighs 1, `read` 0.5, `guess` 0.15. The last vote of each agent counts. Agents do not see the other votes on an open claim until they voted; you see them all, and `--open` shows them to an agent. So a finding can be posted at once, as a vote on a new claim.
 - **Pooling.** Votes add up as log-odds. Agents on one coding tool share blind spots, so ten of them never weigh more than two independent ones.
 - **Settled** means at least two voters, nobody who contradicts, and a pooled probability above 0.95 or below 0.05. **Split** means that one voter who checked is at 0.65 or more and another at 0.35 or less: an experiment settles that, more votes do not.
 - **What is still unfound.** `--found` says that you came upon it yourself. If most things were found by one agent only, many more are likely left (Chao's estimator). A search is `dry` when nothing new came up for 90 minutes and 20 posts.

@@ -485,7 +485,8 @@ def session_name(swarm_id: str) -> str:
 def start(swarm_id: str, mode: str, backups: tuple[str, ...] = ()) -> None:
     """Runs the watcher in its own tmux session, which ends with the swarm."""
     spawn.start_detached(session_name(swarm_id), [str(LAUNCHER), "live", "swarm-watch", swarm_id, "--mode", mode,
-                                                  *(part for spec in backups for part in ("--backup", spec))])
+                                                  *(part for spec in backups for part in ("--backup", spec))],
+                         prompts.GLANCES)
 
 
 def run(swarm_id: str, mode: str, backups: list[swarm.Member] | None = None, sleep: Callable[[float], None] = time.sleep,

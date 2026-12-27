@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Literal
 
+from pydantic import BaseModel
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
@@ -17,6 +18,16 @@ from . import update_check
 from .namespaces import CLOUD_PRODUCTS, LOCAL_SOURCES
 
 Namespace = Literal["cloud", "local"]
+
+
+class Vote(BaseModel):
+    """One vote of `board_vote`."""
+
+    item: str
+    probability: float
+    how: Literal["ran", "read", "guess"]
+    why: str
+    found: bool = False
 LAUNCHER = Path(__file__).resolve().parents[1] / "one_conv_cli.py"
 # A live session's address, NODE/harness:id, names a local conversation on whichever machine ran it.
 LIVE_ADDRESS = re.compile(r"(?:[a-z0-9][a-z0-9-]{0,31}/)?(?:claude|codex|omp|cursor|agy):[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -304,25 +315,25 @@ def create_server(update_notice: str = "") -> MCPServer:
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
                  structured_output=True)
-    def board_vote(topic: str, item: str, probability: float, why: str, how: Literal["ran", "read", "guess"],
-                   ctx: Context, found: bool = False) -> dict[str, Any]:
-        """Say how likely the claim `item` is to hold (0 to 1), and why, in at most 700 characters.
+    def board_vote(topic: str, votes: list[Vote], ctx: Context) -> dict[str, Any]:
+        """Say how likely each claim is to hold: item (one lowercase word with dashes), probability (0 to 1), how, why, found.
 
-        Check it yourself first: other votes stay hidden until yours is in. `how` is what it rests on: you
-        ran something, read it, or guess. found=true when you came upon it before reading of it. `item` is one
-        lowercase word with dashes. Votes are for facts; the owner of the work decides what to do about them.
+        Check a claim yourself first: other votes stay hidden until yours is in, and yours from those who have
+        not voted. So findings go here at once, each as a vote on a new item with found=true. `how` is what the
+        vote rests on: you ran something, read it, or guess; `why` has at most 700 characters. Votes are for
+        facts; the owner of the work decides what to do about them.
         """
         from . import board
-        from .live import pulse, router
+        from .live import router
         session = _board_session(ctx)
         try:
+            prepared = [board.vote(topic, vote.item, vote.probability, vote.why, vote.how, vote.found) for vote in votes]
+            if not prepared:
+                raise board.BoardError("No votes given.")
             author, name = board.author_for(session, router.origin(False))
-            receipt = board.post(board.vote(topic, item, probability, why, how, found), author, name, board.reader_for(None, session))
-            now = board.state(topic).items[item]
+            return {"claims": board.cast(prepared, author, name, board.reader_for(None, session))}
         except board.BoardError as error:
             raise ToolError(str(error)) from error
-        return {**receipt, "status": now.status, "p": round(now.p, 3), "weight": round(now.weight, 2),
-                "votes": [{"by": cast.by, "p": cast.p, "how": cast.how, "why": pulse.headline(cast.why)} for cast in now.votes]}
 
     @server.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False),
                  structured_output=True)

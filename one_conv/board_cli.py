@@ -194,44 +194,46 @@ def build_board_group() -> click.Group:
         click.echo(f"{'already posted' if receipt.get('duplicate') else 'posted'}: {receipt['topic']} #{receipt['seq']}"
                    f"  id={receipt['id']}")
 
-    def send(prepared, as_json, yes):
-        """Post what `board vote` prepared; a dry run without `yes`."""
-        from .live import router
-        if not yes:
-            click.echo(f"DRY-RUN (nothing posted). Re-run with --yes to post to {prepared['topic']}:\n  {prepared['text']}")
-            return None
-        session = _session()
-        author, name = board.author_for(session, router.origin(sys.stdin.isatty()))
-        receipt = board.post(prepared, author, name, board.reader_for(None, session))
-        if as_json:
-            click.echo(json.dumps(receipt))
-        return receipt
-
     @group.command("vote", context_settings=HELP, epilog=examples(
         "one-conv board vote swarm-3f9a1c cap-off-by-one 0.95 'Seed 7 breaks it: 11 withdrawals pass a cap of 10' --how ran --yes",
-        "one-conv board vote swarm-3f9a1c cap-off-by-one 0.1 'Line 40 clamps it before the loop' --how read --yes"))
+        "one-conv board vote swarm-3f9a1c cap-off-by-one 0.1 'Line 40 clamps it before the loop' --how read --yes",
+        "one-conv board vote swarm-3f9a1c --stdin --yes < votes.txt   # a line: cap-off-by-one 0.95 ran found Seed 7 breaks it"))
     @click.argument("topic")
-    @click.argument("item")
-    @click.argument("probability", type=float)
-    @click.argument("why")
-    @click.option("--how", required=True, type=click.Choice(list(pulse.HOW)), help="What it rests on: you ran something, you read it, or a guess.")
+    @click.argument("item", required=False)
+    @click.argument("probability", type=float, required=False)
+    @click.argument("why", required=False)
+    @click.option("--how", type=click.Choice(list(pulse.HOW)), help="What it rests on: you ran something, you read it, or a guess.")
     @click.option("--found", is_flag=True, help="You came upon it yourself, before you read of it: tells how much is still unfound.")
+    @click.option("--stdin", is_flag=True, help="Several votes, one a line: ITEM P ran|read|guess [found] WHY.")
     @click.option("--yes", is_flag=True, help="Actually vote. Without it, prints what would be posted.")
-    @click.option("--json", "as_json", is_flag=True, help="Emit the receipt as JSON.")
-    def vote_command(topic, item, probability, why, how, found, yes, as_json):
+    @click.option("--json", "as_json", is_flag=True, help="Emit where each claim stands as JSON.")
+    def vote_command(topic, item, probability, why, how, found, stdin, yes, as_json):
         """Say how likely ITEM, a claim that is true or false, is to hold, and WHY.
 
-        Check it yourself first: the other votes stay hidden until yours is in. Your last vote counts. Votes are
-        for facts; what to do about them is decided by whoever owns the work.
+        Check it yourself first: the other votes stay hidden until yours is in, and yours from those who have not
+        voted. So a finding can go here at once, as a vote on a new ITEM. Your last vote counts. Votes are for
+        facts; what to do about them is decided by whoever owns the work.
         """
+        from .live import router
+        if not stdin and (why is None or how is None):
+            raise click.UsageError("give ITEM PROBABILITY WHY and --how, or --stdin")
         try:
-            if send(board.vote(topic, item, probability, why, how, found), as_json, yes) and not as_json:
-                now = board.state(topic).items[item]
-                click.echo(f"{item} is {now.status} at {now.p:.2f}: {len(now.votes)} votes, worth {now.weight:.1f} independent ones")
-                for cast in now.votes:
-                    click.echo(f"  {cast.p:.2f} {cast.how:<5} {cast.by}: {pulse.headline(cast.why)}")
+            prepared = board.votes(topic, sys.stdin.read()) if stdin else [board.vote(topic, item, probability, why, how, found)]
+            if not yes:
+                click.echo("DRY-RUN (nothing posted). Re-run with --yes to post:\n" + "\n".join(f"  {each['text']}" for each in prepared))
+                return
+            session = _session()
+            author, name = board.author_for(session, router.origin(sys.stdin.isatty()))
+            standing = board.cast(prepared, author, name, board.reader_for(None, session))
         except board.BoardError as error:
             fail(error)
+        if as_json:
+            click.echo(json.dumps(standing, ensure_ascii=False))
+            return
+        for row in standing:
+            click.echo(f"{row['item']} is {row['status']} at {row['p']:.2f}: {len(row['votes'])} votes, worth {row['weight']:.1f} independent ones")
+            for each in row["votes"] if len(standing) == 1 or len(row["votes"]) > 1 else []:
+                click.echo(f"  {each['p']:.2f} {each['how']:<5} {each['by']}: {each['why']}")
 
     @group.command("claim", context_settings=HELP, epilog=examples(
         "one-conv board claim swarm-3f9a1c lean-build 'full build of both branches' --yes",

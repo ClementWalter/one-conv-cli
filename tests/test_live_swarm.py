@@ -123,7 +123,7 @@ def run_swarm(monkeypatch, tmp_path):
                         lambda: [LiveSession("cursor", f"k{n}", str(tmp_path)) for n in range(len(starts))])
     monkeypatch.setattr(router, "send", lambda target, text, *a, **kw: sends.append((target, text)))
     monkeypatch.setattr(swarm, "new_id", lambda: "ab12")
-    monkeypatch.setattr(spawn, "start_detached", lambda name, argv: starts.append((name, argv)))
+    monkeypatch.setattr(spawn, "start_detached", lambda name, argv, note="": starts.append((name, argv)))
 
     def run(*extra):
         args = ["swarm", "build it", "--cwd", str(tmp_path), "--agent", "cursor:gpt-5", "--agent", "cursor", *extra]

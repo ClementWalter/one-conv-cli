@@ -491,17 +491,22 @@ def _agy_hook(event, pid=None, conversation_id=AGY_ID, token=None):
 
 
 class _LanguageServer:
-    """A stand-in for agy's plain-HTTP language server that records each request."""
+    """A stand-in for agy's plain-HTTP language server that records each request it has a route for."""
 
     def __init__(self, token="tok"):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         requests = self.requests = []
+        routes = self.routes = {agy.CASCADE_SEND, *agy.CONVERSATION_GETS}
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if self.headers.get("x-antigravity-csrf-token") != token:
                     self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path not in routes:
+                    self.send_response(404)
                     self.end_headers()
                     return
                 requests.append((self.path, body))
@@ -598,6 +603,18 @@ def test_agy_delivery_refuses_empty_text(homes):
 def test_agy_hook_with_launch_token_records_the_language_server(homes, language_server):
     _agy_hook("SessionStart", token="tok")
     assert agy.list_sessions()[0].delivery == "language server"
+
+
+@pytest.mark.parametrize("route", ["/product.v1.ConversationService/GetConversation",  # agy 1.6.4
+                                   "/jetski.product.v1.ConversationService/GetConversation"])  # agy 1.5.15
+def test_agy_language_server_is_found_under_either_name_of_its_service(homes, language_server, route):
+    language_server.routes -= {*agy.CONVERSATION_GETS} - {route}
+    assert agy.find_server(os.getpid(), "tok", AGY_ID) == f"localhost:{language_server.port}"
+
+
+def test_a_server_that_knows_no_conversation_is_not_agys(homes, language_server):
+    language_server.routes -= {*agy.CONVERSATION_GETS}
+    assert agy.find_server(os.getpid(), "tok", AGY_ID) is None
 
 
 def test_agy_delivery_through_language_server_sends_a_user_message(homes, language_server):

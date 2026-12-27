@@ -31,7 +31,9 @@ from .model import LiveSession, is_session_id, live_home, pid_alive
 TOKEN_ENV = "ONE_CONV_AGY_CSRF"
 HOOK_NAME = "one-conv-live"
 CASCADE_SEND = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage"
-CONVERSATION_GET = "/jetski.product.v1.ConversationService/GetConversation"
+# The service that reads a conversation has another name from one agy version to the next: newest first.
+CONVERSATION_GETS = ("/product.v1.ConversationService/GetConversation",
+                     "/jetski.product.v1.ConversationService/GetConversation")
 
 
 def agy_home() -> Path:
@@ -164,14 +166,15 @@ def _listening_ports(pid: int) -> list[int]:
 
 
 def find_server(pid: int, token: str, conversation_id: str) -> str | None:
-    """The `host:port` of agy's plain-HTTP server; its other port speaks only HTTPS."""
+    """The `host:port` of agy's plain-HTTP server; a second port, where there is one, speaks only HTTPS."""
     for port in _listening_ports(pid):
         address = f"localhost:{port}"
-        try:
-            _post(address, token, CONVERSATION_GET, {"conversationId": conversation_id}, timeout=2)
-        except (OSError, ValueError, urllib.error.URLError):
-            continue
-        return address
+        for route in CONVERSATION_GETS:
+            try:
+                _post(address, token, route, {"conversationId": conversation_id}, timeout=2)
+            except (OSError, ValueError, urllib.error.URLError):
+                continue
+            return address
     return None
 
 

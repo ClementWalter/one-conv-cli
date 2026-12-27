@@ -136,9 +136,20 @@ def test_the_successor_is_told_which_conversation_to_read(machine):
     assert f"one-conv local thread codex:{OLD}" in machine.started[0][1]
 
 
-def test_a_successor_in_a_sandbox_is_told_which_tool_to_read_with(machine):
+def test_a_successor_is_told_which_tool_to_read_with(machine):
     relieve()
     assert f'read_conversation(query="codex:{OLD}", namespace="local"' in machine.started[0][1]
+
+
+def test_the_tool_that_needs_no_approval_comes_before_the_command(machine):
+    relieve()
+    text = machine.started[0][1]
+    assert text.index("read_conversation(") < text.index("one-conv local thread")
+
+
+def test_the_successor_reads_the_board_with_the_tool(machine):
+    relieve()
+    assert 'board_read(topic="swarm-ab12cd")' in machine.started[0][1]
 
 
 def test_the_successor_of_a_lead_is_told_to_lead(machine):

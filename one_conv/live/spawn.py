@@ -56,6 +56,14 @@ HARNESS_CLI = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
          "pack_conversations", "find_conversations", "board_topics", "board_read", "board_post", "board_search")
 
+# agy may ask about a command or a file whatever its mode, because an organization can say so; it never asks for `TOOLS`.
+AGY_UNWATCHED = ("Nobody watches this session. agy may ask before it runs `one-conv` in the shell or reads a file outside "
+                 "this folder, a skill's included: such a question stops your turn for minutes, then is refused. So do "
+                 "not open the one-conv skill, this brief replaces it. Call the one-conv tools for whatever they cover "
+                 "(read_conversation, board_read, board_post, send_message, list_live_sessions), even where these "
+                 "instructions name a command. Leave out a `one-conv` command that has no tool, unless the work cannot "
+                 "go on without it.")
+
 # Per harness: text of a start-up prompt that blocks registration, and the keys that pick its safe choice.
 STARTUP_PROMPTS = {"codex": ("Continue without trusting", "3")}
 
@@ -105,6 +113,9 @@ def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "as
         return Launch(["omp", *extra], {}, brief)
     if harness == "agy":
         settings = json.dumps(agy.session_settings(cwd, TOOLS))
+        if mode != "ask":
+            # After the brief: readers of a transcript know a brief by how it opens.
+            brief = f"{brief}\n\n{AGY_UNWATCHED}"
         argv, env = agy.launch_command(["--settings", settings, *extra, "--prompt-interactive", brief])
         return Launch(argv, {agy.TOKEN_ENV: env[agy.TOKEN_ENV]})
     raise ValueError(f"cannot spawn {harness!r}")

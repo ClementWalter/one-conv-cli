@@ -497,6 +497,7 @@ class _LanguageServer:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         requests = self.requests = []
         routes = self.routes = {agy.CASCADE_SEND, *agy.CONVERSATION_GETS}
+        busy = self.busy = []  # one entry per message to refuse, as agy does while it cancels a turn
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -507,6 +508,11 @@ class _LanguageServer:
                     return
                 if self.path not in routes:
                     self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.path == agy.CASCADE_SEND and busy:
+                    busy.pop()
+                    self.send_response(500)
                     self.end_headers()
                     return
                 requests.append((self.path, body))
@@ -627,6 +633,27 @@ def test_agy_delivery_through_language_server_leaves_inbox_empty(homes, language
     _agy_hook("SessionStart", token="tok")
     agy.deliver(agy.list_sessions()[0], "hello")
     assert not agy.inbox(AGY_ID).exists()
+
+
+def test_agy_is_asked_again_while_it_cancels_a_turn(homes, language_server):
+    _agy_hook("SessionStart", token="tok")
+    language_server.busy.append(True)
+    assert agy.deliver(agy.list_sessions()[0], "hello") == "delivered"
+
+
+def test_a_message_agy_keeps_refusing_waits_in_its_inbox(homes, language_server, monkeypatch):
+    monkeypatch.setattr(agy, "SEND_SECONDS", 0)
+    _agy_hook("SessionStart", token="tok")
+    language_server.busy.extend([True] * 9)
+    agy.deliver(agy.list_sessions()[0], "hello")
+    assert agy._drain(AGY_ID) == ["hello"]
+
+
+def test_what_waits_in_agys_inbox_goes_out_before_the_next_message(homes, language_server):
+    _agy_hook("SessionStart", token="tok")
+    agy._queue(AGY_ID, "first")
+    agy.deliver(agy.list_sessions()[0], "second")
+    assert [body["items"][0]["text"] for path, body in language_server.requests if path == agy.CASCADE_SEND] == ["first", "second"]
 
 
 def test_agy_delivery_falls_back_to_inbox_when_server_is_gone(homes, language_server):

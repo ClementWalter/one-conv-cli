@@ -516,14 +516,20 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
             if result["login"]:
                 click.echo(f"{harness} is not ready{here}. Only you can log it in and answer its first questions: run `{result['login']}` in a terminal{here or ' here'}.")
             return
-        steps = [step for step in installer.plan(launcher) if harness in (None, step.harness)]
+        steps, failed = [step for step in installer.plan(launcher) if harness in (None, step.harness)], False
         for step in steps:
             if not step.available():
                 click.echo(f"  skipped  [{step.harness}] {step.cli} is not installed")
             elif step.done():
                 click.echo(f"  ok       [{step.harness}] {step.summary}")
             elif yes:
-                step.apply()
+                try:
+                    step.apply()
+                except RuntimeError as error:
+                    # The other steps do not depend on it.
+                    click.echo(f"  failed   [{step.harness}] {error}")
+                    failed = True
+                    continue
                 click.echo(f"  applied  [{step.harness}] {step.summary}")
             else:
                 click.echo(f"  missing  [{step.harness}] {step.summary}")
@@ -532,6 +538,8 @@ def build_live_group(launcher: list[str], transcript=None, turns=lambda address:
         if not bridge.settings().get("hub"):
             click.echo("No relay yet: to reach other machines, run the `one-conv live join ...` command that"
                        " `one-conv live invite NODE` prints on a connected machine.")
+        if failed:
+            raise SystemExit(1)
 
     def _start_agent(harness, command, cwd, name, timeout, by, swarm_id="", exact_name=True):
         """Start `command` in tmux session `name`, record it for `live stop`, and return its row and registered session."""

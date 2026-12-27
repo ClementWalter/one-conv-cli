@@ -38,7 +38,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace, replace
 from pathlib import Path
 
 from . import agy, claude
@@ -56,9 +56,14 @@ HARNESS_CLI = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
          "pack_conversations", "find_conversations", "board_topics", "board_read", "board_post", "board_search")
 
+# The one-conv commands that touch nothing but one-conv's own notes and messages. agy holds them back because their files lie
+# outside the folder. None of them runs another command: `live run`, `live check` and `live spawn` stay with agy's reviewer.
+OWN_COMMANDS = tuple(f"one-conv {name}" for name in (
+    "board", "local read", "local thread", "local search", "local pack", "local feed", "live ls", "live org", "live subs",
+    "live checks", "live names", "live whoami", "live send", "live status"))
 # agy may ask about a command or a file whatever its mode, because an organization can say so; it never asks for `TOOLS`.
 AGY_UNWATCHED = ("Nobody watches this session. agy may ask before it runs `one-conv` in the shell or reads a file outside "
-                 "this folder, a skill's included: such a question stops your turn for minutes, then is refused. So do "
+                 "this folder, a skill's included: such a question is refused and ends your turn. So do "
                  "not open the one-conv skill, this brief replaces it. Call the one-conv tools for whatever they cover "
                  "(read_conversation, board_read, board_post, send_message, list_live_sessions), even where these "
                  "instructions name a command. Leave out a `one-conv` command that has no tool, unless the work cannot "
@@ -94,10 +99,16 @@ class Launch:
     env: dict[str, str]
     # A brief the harness gets through its live inbox once registered, instead of on its command line.
     inbox_brief: str = ""
+    # How it approves: one of MODES.
+    mode: str = ""
 
 
 def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "ask") -> Launch:
     """The harness command that opens an interactive session on `brief`."""
+    return replace(_command(harness, brief, cwd, extra, mode), mode=mode)
+
+
+def _command(harness: str, brief: str, cwd: str, extra: list[str], mode: str) -> Launch:
     extra = [*mode_flags(harness, mode), *extra]
     if harness == "claude":
         allowed = ",".join(f"mcp__one-conv__{tool}" for tool in TOOLS)
@@ -112,7 +123,7 @@ def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "as
         # omp can leave a command-line prompt unsent in its editor; its extension inbox always delivers.
         return Launch(["omp", *extra], {}, brief)
     if harness == "agy":
-        settings = json.dumps(agy.session_settings(cwd, TOOLS))
+        settings = json.dumps(agy.session_settings(cwd, TOOLS, () if mode == "ask" else OWN_COMMANDS))
         if mode != "ask":
             # After the brief: readers of a transcript know a brief by how it opens.
             brief = f"{brief}\n\n{AGY_UNWATCHED}"
@@ -451,6 +462,8 @@ class Spawned:
     relieves: str = ""
     # What it was hired to do in its swarm, in a few words.
     role: str = ""
+    # How it approves, one of MODES; empty in rows from older spawners.
+    mode: str = ""
 
 
 def registry_path() -> Path:
@@ -624,10 +637,19 @@ FOOTER_LINES = 6
 _PROMPT = re.compile(r"\besc (?:to (?:cancel|skip|go back|dismiss)|back)\b|\(esc or ", re.IGNORECASE)
 
 
+# agy's status bar offers Escape during a turn as well as on a question; only a question has a menu to move in.
+_AGY_BAR = re.compile(r"^esc to cancel {3,}\S", re.MULTILINE)
+_AGY_MENU = re.compile(r"^\s*↑/↓ navigate\b", re.IGNORECASE | re.MULTILINE)
+
+
 def waits_on_prompt(text: str) -> bool:
     """Whether screen `text` ends on a prompt that Escape refuses, rather than on a turn Escape would interrupt."""
     footer = "\n".join(text.splitlines()[-FOOTER_LINES:])
-    return bool(_PROMPT.search(footer)) and not _TURN_RUNS.search(footer)
+    return bool(_PROMPT.search(footer)) and not _turn_in(footer)
+
+
+def _turn_in(footer: str) -> bool:
+    return bool(_TURN_RUNS.search(footer) or (_AGY_BAR.search(footer) and not _AGY_MENU.search(footer)))
 
 
 # Per harness: the lines of its own interface that say it has no login, and the command that logs it in.
@@ -659,7 +681,7 @@ _TURN_RUNS = re.compile(r"\besc to interrupt\b", re.IGNORECASE)
 
 def turn_runs(text: str) -> bool:
     """Whether the interface at the bottom of screen `text` shows a turn that runs."""
-    return bool(_TURN_RUNS.search(_interface(text)))
+    return _turn_in(_interface(text))
 
 
 def _interface(text: str) -> str:
@@ -732,7 +754,7 @@ def first_turn_trouble(name: str, harness: str, address: str = "", wait: float =
         text, now = screen(name, lines=40), clock()
         if trouble := turn_trouble(harness, text) or credit_trouble(harness, address, text):
             return trouble
-        running = bool(_TURN_RUNS.search(text))
+        running = _turn_in(text)
         running_since = (now if running_since is None else running_since) if running else None
         # An empty pane is an interface not drawn yet: nothing can be read from it.
         settled_since = None if running or not text else settled_since if text == last and settled_since is not None else now
@@ -765,7 +787,7 @@ def start_agent(harness: str, command: Launch, cwd: str, name: str, timeout: flo
             name = start_free(name, cwd, command)
         # Recorded before registering, so an agent stuck on a prompt can still be stopped by its tmux name.
         row = registry[name] = Spawned(name, harness, cwd, "", by, started or time.time(), sorted(before), swarm_id, held=True,
-                                       model=model_in(flags_of(command.argv)))
+                                       model=model_in(flags_of(command.argv)), mode=command.mode)
 
     def claim(session: LiveSession) -> bool:
         """Take the session for this agent, unless an agent started at the same time owns it."""

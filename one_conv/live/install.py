@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agy, claude, cursor, omp, spawn
+from . import agy, agy_sandbox, claude, cursor, omp, spawn
 
 
 @dataclass
@@ -198,4 +198,6 @@ def plan(launcher: list[str]) -> list[Step]:
              cursor_tools_apply),
         Step("agy", f"add the one-conv MCP server to {agy_mcp}", agy_mcp_done, agy_mcp_apply),
         Step("agy", f"add the relay lifecycle hooks to {agy_hooks}", agy_hooks_done, agy_hooks_apply),
+        *([Step("agy", f"let agy start its sandbox, without which it asks before every command, in {agy_sandbox.PROFILE}",
+                agy_sandbox.allowed, agy_sandbox.allow, cli="agy")] if agy_sandbox.restricted() else []),
     ]

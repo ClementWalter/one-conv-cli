@@ -30,6 +30,8 @@ from .model import LiveSession, is_session_id, live_home, pid_alive
 # value as agy's hidden `--csrf_token` flag.
 TOKEN_ENV = "ONE_CONV_AGY_CSRF"
 HOOK_NAME = "one-conv-live"
+# How long agy may refuse a message while it cancels a turn, which takes it a moment after an Escape.
+SEND_SECONDS = 8.0
 CASCADE_SEND = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage"
 # The service that reads a conversation has another name from one agy version to the next: newest first.
 CONVERSATION_GETS = ("/product.v1.ConversationService/GetConversation",
@@ -114,14 +116,34 @@ def deliver(session: LiveSession, text: str) -> str:
         raise ValueError("an agy message needs text")
     record = _record(session.id) or {}
     if record.get("lsAddress") and record.get("csrfToken") and pid_alive(record.get("pid")):
+        # An idle agy does not read its inbox: what an earlier send left there goes first.
+        texts = [*_drain(session.id), text]
+        while texts and _send(record, session.id, texts[0]):
+            texts.pop(0)
+        if not texts:
+            return "delivered"
+        # The server restarted or moved; the hooks still drain the inbox.
+        for left in texts:
+            _queue(session.id, left)
+    else:
+        _queue(session.id, text)
+    return "queued until this session's next model call or turn end"
+
+
+def _send(record: dict, conversation_id: str, text: str) -> bool:
+    """Whether agy's server took the message, asked again while it answers that it cannot take one yet."""
+    deadline = time.monotonic() + SEND_SECONDS
+    while True:
         try:
             _post(record["lsAddress"], record["csrfToken"], CASCADE_SEND,
-                  {"cascadeId": session.id, "items": [{"text": text}]})
-            return "delivered"
-        except (OSError, ValueError, urllib.error.URLError):
-            pass  # The server restarted or moved; the hooks still drain the inbox.
-    _queue(session.id, text)
-    return "queued until this session's next model call or turn end"
+                  {"cascadeId": conversation_id, "items": [{"text": text}]})
+            return True
+        except urllib.error.HTTPError as error:
+            if error.code < 500 or time.monotonic() > deadline:
+                return False
+            time.sleep(0.3)
+        except (OSError, ValueError):
+            return False
 
 
 def _queue(conversation_id: str, text: str) -> Path:

@@ -140,6 +140,15 @@ def test_agy_launch_passes_its_language_server_token(monkeypatch):
     assert spawn.launch("agy", "brief", "/w", []).env == {agy.TOKEN_ENV: "t"}
 
 
+@pytest.mark.parametrize("mode", ["auto", "yolo"])
+def test_an_agy_nobody_watches_is_told_to_use_the_tools(mode):
+    assert spawn.launch("agy", "brief", "/w", [], mode).argv[-1] == f"brief\n\n{spawn.AGY_UNWATCHED}"
+
+
+def test_an_agy_whose_user_answers_gets_its_brief_alone():
+    assert spawn.launch("agy", "brief", "/w", [], "ask").argv[-1] == "brief"
+
+
 def test_brief_is_headed_by_the_sender_address():
     assert spawn.with_reply_path("do it", SENDER).startswith("You were started by claude:c1")
 

@@ -8,7 +8,8 @@ import uuid
 import pytest
 from click.testing import CliRunner
 
-from one_conv.live import remote, router, spawn, spawn_remote, swarm, swarm_watch
+from one_conv import board
+from one_conv.live import pulse, remote, router, spawn, spawn_remote, swarm, swarm_watch
 from one_conv.live.cli import build_live_group
 from one_conv.live.model import LiveSession
 
@@ -23,7 +24,7 @@ class StubTerminal:
 
     def __init__(self):
         self.screens, self.pressed, self.attachments, self.cut, self.active, self.troubles = {}, [], set(), set(), [], {}
-        self.paused = False
+        self.paused, self.board = False, []
         self.spent, self.subs, self.heirs, self.asked, self.reinstated = {}, [], [], [], []
 
     def subscriptions(self, node):
@@ -49,6 +50,11 @@ class StubTerminal:
 
     def keep_paused(self, swarm_id):
         return self.paused
+
+    def posts(self, swarm_id):
+        if isinstance(self.board, Exception):
+            raise self.board
+        return self.board
 
     def survey(self, swarm_id, active):
         self.active.append(active)
@@ -604,3 +610,38 @@ def test_nobody_is_woken_or_replaced_in_a_paused_swarm(team):
     team.terminal.paused, team.terminal.screens = True, {"lead": IDLE}
     team.check(40)
     assert team.sent == []
+
+
+# --- the swarm's own statistics -----------------------------------------------------------------------
+
+@pytest.fixture
+def split(team):
+    """A team whose board holds one claim that two voters contradict each other on."""
+    team.terminal.board = [{"seq": seq, "from": by, "created": time.time(), "tags": [pulse.VOTE, "bug"],
+                            "text": pulse.vote_text("bug", p, "ran", False, "seen")}
+                           for seq, by, p in ((1, "mac/claude:m2", 0.95), (2, "mac/codex:m3", 0.05))]
+    return team
+
+
+def about_bug(team):
+    return [text for text in team.told("claude:lead") if "- bug: voters" in text]
+
+
+def test_the_lead_hears_of_voters_who_contradict_each_other(split):
+    split.check(swarm_watch.PULSE_CHECKS)
+    assert len(about_bug(split)) == 1
+
+
+def test_the_lead_hears_of_a_circle_once(split):
+    split.check(swarm_watch.PULSE_CHECKS * 3)
+    assert len(about_bug(split)) == 1
+
+
+def test_members_are_not_told_of_circles(split):
+    split.check(swarm_watch.PULSE_CHECKS)
+    assert split.told("claude:m2") == []
+
+
+def test_a_board_that_cannot_be_read_does_not_end_the_watch(team):
+    team.terminal.board = board.BoardError("relay unreachable")
+    assert team.check(swarm_watch.PULSE_CHECKS)

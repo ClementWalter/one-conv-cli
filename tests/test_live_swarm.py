@@ -123,7 +123,7 @@ def run_swarm(monkeypatch, tmp_path):
                         lambda: [LiveSession("cursor", f"k{n}", str(tmp_path)) for n in range(len(starts))])
     monkeypatch.setattr(router, "send", lambda target, text, *a, **kw: sends.append((target, text)))
     monkeypatch.setattr(swarm, "new_id", lambda: "ab12")
-    monkeypatch.setattr(spawn, "start_detached", lambda name, argv: starts.append((name, argv)))
+    monkeypatch.setattr(spawn, "start_detached", lambda name, argv, note="": starts.append((name, argv)))
 
     def run(*extra):
         args = ["swarm", "build it", "--cwd", str(tmp_path), "--agent", "cursor:gpt-5", "--agent", "cursor", *extra]
@@ -253,3 +253,14 @@ def test_default_prompt_keeps_staffing_from_the_initiator():
 
 def test_brief_hires_in_the_mode_of_the_swarm():
     assert "--mode auto --brief" in swarm.brief("p", "g", "ab12", 1, MEMBERS, None, "/w", mode="auto")
+
+
+@pytest.mark.parametrize("rule", [
+    "one-conv board state",
+    "one-conv board claim TOPIC WORK --yes",
+    "one-conv board vote TOPIC CLAIM 0.9",
+    "Ten who agree after reading each other are one",
+    "find the one experiment that tells the two sides apart",
+])
+def test_the_prompt_teaches_how_a_swarm_converges(rule):
+    assert rule in swarm.DEFAULT_PROMPT.replace("\\\n", "")

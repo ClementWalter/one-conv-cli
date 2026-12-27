@@ -9,6 +9,7 @@ from pathlib import Path
 import click
 
 from . import board
+from .live import pulse
 
 HELP = {"help_option_names": ["-h", "--help"]}
 
@@ -64,6 +65,7 @@ def build_board_group() -> click.Group:
         "one-conv board post release-2-0 'Decision: ship behind the flag; rollback is a config flip' --tag decision --yes",
         "one-conv board post pr-42 'Benchmark before/after' --file bench.csv --yes",
         "one-conv board get pr-42 9f2c41d07a5e4b1c8d3e6f7a8b9c0d1e -o bench.csv",
+        "one-conv board state swarm-3f9a1c",
         "one-conv board search 'rollback' --topic release-2-0"))
     def group():
         """Shared notes on named topics, kept on the live relay for every machine to read later.
@@ -106,15 +108,24 @@ def build_board_group() -> click.Group:
     @click.option("--peek", is_flag=True, help="Show unread posts without marking them read.")
     @click.option("--tag", "tags", multiple=True, metavar="TAG", help="Only posts carrying this tag (repeatable: any of them).")
     @click.option("--limit", default=50, show_default=True, help="Most posts to show.")
+    @click.option("--post", "numbers", multiple=True, type=int, metavar="N", help="Only post #N, in full (repeatable). Moves no position.")
+    @click.option("--full", is_flag=True, help="With --all: repeat in full what this agent has read before, instead of its first words.")
     @click.option("--as", "reader", help="Reader whose position moves; defaults to this session, or user.")
     @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
-    def read_command(topic, show_all, peek, tags, limit, reader, as_json):
+    def read_command(topic, show_all, peek, tags, limit, numbers, full, reader, as_json):
         """Show TOPIC's unread posts, oldest first, and mark them read.
 
-        Each tag filter keeps its own position, so `--tag decision` leaves other posts unread.
+        Each tag filter keeps its own position, so `--tag decision` leaves other posts unread. `board state`
+        says where a topic stands without reading it. Votes on an open claim stay hidden from an agent that has not cast its own.
         """
         try:
-            page = board.read(topic, board.reader_for(reader, _session()), list(tags), limit, peek, show_all)
+            reader = board.reader_for(reader, _session())
+            if numbers:
+                page = {"topic": board.check_topic(topic), "posts": board.numbered(topic, numbers), "reader": reader}
+            else:
+                page = board.read(topic, reader, list(tags), limit, peek, show_all)
+                page["posts"] = board.shown(page["posts"], reader, page.get("seen", 0), full)
+            page["posts"] = board.sealed(topic, page["posts"], reader)
         except board.BoardError as error:
             fail(error)
         if as_json:
@@ -183,6 +194,118 @@ def build_board_group() -> click.Group:
         click.echo(f"{'already posted' if receipt.get('duplicate') else 'posted'}: {receipt['topic']} #{receipt['seq']}"
                    f"  id={receipt['id']}")
 
+    @group.command("vote", context_settings=HELP, epilog=examples(
+        "one-conv board vote swarm-3f9a1c cap-off-by-one 0.95 'Seed 7 breaks it: 11 withdrawals pass a cap of 10' --how ran --yes",
+        "one-conv board vote swarm-3f9a1c cap-off-by-one 0.1 'Line 40 clamps it before the loop' --how read --yes",
+        "one-conv board vote swarm-3f9a1c --stdin --yes < votes.txt   # a line: cap-off-by-one 0.95 ran found Seed 7 breaks it"))
+    @click.argument("topic")
+    @click.argument("item", required=False)
+    @click.argument("probability", type=float, required=False)
+    @click.argument("why", required=False)
+    @click.option("--how", type=click.Choice(list(pulse.HOW)), help="What it rests on: you ran something, you read it, or a guess.")
+    @click.option("--found", is_flag=True, help="You came upon it yourself, before you read of it: tells how much is still unfound.")
+    @click.option("--stdin", is_flag=True, help="Several votes, one a line: ITEM P ran|read|guess [found] WHY.")
+    @click.option("--yes", is_flag=True, help="Actually vote. Without it, prints what would be posted.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit where each claim stands as JSON.")
+    def vote_command(topic, item, probability, why, how, found, stdin, yes, as_json):
+        """Say how likely ITEM, a claim that is true or false, is to hold, and WHY.
+
+        Check it yourself first: the other votes stay hidden until yours is in, and yours from those who have not
+        voted. So a finding can go here at once, as a vote on a new ITEM. Your last vote counts. Votes are for
+        facts; what to do about them is decided by whoever owns the work.
+        """
+        from .live import router
+        if not stdin and (why is None or how is None):
+            raise click.UsageError("give ITEM PROBABILITY WHY and --how, or --stdin")
+        try:
+            prepared = board.votes(topic, sys.stdin.read()) if stdin else [board.vote(topic, item, probability, why, how, found)]
+            if not yes:
+                click.echo("DRY-RUN (nothing posted). Re-run with --yes to post:\n" + "\n".join(f"  {each['text']}" for each in prepared))
+                return
+            session = _session()
+            author, name = board.author_for(session, router.origin(sys.stdin.isatty()))
+            standing = board.cast(prepared, author, name, board.reader_for(None, session))
+        except board.BoardError as error:
+            fail(error)
+        if as_json:
+            click.echo(json.dumps(standing, ensure_ascii=False))
+            return
+        for row in standing:
+            click.echo(f"{row['item']} is {row['status']} at {row['p']:.2f}: {len(row['votes'])} votes, worth {row['weight']:.1f} independent ones")
+            for each in row["votes"] if len(standing) == 1 or len(row["votes"]) > 1 else []:
+                click.echo(f"  {each['p']:.2f} {each['how']:<5} {each['by']}: {each['why']}")
+
+    @group.command("same", context_settings=HELP, epilog=examples(
+        "one-conv board same swarm-3f9a1c cap-per-account cap-shared cap-keyed-by-day --yes"))
+    @click.argument("topic")
+    @click.argument("kept")
+    @click.argument("others", nargs=-1, required=True)
+    @click.option("--yes", is_flag=True, help="Actually join them. Without it, prints what would be posted.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit the receipt as JSON.")
+    def same_command(topic, kept, others, yes, as_json):
+        """Say that OTHERS mean the same claim as KEPT: their votes count together from now on.
+
+        People who search alone give one thing two names. Join them before the claims are voted on by others:
+        until then nothing seems found twice, and the estimate of what is still unfound means nothing.
+        """
+        from .live import router
+        try:
+            prepared = board.same(topic, kept, others)
+            if not yes:
+                click.echo(f"DRY-RUN (nothing posted). Re-run with --yes to post:\n  {prepared['text']}")
+                return
+            session = _session()
+            author, name = board.author_for(session, router.origin(sys.stdin.isatty()))
+            receipt = board.post(prepared, author, name, board.reader_for(None, session))
+        except board.BoardError as error:
+            fail(error)
+        click.echo(json.dumps(receipt) if as_json else f"{kept} now includes {', '.join(others)}")
+
+    @group.command("claim", context_settings=HELP, epilog=examples(
+        "one-conv board claim swarm-3f9a1c lean-build 'full build of both branches' --yes",
+        "one-conv board claim swarm-3f9a1c lean-build --release --yes"))
+    @click.argument("topic")
+    @click.argument("work")
+    @click.argument("note", required=False, default="")
+    @click.option("--release", is_flag=True, help="Give it back: done, or left to others.")
+    @click.option("--yes", is_flag=True, help="Actually claim. Without it, only says who has it.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit the receipt as JSON.")
+    def claim_command(topic, work, note, release, yes, as_json):
+        """Take a piece of WORK so that nobody else does it too; exit code 1 when somebody has it.
+
+        It is yours for 3 hours; claim it again to keep it longer.
+        """
+        from .live import router
+        try:
+            if not yes:
+                held = board.holder(topic, work)
+                click.echo(f"DRY-RUN (nothing claimed). {work} is " + (f"taken by {held.by}." if held else "free. Re-run with --yes."))
+                return
+            session = _session()
+            author, name = board.author_for(session, router.origin(sys.stdin.isatty()))
+            receipt = board.claim(topic, work, author, name, board.reader_for(None, session), note, release)
+        except board.BoardError as error:
+            fail(error)
+        click.echo(json.dumps(receipt) if as_json else f"{'released' if release else 'yours'}: {work}")
+
+    @group.command("state", context_settings=HELP, epilog=examples("one-conv board state swarm-3f9a1c"))
+    @click.argument("topic")
+    @click.option("--open", "unsealed", is_flag=True, help="Show the estimates of claims you have not voted on. Your vote is then no longer independent.")
+    @click.option("--json", "as_json", is_flag=True, help="Emit JSON.")
+    def state_command(topic, unsealed, as_json):
+        """Where TOPIC stands, in a few lines: what is settled, split or open, who does what, what goes in circles.
+
+        Read it before the posts. It pools the votes of `board vote`, estimates how much a search has not found
+        yet, and lists the latest decisions. The estimates order the claims: an error that all voters share stays invisible.
+        """
+        try:
+            reader = board.reader_for(None, _session())
+            found = board.state(topic)
+        except board.BoardError as error:
+            fail(error)
+        hide = "" if unsealed else board.voter(reader)
+        click.echo(json.dumps(pulse.to_json(found, hide), ensure_ascii=False) if as_json else "\n".join(pulse.lines(found, topic, hide)))
+
     @group.command("get", context_settings=HELP, epilog=examples(
         "one-conv board get pr-42 9f2c41d07a5e4b1c8d3e6f7a8b9c0d1e",
         "one-conv board get pr-42 9f2c41d07a5e4b1c8d3e6f7a8b9c0d1e -o /tmp/bench.csv --json"))
@@ -218,7 +341,7 @@ def build_board_group() -> click.Group:
     def search_command(query, topic, all_words, limit, as_json):
         """Search post text, newest first (ASCII case ignored). Moves no read position."""
         try:
-            rows = board.search(query, topic, all_words, limit)
+            rows = board.sealed_results(board.search(query, topic, all_words, limit), board.reader_for(None, _session()))
         except board.BoardError as error:
             fail(error)
         if as_json:

@@ -19,6 +19,10 @@ on another subscription, in the same folder (see relief.py). No agent is needed 
 lead often sits on the same empty subscription. If nobody can take over, the member is woken once its
 credit is back; so is one that was relieved, which is then free for other work.
 
+The watcher also reads the swarm's board as a sample (see pulse.py) and tells the lead, once each, what goes in
+circles: claims whose voters contradict each other, subjects discussed without an outcome, a search that
+finds nothing new.
+
 Of a paused swarm nothing is judged: the watcher only keeps it paused.
 """
 
@@ -27,7 +31,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import prompts, relief, remote, router, spawn, spawn_remote, subs, swarm, swarm_control
+from .. import board
+from . import prompts, pulse, relief, remote, router, spawn, spawn_remote, subs, swarm, swarm_control
 from .service import LAUNCHER
 
 logger = logging.getLogger(__name__)
@@ -48,6 +53,8 @@ AWAY_LEAD_CHECKS = 20
 ACTIVE_CHECKS = 30
 # Checks between two attempts to relieve a member, and between two looks at what the subscriptions have left.
 CREDIT_CHECKS = 10
+# Checks between two readings of the swarm's board.
+PULSE_CHECKS = 10
 # A member whose credit is back this soon waits for it: a successor needs as long to catch up.
 SHORT_WAIT_SECONDS = 600
 # Seconds after a limit starts over before its members are woken: clocks differ.
@@ -111,6 +118,10 @@ class Terminal:
     def reinstate(self, row: spawn.Spawned) -> bool:
         return spawn_remote.reinstate(row)
 
+    def posts(self, swarm_id: str) -> list[dict]:
+        """Every post of the swarm's board topic."""
+        return board.read_all(swarm.topic(swarm_id))
+
 
 def _send(address: str, text: str) -> None:
     """A message from the watcher, which is no session: the relay carries one only as from `unknown`."""
@@ -145,6 +156,7 @@ class Watch:
         self.told_spent: set[str] = set()
         self.told_low: set[tuple] = set()
         self.told_still = False
+        self.told_pulse: set[str] = set()
         self.terminal = terminal or Terminal()
         self.send = send
         self.sights: dict[str, Sight] = {}
@@ -209,6 +221,7 @@ class Watch:
         if not self._sight(lead).away:
             self._report(lead, rows)
             self._warn_low(lead, usable)
+            self._take_pulse(lead)
             self._nudge(lead, usable)
         return True
 
@@ -379,6 +392,22 @@ class Watch:
                            "Somebody on another subscription takes over from each once it is empty; that costs a handover, so give "
                            f"new work to the others now. What is left: {'; '.join(spare) or 'nothing else'}.")
 
+    def _take_pulse(self, lead: spawn.Spawned) -> None:
+        """Tells the lead, once per incident, where the swarm's discussion no longer brings it forward."""
+        if self.checks % PULSE_CHECKS:
+            return
+        try:
+            alerts = pulse.alerts(pulse.state(self.terminal.posts(self.swarm_id), self.now()))
+        except board.BoardError as error:
+            logger.info("the board of %s cannot be read: %s", self.swarm_id, error)
+            return
+        # A search that found something again can run dry again.
+        self.told_pulse -= {"dry"} - alerts.keys()
+        if fresh := [line for key, line in alerts.items() if key not in self.told_pulse]:
+            self._tell(lead.address, f"Swarm {self.swarm_id}: its board says that work goes in circles.\n" + "\n".join(fresh)
+                       + f"\n`one-conv board state {swarm.topic(self.swarm_id)}` shows where everything stands.")
+            self.told_pulse |= alerts.keys()
+
     def _hand_over(self, old: spawn.Spawned, usable: list[spawn.Spawned], present: list[spawn.Spawned],
                    why: str) -> spawn.Spawned:
         """Makes the first member that answers the lead and tells the team; who does not answer hears it later."""
@@ -456,7 +485,8 @@ def session_name(swarm_id: str) -> str:
 def start(swarm_id: str, mode: str, backups: tuple[str, ...] = ()) -> None:
     """Runs the watcher in its own tmux session, which ends with the swarm."""
     spawn.start_detached(session_name(swarm_id), [str(LAUNCHER), "live", "swarm-watch", swarm_id, "--mode", mode,
-                                                  *(part for spec in backups for part in ("--backup", spec))])
+                                                  *(part for spec in backups for part in ("--backup", spec))],
+                         prompts.GLANCES)
 
 
 def run(swarm_id: str, mode: str, backups: list[swarm.Member] | None = None, sleep: Callable[[float], None] = time.sleep,

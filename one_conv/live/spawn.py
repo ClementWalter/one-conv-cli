@@ -30,15 +30,17 @@ machine's own `spawned.json` is the truth about it (see spawn_remote.py).
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, replace, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 from . import agy, claude
@@ -54,7 +56,8 @@ SPAWNABLE = ("claude", "codex", "cursor", "omp", "agy")
 HARNESS_CLI = {"claude": "claude", "codex": "codex", "cursor": "agent", "omp": "omp", "agy": "agy"}
 # The tools an agent needs to report, ask, follow its peers and share notes; the cloud account tools stay gated.
 TOOLS = ("send_message", "set_name", "list_live_sessions", "read_conversation", "search_conversations",
-         "pack_conversations", "find_conversations", "board_topics", "board_read", "board_post", "board_search")
+         "pack_conversations", "find_conversations", "board_topics", "board_read", "board_post", "board_search",
+         "board_state", "board_vote", "board_same", "board_claim")
 
 # The one-conv commands that touch nothing but one-conv's own notes and messages. agy holds them back because their files lie
 # outside the folder. None of them runs another command: `live run`, `live check` and `live spawn` stay with agy's reviewer.
@@ -67,7 +70,8 @@ AGY_UNWATCHED = ("Nobody watches this session. agy may ask before it runs `one-c
                  "not open the one-conv skill, this brief replaces it. Call the one-conv tools for whatever they cover "
                  "(read_conversation, board_read, board_post, send_message, list_live_sessions), even where these "
                  "instructions name a command. Leave out a `one-conv` command that has no tool, unless the work cannot "
-                 "go on without it.")
+                 "go on without it. Files that do not belong in this folder (scripts, notes, tests outside git) go in "
+                 "{scratch}, which is yours: writing there needs no answer, and writing anywhere else outside this folder does.")
 
 # Per harness: text of a start-up prompt that blocks registration, and the keys that pick its safe choice.
 STARTUP_PROMPTS = {"codex": ("Continue without trusting", "3")}
@@ -101,6 +105,8 @@ class Launch:
     inbox_brief: str = ""
     # How it approves: one of MODES.
     mode: str = ""
+    # A folder of its own for files that do not belong in the working folder; `start` creates it.
+    scratch: str = ""
 
 
 def launch(harness: str, brief: str, cwd: str, extra: list[str], mode: str = "ask") -> Launch:
@@ -123,12 +129,16 @@ def _command(harness: str, brief: str, cwd: str, extra: list[str], mode: str) ->
         # omp can leave a command-line prompt unsent in its editor; its extension inbox always delivers.
         return Launch(["omp", *extra], {}, brief)
     if harness == "agy":
-        settings = json.dumps(agy.session_settings(cwd, TOOLS, () if mode == "ask" else OWN_COMMANDS))
+        folders, commands = [], ()
         if mode != "ask":
+            # agy asks before it writes outside its folders, and the usual temporary ones are outside.
+            folders, commands = [os.path.join(os.path.realpath(tempfile.gettempdir()), f"one-conv-agy-{secrets.token_hex(6)}")], OWN_COMMANDS
             # After the brief: readers of a transcript know a brief by how it opens.
-            brief = f"{brief}\n\n{AGY_UNWATCHED}"
-        argv, env = agy.launch_command(["--settings", settings, *extra, "--prompt-interactive", brief])
-        return Launch(argv, {agy.TOKEN_ENV: env[agy.TOKEN_ENV]})
+            brief = f"{brief}\n\n{AGY_UNWATCHED.format(scratch=folders[0])}"
+        settings = json.dumps(agy.session_settings(cwd, TOOLS, commands, folders))
+        argv, env = agy.launch_command(["--settings", settings, *(part for folder in folders for part in ("--add-dir", folder)),
+                                        *extra, "--prompt-interactive", brief])
+        return Launch(argv, {agy.TOKEN_ENV: env[agy.TOKEN_ENV]}, scratch="".join(folders))
     raise ValueError(f"cannot spawn {harness!r}")
 
 
@@ -170,6 +180,16 @@ def tmux_name(harness: str, cwd: str, taken: Callable[[str], bool]) -> str:
 
 def _tmux(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["tmux", *args], check=False, capture_output=True, text=True, timeout=30)
+
+
+# The tmux option that holds an agent's mode: it lives and dies with the session, whoever rewrites the registry.
+MODE_OPTION = "@one_conv_mode"
+
+
+def running() -> dict[str, str]:
+    """Every tmux session of this machine, with the mode of the agent in it; empty for one that has none noted."""
+    shown = _tmux("list-sessions", "-F", f"#{{session_name}}\t#{{{MODE_OPTION}}}").stdout
+    return {name: mode for name, _, mode in (line.partition("\t") for line in shown.splitlines())}
 
 
 def tmux_taken(name: str) -> bool:
@@ -293,6 +313,8 @@ def start(name: str, cwd: str, command: Launch) -> None:
         if refusal := unaccepted_mode("claude", flags_of(command.argv)):
             raise ModeNotAccepted(refusal)
         prepare_claude(cwd)
+    if command.scratch:
+        Path(command.scratch).mkdir(mode=0o700, exist_ok=True)
     env, unset = in_this_live_folder(command.env)
     env_flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
     # tmux looks a command up on its server's PATH, which can be older than this process's: name the file itself.
@@ -304,6 +326,8 @@ def start(name: str, cwd: str, command: Launch) -> None:
         raise NameTaken(f"tmux session {name} exists already: pick another name")
     if result.returncode:
         raise RuntimeError(f"tmux could not start {shlex.join(command.argv[:1])}: {result.stderr.strip()}")
+    if command.mode:
+        _tmux("set-option", "-t", f"={name}:", MODE_OPTION, command.mode)
 
 
 def start_free(base: str, cwd: str, command: Launch) -> str:
@@ -322,13 +346,15 @@ def start_free(base: str, cwd: str, command: Launch) -> str:
             name, suffix = f"{base}-{suffix}", suffix + 1
 
 
-def start_detached(name: str, argv: list[str]) -> None:
-    """Run a helper that is not an agent in tmux session `name`, on this process's PATH and live folder."""
+def start_detached(name: str, argv: list[str], note: str = "") -> None:
+    """Run a helper that is not an agent in tmux session `name`, on this process's PATH and live folder, with `note` as its mode."""
     env, unset = in_this_live_folder({"PATH": os.environ["PATH"]} if "PATH" in os.environ else {})
     env_flags = [part for key, value in env.items() for part in ("-e", f"{key}={value}")]
     result = _tmux("new-session", "-d", "-s", name, *env_flags, "--", *unset, *argv)
     if result.returncode:
         raise RuntimeError(f"tmux could not start {name}: {result.stderr.strip()}")
+    if note:
+        _tmux("set-option", "-t", f"={name}:", MODE_OPTION, note)
 
 
 def attached(name: str) -> bool:
@@ -470,13 +496,16 @@ def registry_path() -> Path:
     return live_home() / "spawned.json"
 
 
-def load_registry() -> dict[str, Spawned]:
+def _rows() -> dict:
     try:
-        rows = json.loads(registry_path().read_text())
+        return json.loads(registry_path().read_text())
     except (OSError, ValueError):
         return {}
-    # Rows from older spawners carry extra keys (`attach`, `active_at`); only the known ones are read.
-    known = {item.name for item in fields(Spawned)}
+
+
+def load_registry() -> dict[str, Spawned]:
+    # Rows from other versions carry extra keys; only the known ones are read.
+    known, rows = {item.name for item in fields(Spawned)}, _rows()
     return {name: Spawned(**{key: value for key, value in row.items() if key in known})
             for name, row in rows.items() if isinstance(row, dict) and {"tmux", "harness", "cwd"} <= row.keys()}
 
@@ -493,7 +522,11 @@ def save_registry(registry: dict[str, Spawned]) -> None:
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".spawned.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps({name: vars(row) for name, row in registry.items()}, indent=1))
+    # What a newer version noted about an agent outlives a change made by this one.
+    known, rows = {item.name for item in fields(Spawned)}, _rows()
+    others = {name: {key: value for key, value in rows[name].items() if key not in known} for name, row in registry.items()
+              if isinstance(rows.get(name), dict) and rows[name].get("started") == row.started}
+    tmp.write_text(json.dumps({name: {**others.get(name, {}), **vars(row)} for name, row in registry.items()}, indent=1))
     tmp.replace(path)
 
 
@@ -646,6 +679,17 @@ def waits_on_prompt(text: str) -> bool:
     """Whether screen `text` ends on a prompt that Escape refuses, rather than on a turn Escape would interrupt."""
     footer = "\n".join(text.splitlines()[-FOOTER_LINES:])
     return bool(_PROMPT.search(footer)) and not _turn_in(footer)
+
+
+# The answer of a numbered menu that approves nothing, and a menu on which agy ignores Escape.
+_NO = re.compile(r"^\W*(\d)\. No\b", re.MULTILINE)
+_NO_ESCAPE = re.compile(r"^\s*(?:Accept this file edit\?|Esc disabled\b)", re.MULTILINE)
+
+
+def refusal(text: str, again: bool = False) -> str:
+    """The key that refuses the question on screen `text`: Escape, or the number of its No where Escape does nothing or did not help."""
+    numbers = _NO.findall(text)
+    return numbers[-1] if numbers and (again or _NO_ESCAPE.search(text)) else "Escape"
 
 
 def _turn_in(footer: str) -> bool:

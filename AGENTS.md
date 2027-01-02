@@ -65,7 +65,7 @@ Replace `PROJECT` with a project name from `local chats`. `local read` lists its
 Filter by coding tool with `--source`:
 
 - `claude` reads Claude Code transcripts.
-- `codex` reads Codex CLI transcripts.
+- `codex` reads Codex CLI transcripts, including those Codex compressed to `.jsonl.zst`.
 - `cursor` or `cursor-ide` reads Cursor IDE chats.
 - `cursor-cli` reads Cursor's terminal agent (`agent`), stored under `~/.cursor/chats`.
 - `omp` reads Oh My Pi sessions.

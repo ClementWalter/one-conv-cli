@@ -15,6 +15,7 @@
 #     "pydantic==2.12.5",
 #     "httpx==0.28.1",
 #     "numpy==2.5.4",
+#     "backports.zstd==1.8.0; python_version < '3.14'",
 # ]
 #
 # [tool.uv]

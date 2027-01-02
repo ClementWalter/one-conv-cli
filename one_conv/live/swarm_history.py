@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .. import rollout
 from . import claude, codex, omp, router, spawn, spent
 from .model import parse_address
 from .swarm import BriefFacts, read_brief
@@ -221,17 +222,19 @@ class JsonlTranscript(Transcript):
         self._sides[path] = offset + len(chunk)
 
     def _refresh_main(self) -> None:
+        if self.offset and rollout.is_compressed(self.path):
+            return  # Codex never appends to a compressed file, and `offset` counts uncompressed bytes.
         try:
             size = self.path.stat().st_size
+            if size < self.offset:  # Rewritten in place: what was read no longer describes it.
+                self.__init__(self.address, self.path)
+            if size == self.offset:
+                return
+            with rollout.open_transcript(self.path) as handle:
+                handle.seek(self.offset)
+                chunk = handle.read()
         except OSError:
             return
-        if size < self.offset:  # Rewritten in place: what was read no longer describes it.
-            self.__init__(self.address, self.path)
-        if size == self.offset:
-            return
-        with self.path.open("rb") as handle:
-            handle.seek(self.offset)
-            chunk = handle.read()
         # A line still being written is left for the next refresh.
         self.feed(chunk[:chunk.rfind(b"\n") + 1])
 
@@ -258,7 +261,7 @@ def tokens_of(address: str) -> dict[str, dict[str, int]]:
     for part in [path, *path.with_suffix("").glob(SUBAGENTS)]:
         usages.append(Usage(address.partition(":")[0]))
         try:
-            with part.open("rb") as handle:
+            with rollout.open_transcript(part) as handle:
                 usages[-1].feed(handle)
         except OSError:
             continue
@@ -311,14 +314,14 @@ class History:
 
     def index(self) -> None:
         """Finds the transcript files written since the last call."""
-        roots = [("claude", claude.claude_home() / "projects", "*/*.jsonl"),
-                 ("codex", codex.codex_home() / "sessions", "**/*.jsonl"),
-                 ("codex", codex.codex_home() / "archived_sessions", "*.jsonl"),
-                 ("omp", omp.omp_home() / "agent" / "sessions", "*/*.jsonl")]
-        for harness, root, pattern in roots:
-            for path in root.glob(pattern):
+        found = [("claude", (claude.claude_home() / "projects").glob("*/*.jsonl")),
+                 ("codex", rollout.find(codex.codex_home() / "sessions")),
+                 ("codex", rollout.find(codex.codex_home() / "archived_sessions")),
+                 ("omp", (omp.omp_home() / "agent" / "sessions").glob("*/*.jsonl"))]
+        for harness, paths in found:
+            for path in paths:
                 # codex and omp prefix the session id with its start time.
-                self._files[f"{harness}:{path.stem[-36:]}"] = path
+                self._files[f"{harness}:{rollout.plain_path(path).stem[-36:]}"] = path
 
     def address(self, address: str) -> str:
         """The one address of a session, however it was written: bare when it is this machine's, else with its node."""
@@ -345,7 +348,9 @@ class History:
             path = self._files.get(address)
             if path is None:
                 return None
-            found = self._open.setdefault(address, JsonlTranscript(address, path))
+            found = self._open.get(address)
+            if found is None or found.path != path:  # Codex compresses an idle transcript and restores a resumed one.
+                found = self._open[address] = JsonlTranscript(address, path)
             found.refresh()
             return found
         if harness is None or address in self._final:
@@ -379,8 +384,11 @@ class History:
             if found:
                 return found.brief
             return self.archive.brief(address) if self.archive else None
-        with path.open("rb") as handle:
-            found, read = head_brief(address, handle)
+        try:
+            with rollout.open_transcript(path) as handle:
+                found, read = head_brief(address, handle)
+        except OSError:
+            return None
         # A session too young for its first prompt is asked again; past that, how it started never changes.
         if found or read >= HEAD_BYTES or time.time() - path.stat().st_mtime > YOUNG_SECONDS:
             self._briefs[address] = found

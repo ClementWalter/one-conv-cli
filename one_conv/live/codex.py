@@ -23,6 +23,7 @@ try:
 except ImportError:  # Windows has no advisory file locks to probe.
     fcntl = None
 
+from .. import rollout
 from . import attach, codex_rpc
 from .model import LiveSession
 
@@ -54,9 +55,9 @@ def _names() -> dict[str, str]:
 
 
 def _cwd(thread_id: str) -> str:
-    for path in (codex_home() / "sessions").rglob(f"rollout-*{thread_id}.jsonl"):
+    for path in rollout.find(codex_home() / "sessions", f"rollout-*{thread_id}"):
         try:
-            with path.open() as handle:
+            with rollout.open_transcript(path) as handle:
                 meta = json.loads(handle.readline())
         except (OSError, ValueError):
             continue
@@ -66,7 +67,7 @@ def _cwd(thread_id: str) -> str:
 
 def _last_written(thread_id: str) -> float | None:
     times = []
-    for path in (codex_home() / "sessions").rglob(f"rollout-*{thread_id}.jsonl"):
+    for path in rollout.find(codex_home() / "sessions", f"rollout-*{thread_id}"):
         try:
             times.append(path.stat().st_mtime)
         except OSError:

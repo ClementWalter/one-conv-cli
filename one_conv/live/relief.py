@@ -12,6 +12,7 @@ own messages again: the lead has one more member to give work to.
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
+from .. import rollout
 from . import remote, spawn, spawn_remote, spent, subs, swarm
 
 # Characters of the predecessor's own brief that the successor's repeats.
@@ -93,7 +94,7 @@ def first_prompt(address: str) -> str:
     if path is None:
         return ""
     harness = address.partition(":")[0]
-    with path.open("rb") as handle:
+    with rollout.open_transcript(path) as handle:
         for _, line in zip(range(2000), handle):
             for text in user_texts(harness, spent.event_of(line) or {}):
                 # What a harness puts in front of the first prompt opens with a tag of its own.

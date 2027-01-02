@@ -6,11 +6,13 @@ keep no such record, so their interface is read, at the bottom of the screen and
 """
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import rollout
 from . import claude, codex, omp, spawn
 from .model import is_session_id, parse_address
 
@@ -47,7 +49,7 @@ def transcript(address: str) -> Path | None:
         found = claude.stored_transcript(session)
     elif harness in ("codex", "omp"):
         folder = codex.codex_home() / "sessions" if harness == "codex" else omp.omp_home() / "agent" / "sessions"
-        found = max(folder.rglob(f"*{session}.jsonl"), key=lambda path: path.stat().st_mtime, default=None)
+        found = max(rollout.find(folder, f"*{session}"), key=lambda path: path.stat().st_mtime, default=None)
     else:
         return None
     if found:
@@ -66,8 +68,8 @@ def event_of(line: bytes) -> dict | None:
 
 def _backwards(path: Path, marker: bytes) -> Iterator[dict]:
     """The transcript's events that hold `marker`, newest first."""
-    with path.open("rb") as handle:
-        handle.seek(max(0, path.stat().st_size - TAIL_BYTES))
+    with rollout.open_transcript(path) as handle:
+        handle.seek(max(0, handle.seek(0, os.SEEK_END) - TAIL_BYTES))
         lines = handle.read().splitlines()
     for line in reversed(lines):
         if marker in line and (event := event_of(line)):

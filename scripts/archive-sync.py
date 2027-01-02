@@ -3,6 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #     "click==8.3.3",
+#     "backports.zstd==1.8.0; python_version < '3.14'",
 # ]
 #
 # [tool.uv]
@@ -34,6 +35,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from one_conv import rollout
 from one_conv.archive import (
     SYNC_LOCK,
     SYNC_STATE,
@@ -161,6 +163,17 @@ def read_regular(path):
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ArchiveError(f"Not a regular file: {path}")
         return stream.read()
+
+
+def original(handle, path, data):
+    """The name and bytes a source file is archived under.
+
+    A transcript Codex compressed is archived as the plain file it was: its record does not change,
+    and every machine reads it.
+    """
+    if handle.source == "codex" and rollout.is_compressed(path):
+        return str(rollout.plain_path(path)), rollout.decompress(data)
+    return str(path), data
 
 
 def main_files(handle, paths):
@@ -301,7 +314,7 @@ def rebuilt_handle(reader, handle, copy):
 
 
 @contextmanager
-def captured_copy(reader, handle, paths, originals):
+def captured_copy(reader, handle, originals):
     """`handle` pointed at a private copy of its captured bytes, laid out as on disk.
 
     The reader opens files by path; parsing the copy means turns, summary and title come from the
@@ -314,11 +327,11 @@ def captured_copy(reader, handle, paths, originals):
     base = handle.path.parent
     with tempfile.TemporaryDirectory(prefix="one-conv-capture-") as private:
         root = Path(private)
-        for path in paths:
-            target = root / path.relative_to(base)
+        for name, data in originals.items():
+            target = root / Path(name).relative_to(base)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(originals[str(path)])
-        yield rebuilt_handle(reader, handle, root / handle.path.relative_to(base))
+            target.write_bytes(data)
+        yield rebuilt_handle(reader, handle, root / rollout.plain_path(handle.path).relative_to(base))
 
 
 class EmptyConversation(ArchiveError):
@@ -375,7 +388,8 @@ def original_records(reader, handle, paths):
             data = snapshot_store(path)
         else:
             data = read_source(handle, path)
-        result[str(path)] = data
+        name, content = original(handle, path, data)
+        result[name] = content
     return result
 
 
@@ -391,7 +405,7 @@ def capture(reader, handle, origin):
         if cached.get("complete") is False:
             raise ArchiveError(f"Incomplete provider capture: {handle.uuid}; pull complete history first")
         account_label = cached.get("account_label")
-    with captured_copy(reader, handle, paths, originals) as parsed:
+    with captured_copy(reader, handle, originals) as parsed:
         turns = reader._handle_iter_turns(parsed, include_subagents=False)
         expanded = reader._handle_iter_turns(parsed, include_subagents=True) if handle.source == "claude" else None
         summary = reader._handle_summary(parsed, {})
@@ -530,8 +544,9 @@ def free(reader, client, handle, archived):
         before = fingerprint(paths)
         manifest = client.read_conversation(archived["key"], archived["revision"])
         originals = manifest["originals"]
-        parts = {path: [name for name, _ in split(pinned.read(path))] for path in paths}
-        if any(originals.get(str(path)) != names for path, names in parts.items()):
+        held = dict(original(handle, path, pinned.read(path)) for path in paths)
+        parts = {name: [chunk for chunk, _ in split(content)] for name, content in held.items()}
+        if any(originals.get(name) != chunks for name, chunks in parts.items()):
             raise ArchiveError("its files differ from the archived capture")
         if client.request("chunks/missing", {"digests": [name for names in parts.values() for name in names]})["missing"]:
             raise ArchiveError("the archive is missing some of its content")
@@ -563,6 +578,11 @@ def restore_target(roots, name):
     return path
 
 
+def packed(path):
+    """Where Codex keeps an archived original once it compressed it."""
+    return path.with_name(path.name + ".zst")
+
+
 def restore(reader, client, session):
     """Write back each record of a conversation that was freed or is missing here, from its newest copy this
     machine can hold; every target is checked before anything is written."""
@@ -583,14 +603,15 @@ def restore(reader, client, session):
             continue
         records.setdefault(row["locator"], []).append((row, manifest, targets))
     plans = [copies for copies in records.values()
-             if any(row.get("freed") for row, _, _ in copies) or not all(path.exists() for path in copies[0][2])]
+             if any(row.get("freed") for row, _, _ in copies) or not all(path.exists() or packed(path).exists() for path in copies[0][2])]
     if not plans and refused:
         raise refused
     contents = [(copies[0][1], {path: client.read_chunks(parts) for path, parts in copies[0][2].items()}) for copies in plans]
     for _, files in contents:
         for path, data in files.items():
-            if path.exists() and path.read_bytes() != data:
-                raise ArchiveError(f"{path} exists with different content; move it away to restore")
+            for form, content in ((path, bytes), (packed(path), rollout.decompress)):
+                if form.exists() and content(form.read_bytes()) != data:
+                    raise ArchiveError(f"{form} exists with different content; move it away to restore")
     restored = 0
     for manifest, files in contents:
         for path, data in files.items():
@@ -695,7 +716,7 @@ def sync(reader, client, origin, args, lock):
         lock.touch()
         try:
             for row in freed.get(reader._record_identity(handle), ()):
-                if str(handle.path) in client.read_conversation(row["key"], row["revision"])["originals"]:
+                if str(rollout.plain_path(handle.path)) in client.read_conversation(row["key"], row["revision"])["originals"]:
                     # Its file holds only what was written after freeing; uploading it would hide the rest.
                     raise ArchiveError(f"{handle.path} was freed on {datetime.fromtimestamp(row['freed']):%Y-%m-%d} and "
                                        f"written again since. Move it away, run `uv run scripts/archive-sync.py --restore "

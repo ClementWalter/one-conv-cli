@@ -8,6 +8,7 @@
 #     "mcp==2.2.0",
 #     "websockets==17.2",
 #     "numpy==2.5.4",
+#     "backports.zstd==1.8.0; python_version < '3.14'",
 # ]
 #
 # [tool.uv]
@@ -31,7 +32,8 @@ across all four sources at once:
 * **Four sources, one model.** Claude Code writes
   `~/.claude/projects/<cwd-encoded>/<uuid>.jsonl` (Anthropic Messages API
   shape). Codex CLI writes `~/.codex/sessions/<Y>/<m>/<d>/rollout-*.jsonl` +
-  `~/.codex/archived_sessions/*.jsonl` (OpenAI Responses-API shape: `message`/
+  `~/.codex/archived_sessions/*.jsonl`, compressed to `.jsonl.zst` once a week
+  old (OpenAI Responses-API shape: `message`/
   `reasoning`/`function_call`/`function_call_output` items, plus narrated
   `event_msg` lines). Cursor stores everything in SQLite —
   `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`, a
@@ -103,6 +105,7 @@ import sys
 import time
 import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -130,6 +133,8 @@ SOURCES = ("claude", "codex", "cursor", "cursor-cli", "omp", "agy", "chatgpt", "
 _PACKAGE_ROOT = Path(__file__).resolve().parent
 if str(_PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_ROOT))
+
+from one_conv import rollout  # noqa: E402
 
 CLAUDE_HOME = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
 PROJECTS_DIR = CLAUDE_HOME / "projects"
@@ -531,7 +536,7 @@ def _session_title(path: Path, max_len: int = 100) -> str:
 # ---------------------------------------------------------------------------
 # Codex CLI backend
 #
-# ~/.codex/sessions/<Y>/<m>/<d>/rollout-*.jsonl and ~/.codex/archived_sessions/
+# ~/.codex/sessions/<Y>/<m>/<d>/rollout-*.jsonl[.zst] and ~/.codex/archived_sessions/
 # — OpenAI Responses-API shape, not bucketed by project at all (every session
 # from every project shares one date-tree), so this backend groups sessions by
 # their own recorded cwd itself, cached per process since that requires
@@ -539,15 +544,24 @@ def _session_title(path: Path, max_len: int = 100) -> str:
 # ---------------------------------------------------------------------------
 
 _AGENTS_MD_PREFIX = "# AGENTS.md instructions for "
-_codex_project_cache: dict[str, list[Path]] | None = None
+_codex_project_cache: dict[str, list[tuple[Path, dict, float]]] | None = None
 
 
 def _codex_all_session_files() -> list[Path]:
     files: list[Path] = []
     for d in CODEX_SESSION_DIRS:
         if d.is_dir():
-            files.extend(p for p in d.rglob("*.jsonl") if p.is_file())
+            files.extend(p for p in rollout.find(d) if p.is_file())
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+@contextmanager
+def _up_to_damage(path: Path):
+    """Ends the reading of a transcript at its damage: one bad file must not hide the other sessions."""
+    try:
+        yield
+    except OSError as error:
+        log.warning("%s: %s", path.name, error)
 
 
 def _codex_session_meta(path: Path) -> dict:
@@ -555,7 +569,7 @@ def _codex_session_meta(path: Path) -> dict:
     few lines defensively. Gives `cwd` and the real `session_id` (the rollout
     filename's UUID, redundantly, but session_meta is the authoritative
     source rather than parsing the filename)."""
-    with path.open(encoding="utf-8") as f:
+    with _up_to_damage(path), rollout.open_transcript(path) as f:
         for i, line in enumerate(f):
             if i > 5:
                 break
@@ -569,14 +583,14 @@ def _codex_session_meta(path: Path) -> dict:
     return {}
 
 
-def _codex_projects_map() -> dict[str, list[Path]]:
+def _codex_projects_map() -> dict[str, list[tuple[Path, dict, float]]]:
     global _codex_project_cache
     if _codex_project_cache is None:
-        by_cwd: dict[str, list[Path]] = {}
+        by_cwd: dict[str, list[tuple[Path, dict, float]]] = {}
         for f in _codex_all_session_files():
-            cwd = _codex_session_meta(f).get("cwd")
-            if cwd:
-                by_cwd.setdefault(cwd, []).append(f)
+            meta = _codex_session_meta(f)
+            if meta.get("cwd"):
+                by_cwd.setdefault(meta["cwd"], []).append((f, meta, f.stat().st_mtime))
         _codex_project_cache = by_cwd
     return _codex_project_cache
 
@@ -591,15 +605,14 @@ def _codex_iter_projects():
 def _codex_project_sessions(project: ProjectHandle) -> list[SessionHandle]:
     files = _codex_projects_map().get(project.cwd, [])
     out = []
-    for f in files:
-        meta = _codex_session_meta(f)
+    for f, meta, mtime in files:
         out.append(
             SessionHandle(
                 source="codex",
-                uuid=meta.get("session_id") or f.stem,
+                uuid=meta.get("session_id") or rollout.plain_path(f).stem,
                 project_cwd=project.cwd,
                 path=f,
-                mtime=f.stat().st_mtime,
+                mtime=mtime,
             )
         )
     return out
@@ -610,7 +623,7 @@ def _codex_iter_turns(path: Path):
     into the common Turn/blocks shape. `developer`-role messages (Codex's
     permissions/sandbox preamble) are never yielded at all — same as Claude's
     own system prompt never appearing as a turn."""
-    with path.open(encoding="utf-8") as f:
+    with _up_to_damage(path), rollout.open_transcript(path) as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -692,7 +705,7 @@ def _codex_session_tokens(path: Path) -> int | None:
     Claude Code's total is computed."""
     total = 0
     found = False
-    with path.open(encoding="utf-8") as f:
+    with _up_to_damage(path), rollout.open_transcript(path) as f:
         for line in f:
             try:
                 event = json.loads(line)
@@ -2413,10 +2426,11 @@ def _native_project_sessions(project: ProjectHandle) -> list[SessionHandle]:
 
 def _record_locator(handle: SessionHandle) -> str:
     """Which of a session's native records a handle reads; Codex subagent rollouts share their
-    parent's session ID. File names stay the same across machines and when Codex archives a session."""
+    parent's session ID. File names stay the same across machines and when Codex archives a session,
+    and without `.zst` also when it compresses one."""
     if handle.archive:
         return handle.archive["locator"]
-    return handle.path.name if handle.path else handle.uuid
+    return rollout.plain_path(handle.path).name if handle.path else handle.uuid
 
 
 def _record_identity(handle: SessionHandle) -> tuple[str, str, str, str]:
@@ -3208,8 +3222,10 @@ def _exact_search(needle, sessions, sources, candidates, limit):
     results = []
     for h in sessions:
         if not h.archive and h.source in ("claude", "codex", "omp", "agy") and probe:
-            with h.path.open("rb") as f:
-                if probe not in f.read().lower():
+            with _up_to_damage(h.path), rollout.open_transcript(h.path) as f:
+                # A compressed session can be many times its size on disk, so it is never held whole.
+                blocks = f if rollout.is_compressed(h.path) else (f.read(),)
+                if not any(probe in block.lower() for block in blocks):
                     continue
         elif not h.archive and h.source == "cursor" and cursor_ids is not None and h.composer_id not in cursor_ids:
             continue
@@ -3574,10 +3590,9 @@ def find(text: str, source_filter: str | None, limit: int, as_json: bool) -> Non
             # Cheap prefilter: a title always comes from early in the file,
             # so a raw-byte substring check on the first chunk skips most
             # files without a full parse.
-            with h.path.open("rb") as f:
-                head = f.read(8192)
-            if needle_bytes.lower() not in head.lower():
-                continue
+            with _up_to_damage(h.path), rollout.open_transcript(h.path) as f:
+                if needle_bytes.lower() not in f.read(8192).lower():
+                    continue
         summary = _handle_summary(h, state)
         if needle not in summary["title"].lower():
             continue

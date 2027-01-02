@@ -18,6 +18,8 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .. import rollout
+
 # Tool names under which harnesses run a shell command, and the input keys holding the command.
 SHELL_TOOLS = frozenset({"Bash", "bash", "shell", "exec_command", "run_terminal_cmd", "run_terminal_command",
                          "run_command", "shell_command", "local_shell"})
@@ -265,7 +267,8 @@ def settings_from(path: str | None, harness: str) -> tuple[str, str]:
     if not path:
         return "", ""
     try:
-        text = Path(path).read_text(errors="replace")
+        with rollout.open_transcript(Path(path)) as handle:
+            text = handle.read().decode(errors="replace")
     except OSError:
         return "", ""
     return session_settings(text, harness)
